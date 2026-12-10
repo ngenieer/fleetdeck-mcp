@@ -11,7 +11,7 @@ Claude Desktop 같은 MCP 클라이언트가 이 기계의 Claude Code 에 작�
 | `get_task(task_id, wait_seconds=0)` | 상태·결과 조회(최대 50초 대기) |
 | `list_tasks(limit=10)` | 최근 작업 |
 | `cancel_task(task_id)` | 프로세스 그룹 SIGTERM |
-| `list_cli_sessions(limit=10, cwd_contains?)` | 이 기계의 Claude Code 세션(터미널·IDE·run_task) 최근 활동 순. 제목·cwd·첫/마지막 지시·`active_recently` |
+| `list_cli_sessions(limit=10, cwd_contains?, open_only=false)` | 이 기계의 Claude Code 세션(터미널·IDE·run_task). 열린 창(`open`) 먼저, 그다음 최근 활동 순. 제목·cwd·첫/마지막 지시·창 이름·`window_status`(idle/busy) |
 | `read_cli_session(session_id, last_n=30, include_tool_output=false)` | 세션 최근 흐름(지시·답·도구 요약) + `state_hint`(working / waiting_for_user / idle) |
 
 - 작업은 분리 프로세스로 돌고 결과는 `~/.local/state/claude-cli-mcp/tasks/<id>/` 에 남는다 → Desktop 타임아웃·재시작 뒤에도 `get_task` 로 받는다.
@@ -19,6 +19,7 @@ Claude Desktop 같은 MCP 클라이언트가 이 기계의 Claude Code 에 작�
 - `cost_usd` 는 CLI 가 내는 API 환산치다. Max 구독이면 실제 청구가 아니라 사용량 한도를 쓴다.
 - Desktop 에는 자체 Code 세션용 내장 `list_sessions`·`get_session` 이 있다. 이름 충돌을 피하려고 `_cli_` 를 붙였다. `read_cli_session` 은 내장 도구의 `local_<uuid>` ID 도 받아 `cliSessionId` 로 바꿔 읽는다(UUID 앞 8자 이상도 됨).
 - 도구 호출 인자는 stderr 로 남는다 → `~/.config/Claude/logs/mcp-server-claude-cli.log`.
+- 열린 창 판정은 Claude Code 가 실행 중 쓰는 `~/.claude/sessions/<pid>.json` 을 읽고, `/proc/<pid>/stat` 시작 시각이 `procStart` 와 같을 때만 열린 것으로 친다(죽은 등록·pid 재사용 제외).
 - 세션 읽기는 `~/.claude/projects/*/<session_id>.jsonl` 을 읽는 것뿐(쓰기 없음). 서브에이전트 내부는 뺀다. 도구 출력은 비밀이 섞일 수 있어 기본으로 뺀다.
 - 터미널 세션을 Desktop 에서 이어 시키려면 `run_task(resume_session_id=<그 id>)`. 그 세션이 터미널에서 아직 열려 있으면 두 곳이 같은 기록에 이어 쓰게 되니, 터미널 쪽이 멈춘 뒤에 쓸 것.
 - 기본 cwd 는 `~/Projects`(`CLAUDE_CLI_MCP_CWD` 로 변경).

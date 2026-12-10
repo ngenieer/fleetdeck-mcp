@@ -317,7 +317,42 @@ def _resolve_session(raw: str) -> Path:
     return hits[0]
 
 
-def _summary(f: Path) -> dict:
+CLI_REGISTRY_DIR = Path.home() / ".claude/sessions"  # 실행 중인 대화형 Claude Code 마다 <pid>.json
+
+
+def _proc_start(pid: int) -> str | None:
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return None
+    return stat.rsplit(")", 1)[1].split()[19]  # 22번째 필드 starttime
+
+
+def _open_sessions() -> dict[str, dict]:
+    """지금 열려 있는 Claude Code 창: sessionId → 창 정보.
+    등록 파일이 남아도 프로세스가 죽었거나 pid 가 재사용됐으면 뺀다."""
+    out: dict[str, dict] = {}
+    for j in CLI_REGISTRY_DIR.glob("*.json"):
+        try:
+            d = json.loads(j.read_text())
+            pid = int(d["pid"])
+        except (OSError, json.JSONDecodeError, KeyError, ValueError):
+            continue
+        if _proc_start(pid) != str(d.get("procStart")):
+            continue
+        sid = str(d.get("sessionId", "")).lower()
+        if _UUID.match(sid):
+            out[sid] = {
+                "pid": pid,
+                "window_name": d.get("name"),
+                "window_status": d.get("status"),  # idle / busy 등, Claude Code 가 쓰는 값
+                "kind": d.get("kind"),
+                "window_cwd": d.get("cwd"),
+            }
+    return out
+
+
+def _summary(f: Path, opened: dict[str, dict] | None = None) -> dict:
     head = _read_head(f, 128 * 1024)
     tail = _read_tail(f, 256 * 1024)
     cwd = next((r.get("cwd") for r in head if r.get("cwd")), None)
@@ -335,30 +370,41 @@ def _summary(f: Path) -> dict:
         "active_recently": age < 120,
         "first_prompt": (first or "")[:200],
         "last_prompt": last_prompt[:200] if last_prompt else None,
+        "open": f.stem in (opened if opened is not None else _open_sessions()),
+        **((opened if opened is not None else _open_sessions()).get(f.stem) or {}),
     }
 
 
 @mcp.tool()
-def list_cli_sessions(limit: int = 10, cwd_contains: str | None = None) -> list[dict]:
-    """이 기계의 Claude Code CLI 세션(터미널·IDE·run_task·Desktop Code 탭 포함)을 최근 활동 순으로 보여준다.
+def list_cli_sessions(
+    limit: int = 10, cwd_contains: str | None = None, open_only: bool = False
+) -> list[dict]:
+    """이 기계의 Claude Code CLI 세션(터미널·IDE·run_task·Desktop Code 탭 포함)을 보여준다.
+    지금 열려 있는 창(open=true)이 먼저, 그다음 최근 활동 순.
 
     Desktop 내장 list_sessions 와는 별개다: 이 도구는 터미널에서 돈 세션까지 다 본다.
 
+    - open_only: 지금 열려 있는 Claude Code 창만. "내가 열어 둔 창" 을 물으면 이것.
     - cwd_contains: 작업 디렉터리 경로에 이 문자열이 들어간 것만 (예: "miriboa").
-    - active_recently=true 면 최근 2분 안에 기록이 늘어난 세션(지금 돌고 있을 가능성).
+    - open=true 면 그 세션의 창(프로세스)이 살아 있다. window_status 는 Claude Code 가
+      스스로 적는 상태(idle 등), window_name 은 창 이름.
+    - active_recently=true 면 최근 2분 안에 기록이 늘어난 세션.
     session_id 는 read_cli_session 으로 읽거나 run_task(resume_session_id=...) 로 이어 시킬 때 쓴다.
+    단 open=true 인 세션을 이어 시키면 열린 창과 기록이 섞이니 피한다.
     """
-    _log("list_cli_sessions", limit=limit, cwd_contains=cwd_contains)
+    _log("list_cli_sessions", limit=limit, cwd_contains=cwd_contains, open_only=open_only)
     if not PROJECTS_DIR.exists():
         return []
-    files = sorted(PROJECTS_DIR.glob("*/*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
+    opened = _open_sessions()
+    files = [f for f in PROJECTS_DIR.glob("*/*.jsonl") if _UUID.match(f.stem)]
+    if open_only:
+        files = [f for f in files if f.stem in opened]
+    files.sort(key=lambda p: (p.stem in opened, p.stat().st_mtime), reverse=True)
     limit = max(1, min(limit, 50))
     out = []
     for f in files:
-        if not _UUID.match(f.stem):
-            continue
-        s = _summary(f)
-        if cwd_contains and cwd_contains not in (s["cwd"] or ""):
+        s = _summary(f, opened)
+        if cwd_contains and cwd_contains not in ((s["cwd"] or "") + (s.get("window_cwd") or "")):
             continue
         out.append(s)
         if len(out) >= limit:
