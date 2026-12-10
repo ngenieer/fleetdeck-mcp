@@ -1,4 +1,4 @@
-"""claude-task-mcp — Claude Code 에 작업을 통째로 맡기고 최종 결과를 돌려받는 MCP 서버.
+"""claude-cli-mcp — Claude Code 에 작업을 통째로 맡기고 최종 결과를 돌려받는 MCP 서버.
 
 내부에서 `claude -p <prompt> --output-format json` 을 실행한다. 작업은 분리된
 프로세스로 돌고 결과는 상태 디렉터리에 파일로 남으므로, 클라이언트 타임아웃이나
@@ -22,19 +22,19 @@ from pathlib import Path
 from mcp.server.fastmcp import FastMCP
 
 STATE_DIR = Path(
-    os.environ.get("CLAUDE_TASK_MCP_STATE", Path.home() / ".local/state/claude-task-mcp")
+    os.environ.get("CLAUDE_CLI_MCP_STATE", Path.home() / ".local/state/claude-cli-mcp")
 ) / "tasks"
-DEFAULT_CWD = os.environ.get("CLAUDE_TASK_MCP_CWD", str(Path.home() / "Projects"))
+DEFAULT_CWD = os.environ.get("CLAUDE_CLI_MCP_CWD", str(Path.home() / "Projects"))
 # bypassPermissions 는 일부러 뺐다: 비대화 모드에서 모든 도구를 무승인으로 열게 된다.
 ALLOWED_MODES = {"acceptEdits", "auto", "manual", "dontAsk", "plan"}
 MAX_WAIT = 50  # Desktop 쪽 도구 호출 타임아웃보다 짧게
 
-mcp = FastMCP("claude-task")
+mcp = FastMCP("claude-cli")
 
 
 def _log(tool: str, **kw) -> None:
-    """도구 호출 기록 → stderr (Desktop 은 logs/mcp-server-claude-task.log 에 남긴다)."""
-    print(f"[claude-task] {tool} {json.dumps(kw, ensure_ascii=False)[:300]}", file=sys.stderr, flush=True)
+    """도구 호출 기록 → stderr (Desktop 은 logs/mcp-server-claude-cli.log 에 남긴다)."""
+    print(f"[claude-cli] {tool} {json.dumps(kw, ensure_ascii=False)[:300]}", file=sys.stderr, flush=True)
 _procs: dict[str, subprocess.Popen] = {}
 
 
