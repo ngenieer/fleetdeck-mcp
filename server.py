@@ -887,9 +887,8 @@ def _native_choose(opts: list[dict], suggested: dict | None, message: str) -> tu
     home = str(Path.home())
     cmd = ["zenity", "--list", "--radiolist",
            "--title=Claude: 다른 Claude Code 창에 메시지 보내기",
-           "--text=" + "Claude 가 아래 메시지를 다른 창에 보내려 합니다. <b>받을 창을 고르고 '보내기'</b>를 누르세요.\n"
-                       f"제안된 창: {html.escape(suggested['label']) if suggested else '(없음)'}\n\n"
-                       f"<tt>{html.escape(preview)}</tt>",
+           "--text=" + "Claude 가 아래 메시지를 다른 창에 보내려 합니다. <b>받을 창을 고르고 '보내기'</b>를 누르세요.\n\n"
+                       f"<tt>{html.escape(preview)}</tt>",  # 제안 창은 목록에서 미리 선택돼 있어 따로 안 적는다
            "--column=선택", "--column=창 이름", "--column=앱", "--column=작업 폴더",
            "--column=그 창에 마지막으로 친 지시", "--column=key",
            "--print-column=6", "--hide-column=6", "--width=1150", "--height=460",
