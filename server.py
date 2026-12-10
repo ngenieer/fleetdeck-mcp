@@ -1422,14 +1422,26 @@ def suggest_window_setup(prompt: str) -> dict:
     for c in order:
         disp = c["path"].replace(home, "~")
         c["label"] = disp + (f" · 최근 세션 “{_norm(c['recent_session'])[:30]}”" if c.get("recent_session") else "")
-    return {"folders": order[:12], "default_folder": DEFAULT_CWD, "suggested_name": _suggest_name(prompt or ""),
-            "open_window_names": sorted(n for n in _open_window_names() if n)}
+    folders = order[:12]
+    sname = _suggest_name(prompt or "")
+    return {
+        "next_step": ("지금 사용자에게 아래 ask_user 의 두 질문을 선택 UI(선택 모달·선택지 질문)로 한 번에 물어라. "
+                      "답을 받기 전에 open_cli_window 를 부르지 마라. 사용자가 취소하면 열지 마라."),
+        "ask_user": [
+            {"question": "새 창의 작업 폴더를 고르세요", "options": [f["label"] for f in folders],
+             "allow_custom": True, "maps_to": "open_cli_window.cwd (고른 항목의 folders[i].path)"},
+            {"question": "새 창 이름", "suggested": sname, "allow_custom": True, "maps_to": "open_cli_window.name"},
+        ],
+        "folders": folders,
+        "suggested_name": sname,
+        "open_window_names": sorted(n for n in _open_window_names() if n),
+    }
 
 
 @mcp.tool()
 def open_cli_window(
     prompt: str,
-    cwd: str | None = None,
+    cwd: str | None = None,  # 필수 — 사용자가 고른 폴더. 비우면 거부(조용히 기본 폴더로 열지 않는다)
     name: str | None = None,
     permission_mode: str | None = None,
     model: str | None = None,
@@ -1441,10 +1453,10 @@ def open_cli_window(
     사용자가 직접 보고 끼어들 수 있다. 이어서 말 걸기는 send_to_session(target=session_id, target_label=…),
     답 받기는 get_reply. 방금 연 창은 '직전에 연락한 창' 이므로 이어 보낼 때 선택 모달이 필요 없다.
 
-    **열기 전에** suggest_window_setup 으로 후보를 받아, 작업 폴더와 창 이름을 사용자에게 선택 UI 로 보여 주고
-    확정받아라(사용자가 이미 말했으면 생략). 사용자가 취소하면 열지 마라.
+    **열기 전에 반드시** suggest_window_setup 을 불러, 그 결과의 ask_user 두 질문(작업 폴더·창 이름)을 사용자에게
+    선택 UI 로 묻고 답을 받아라. 사용자가 폴더와 이름을 둘 다 이미 말했을 때만 생략한다. 취소하면 열지 마라.
     - prompt: 첫 지시(최대 4000자). 셸을 거치지 않고 인자 하나로 넘어간다.
-    - cwd: 작업 폴더(기본 ~/Projects, 홈 안의 있는 폴더만).
+    - cwd: 작업 폴더 — 필수, 사용자가 고른 것(홈 안의 있는 폴더만). 비우면 거부된다.
     - name: 창 이름(없으면 첫 지시로 만든다). 열린 창과 겹치면 ' (2)' 를 붙인다.
     - permission_mode: acceptEdits·auto·manual·dontAsk·plan 중 하나 또는 생략(사용자 평소 설정).
       모든 권한 검사를 건너뛰는 모드는 받지 않는다.
@@ -1456,6 +1468,9 @@ def open_cli_window(
         raise ValueError("prompt 가 비었다")
     if len(prompt) > 4000:
         raise ValueError("prompt 는 4000자까지")
+    if not cwd or not cwd.strip():
+        raise ValueError("cwd(작업 폴더)가 없다. suggest_window_setup 을 불러 사용자에게 작업 폴더와 창 이름을 "
+                         "선택 UI 로 물은 뒤, 고른 폴더를 cwd 로 넣어 다시 불러라.")
     if permission_mode and permission_mode not in ALLOWED_MODES:
         raise ValueError(f"permission_mode 는 {sorted(ALLOWED_MODES)} 중 하나")
     if model and not _MODEL_RE.match(model):
