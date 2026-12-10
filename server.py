@@ -849,12 +849,71 @@ def _find_peer_delivery(f: Path, body: str, since_ts: float) -> dict | None:
 
 
 # 받을 창은 사람이 확인한다(12-10 오너 결정: 여러 창이 열려 있을 때 엉뚱한 창으로 가는 것 방지).
-# - 클라이언트가 선택 양식(elicitation form)을 지원하면: 열린 창 목록을 드롭다운으로 띄운다.
-# - 지원하지 않으면(Claude Desktop 12-10 실측: roots·MCP Apps 만 선언): 클라이언트의 도구 실행
-#   승인 창이 확인 단계다. 그 창에 보이는 target_label 이 실제 받는 창과 같은지 서버가 검사한다.
-#   서버는 승인 창이 실제로 떴는지 알 수 없다 — send_to_session 을 '항상 허용' 으로 두면 확인이 없다.
-# CLAUDE_CLI_MCP_CONFIRM=elicitation 이면 양식이 없는 클라이언트에서는 보내지 않는다.
+# 확인 수단 우선순위(CLAUDE_CLI_MCP_CONFIRM=auto):
+#  1) 클라이언트 선택 양식(elicitation form) — 대화 화면 안 드롭다운
+#  2) 바탕화면 확인 창(zenity) — 서버가 직접 띄운다. 모델이 대신 누를 수 없다.
+#     (Claude Desktop 12-10 실측: elicitation 미선언, 도구 승인 창도 안 뜸 → 이것이 실제 확인 단계)
+#  3) 둘 다 안 되면 보내지 않는다.
+# CLAUDE_CLI_MCP_CONFIRM=client-approval 이면 2) 대신 target_label 검사 + 클라이언트 승인 창에 맡긴다(확인 보장 없음).
 CONFIRM_MODE = os.environ.get("CLAUDE_CLI_MCP_CONFIRM", "auto")
+NATIVE_TIMEOUT = int(os.environ.get("CLAUDE_CLI_MCP_CONFIRM_TIMEOUT", "55"))  # 클라이언트 도구 타임아웃보다 짧게
+
+
+def _native_env() -> dict:
+    """Desktop 은 MCP 서버를 DISPLAY·WAYLAND_DISPLAY 없이 띄운다 → 사용자 세션 값을 찾아 넣는다."""
+    env = dict(os.environ)
+    rt = env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    env["XDG_RUNTIME_DIR"] = rt
+    if not env.get("WAYLAND_DISPLAY"):
+        socks = sorted(p.name for p in Path(rt).glob("wayland-[0-9]*") if not p.name.endswith(".lock"))
+        if socks:
+            env["WAYLAND_DISPLAY"] = socks[0]
+    if not env.get("DISPLAY") and Path("/tmp/.X11-unix/X0").exists():
+        env["DISPLAY"] = ":0"
+    if not env.get("DBUS_SESSION_BUS_ADDRESS") and Path(rt, "bus").exists():
+        env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={rt}/bus"
+    return env
+
+
+def _native_dialog_available() -> bool:
+    env = _native_env()
+    return bool(shutil.which("zenity")) and bool(env.get("WAYLAND_DISPLAY") or env.get("DISPLAY"))
+
+
+def _native_choose(opts: list[dict], suggested: dict | None, message: str) -> tuple[str, dict | None]:
+    """바탕화면 확인 창으로 받을 창을 고르게 한다. → ("accept"|"cancel"|"timeout"|"error", 고른 창)"""
+    import html
+    preview = message if len(message) <= 400 else message[:400] + " …"
+    home = str(Path.home())
+    cmd = ["zenity", "--list", "--radiolist",
+           "--title=Claude: 다른 Claude Code 창에 메시지 보내기",
+           "--text=" + "Claude 가 아래 메시지를 다른 창에 보내려 합니다. <b>받을 창을 고르고 '보내기'</b>를 누르세요.\n"
+                       f"제안된 창: {html.escape(suggested['stable_label']) if suggested else '(없음)'}\n\n"
+                       f"<tt>{html.escape(preview)}</tt>",
+           "--column=선택", "--column=창 이름", "--column=앱", "--column=작업 폴더",
+           "--column=그 창에 마지막으로 친 지시", "--column=ID",
+           "--print-column=6", "--width=1150", "--height=460",
+           "--ok-label=보내기", "--cancel-label=보내지 않음", f"--timeout={NATIVE_TIMEOUT}"]
+    for o in opts:
+        cmd += ["TRUE" if suggested is not None and o is suggested else "FALSE",
+                (o.get("window_name") or "(이름 없음)").strip(), o.get("host") or "?",
+                (o.get("window_cwd") or "?").replace(home, "~"),
+                _norm(o.get("last_prompt") or "")[:50], (o["sid"] or "")[:8] or "-"]
+    try:
+        r = subprocess.run(cmd, env=_native_env(), capture_output=True, text=True, timeout=NATIVE_TIMEOUT + 10)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        _log("native_dialog_error", error=str(e))
+        return "error", None
+    if r.returncode == 5:
+        return "timeout", None
+    if r.returncode != 0:
+        if r.returncode != 1:
+            _log("native_dialog_error", rc=r.returncode, stderr=r.stderr[-300:])
+            return "error", None
+        return "cancel", None
+    picked = r.stdout.strip().split("|")[0]
+    chosen = next((o for o in opts if (o["sid"] or "")[:8] == picked and picked != "-"), None)
+    return ("accept", chosen) if chosen else ("cancel", None)
 
 
 def _window_options() -> list[dict]:
@@ -958,16 +1017,15 @@ async def send_to_session(
     받는 창의 화면에 메시지가 나타나고, 그 창의 Claude 가 자기 권한 안에서 처리한다
     (사용자가 친 것이 아니라 '다른 세션이 보낸 메시지' 로 표시된다).
 
-    **받을 창은 사용자가 확인한다.**
-    - 선택 양식을 띄울 수 있는 클라이언트: 열린 창 목록(드롭다운)과 메시지 앞부분이 뜨고, 사용자가
-      창을 골라 승인해야 보내진다. 취소하면 보내지 않는다(sent=false).
-    - 못 띄우는 클라이언트(Claude Desktop 등): target 과 target_label 을 **둘 다** 줘야 한다.
-      사용자는 도구 실행 승인 창에서 target_label 을 보고 승인한다. 서버는 둘이 같은 창인지 검사해
-      다르면 거부한다. target_label 은 list_cli_sessions 결과의 target_label 값을 **그대로** 쓴다.
+    **받을 창은 사용자가 직접 고른다 — 너(모델)는 고를 수 없다.**
+    호출하면 사용자에게 열린 창 목록(창 이름·앱·폴더·그 창에 마지막으로 친 지시)과 메시지 앞부분이
+    뜬다: 대화 화면 안 드롭다운(지원하는 클라이언트) 또는 사용자 컴퓨터의 바탕화면 확인 창.
+    사용자가 창을 골라 '보내기' 를 눌러야 보내진다. 취소·무응답(약 55초)이면 보내지 않는다(sent=false).
+    결과의 chosen_by_user 가 실제로 보낸 창이다 — 사용자에게 그 창 이름으로 보고하라.
 
     - message: 보낼 내용(최대 4000자).
-    - target: 받을 창의 session_id(list_cli_sessions, 앞 8자 이상). 선택 양식이 있으면 미리 선택될 제안일 뿐.
-    - target_label: 받을 창 설명. list_cli_sessions 의 target_label 그대로
+    - target: (선택) 제안할 창의 session_id(list_cli_sessions, 앞 8자 이상). 미리 선택돼 보일 뿐이다.
+    - target_label: (보통 불필요) 서버가 client-approval 모드일 때만 쓴다. list_cli_sessions 의 target_label 그대로
       (예: "라라벨 동작 원리 설명 — VS Code · ~/laravel.io · ID 12b7519b · 마지막 지시 “artisan 에서 ...”").
       사용자는 이 설명(특히 그 창에 마지막으로 친 지시)으로 창을 알아본다.
     - expect_cwd: (선택) 제안한 창의 작업 폴더에 이 문자열이 없으면 묻기 전에 거부한다(예: "sizlon-platform").
@@ -1019,31 +1077,37 @@ async def send_to_session(
         if chosen is None:
             raise ValueError(f"고른 창을 목록에서 찾지 못했다: {res.data.window!r}")
         confirmed = "사용자 선택"
-    else:
-        if CONFIRM_MODE == "elicitation":
-            raise ValueError(
-                "이 클라이언트는 선택 양식(elicitation form)을 지원하지 않아 받을 창을 확인받을 수 없다. "
-                "서버가 CLAUDE_CLI_MCP_CONFIRM=elicitation 이라 보내지 않는다."
-            )
+    elif CONFIRM_MODE in ("auto", "native") and _native_dialog_available():
+        action, chosen = await anyio.to_thread.run_sync(lambda: _native_choose(opts, suggested, message))
+        if action != "accept":
+            _log("send_not_confirmed", via="native", action=action)
+            reason = {"cancel": "사용자가 '보내지 않음'을 눌렀거나 창을 고르지 않음",
+                      "timeout": f"바탕화면 확인 창에서 {NATIVE_TIMEOUT}초 안에 응답이 없음",
+                      "error": "바탕화면 확인 창을 띄우지 못함"}[action]
+            return {"sent": False, "reason": reason}
+        confirmed = "사용자 선택(바탕화면 확인 창)"
+    elif CONFIRM_MODE == "client-approval":
         if suggested is None or suggested["sid"] is None:
-            raise ValueError(
-                "이 클라이언트에서는 target(session_id)과 target_label 을 둘 다 줘야 한다. "
-                "list_cli_sessions(open_only=true) 에서 받을 창의 session_id 와 target_label 을 그대로 가져오라."
-            )
+            raise ValueError("target(session_id)과 target_label 을 둘 다 줘야 한다(list_cli_sessions 의 값 그대로).")
         if not _label_matches(target_label, suggested):
             raise ValueError(
                 f"target_label 이 실제 받는 창과 다르다. 이 session_id 의 창은 '{suggested['label']}' 이다. "
-                "사용자에게 보이는 설명과 받는 창이 어긋나지 않게, 이 값을 target_label 로 그대로 넣어 다시 부르라."
+                "이 값을 target_label 로 그대로 넣어 다시 부르라."
             )
         chosen = suggested
-        confirmed = "클라이언트의 도구 실행 승인 창(target_label 표시) — 서버는 승인 창이 떴는지 확인할 수 없다"
+        confirmed = "클라이언트의 도구 실행 승인 창에 맡김 — 서버는 승인 창이 떴는지 확인할 수 없다"
+    else:
+        raise ValueError(
+            "받을 창을 사람에게 확인받을 수단이 없다(대화 화면 선택 양식도, 바탕화면 확인 창도 띄울 수 없음). "
+            "그래서 보내지 않는다. 사용자가 그 창에 직접 입력하게 안내하라."
+        )
 
     out = await anyio.to_thread.run_sync(lambda: _deliver(chosen, message, wait_seconds))
     out["sent"] = True
     out["confirmed"] = confirmed
-    out["chosen_by_user"] = chosen["label"]
+    out["chosen_by_user"] = chosen["stable_label"] if "stable_label" in chosen else chosen["label"]
     out["suggested"] = suggested["label"] if suggested else None
-    out["changed_from_suggestion"] = bool(suggested) and chosen["label"] != suggested["label"]
+    out["changed_from_suggestion"] = bool(suggested) and chosen is not suggested
     return out
 
 
