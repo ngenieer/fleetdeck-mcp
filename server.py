@@ -61,7 +61,30 @@ class _LoggedFastMCP(FastMCP):
         return out
 
 
-mcp = _LoggedFastMCP("claude-cli")
+_CONFIRM_MODE_AT_START = os.environ.get("CLAUDE_CLI_MCP_CONFIRM", "auto")
+
+_INSTR_COMMON = """\
+이 서버는 이 컴퓨터의 Claude Code 를 다룬다: 새 작업 맡기기(run_task), 세션 기록 읽기(list_cli_sessions·read_cli_session),
+지금 열려 있는 Claude Code 창(터미널·VS Code)에 메시지 보내기(send_to_session).
+- 열려 있는 창에 일을 시키려면 send_to_session 을 쓴다. run_task 의 resume_session_id 로 열린 창의 세션을 이어 돌리지 마라
+  (그 창 화면에는 안 보이고 같은 세션이 둘로 갈라진다).
+- read_cli_session 은 기본으로 도구 출력을 빼고 읽는다. 사용자가 원할 때만 include_tool_output 을 켠다(비밀값이 섞일 수 있다).
+- 세션 ID 는 사람 화면에 안 보인다. 사용자에게 창을 말할 때는 창 이름·앱·폴더·그 창에 마지막으로 친 지시로 말한다."""
+
+_INSTR_PICKER = """
+- **다른 창에 메시지를 보낼 때마다 반드시**: list_cli_sessions(open_only=true) 로 열린 창을 받고, 선택 UI(대화 화면 선택 모달·선택지
+  질문)로 사용자에게 받을 창을 고르게 한 뒤, 고른 창의 session_id·target_label 로 send_to_session 을 부른다.
+  사용자가 창 이름을 이미 말했어도 창이 둘 이상이면 고르게 한다. 고르지 않거나 취소하면 보내지 않는다.
+  너가 대신 고르지 마라 — 이 단계가 이 서버의 유일한 사람 확인이다."""
+
+_INSTR_DIALOG = """
+- send_to_session 을 부르면 사용자 컴퓨터에 받을 창을 고르는 확인 창이 뜬다. 결과가 sent=false·declined_by_user 면
+  사용자가 거절한 것이니 다시 보내지 마라."""
+
+mcp = _LoggedFastMCP(
+    "claude-cli",
+    instructions=_INSTR_COMMON + (_INSTR_PICKER if _CONFIRM_MODE_AT_START == "client-approval" else _INSTR_DIALOG),
+)
 _procs: dict[str, subprocess.Popen] = {}
 
 
