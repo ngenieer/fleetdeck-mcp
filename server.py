@@ -328,6 +328,39 @@ def _proc_start(pid: int) -> str | None:
     return stat.rsplit(")", 1)[1].split()[19]  # 22번째 필드 starttime
 
 
+_HOST_NAMES = {  # 조상 프로세스 이름 → 사람이 아는 앱 이름
+    "code": "VS Code", "code-insiders": "VS Code", "cursor": "Cursor", "windsurf": "Windsurf",
+    "ptyxis": "Ptyxis 터미널", "ptyxis-agent": "Ptyxis 터미널", "gnome-terminal-": "GNOME 터미널",
+    "kgx": "GNOME 콘솔", "konsole": "Konsole", "kitty": "kitty", "alacritty": "Alacritty",
+    "wezterm-gui": "WezTerm", "ghostty": "Ghostty", "tilix": "Tilix", "xterm": "xterm",
+    "tmux: server": "tmux", "claude-desktop": "Claude Desktop", "sshd": "SSH 접속",
+}
+
+
+def _host_app(pid: int) -> str | None:
+    """이 창이 어느 앱 안에서 돌고 있나: 조상 프로세스를 올라가며 처음 아는 이름."""
+    q = pid
+    for _ in range(12):
+        try:
+            stat = Path(f"/proc/{q}/stat").read_text()
+        except OSError:
+            break
+        comm = stat[stat.index("(") + 1: stat.rindex(")")]
+        if q != pid and comm in _HOST_NAMES:
+            return _HOST_NAMES[comm]
+        if comm.startswith("jetbrains") or comm in ("idea", "pycharm", "phpstorm", "webstorm"):
+            return "JetBrains IDE"
+        q = int(stat.rsplit(")", 1)[1].split()[1])  # ppid
+        if q <= 1:
+            break
+    try:
+        env = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+        tp = next((e.split(b"=", 1)[1].decode() for e in env if e.startswith(b"TERM_PROGRAM=")), None)
+        return {"vscode": "VS Code"}.get(tp, tp)
+    except OSError:
+        return None
+
+
 def _open_sessions() -> dict[str, dict]:
     """지금 열려 있는 Claude Code 창: sessionId → 창 정보.
     등록 파일이 남아도 프로세스가 죽었거나 pid 가 재사용됐으면 뺀다."""
@@ -344,6 +377,7 @@ def _open_sessions() -> dict[str, dict]:
         if _UUID.match(sid):
             out[sid] = {
                 "pid": pid,
+                "host": _host_app(pid),  # VS Code / Ptyxis 터미널 / Claude Desktop 등
                 "window_name": d.get("name"),
                 "window_status": d.get("status"),  # idle / busy 등, Claude Code 가 쓰는 값
                 "kind": d.get("kind"),
@@ -386,6 +420,7 @@ def list_cli_sessions(
 
     - open_only: 지금 열려 있는 Claude Code 창만. "내가 열어 둔 창" 을 물으면 이것.
     - cwd_contains: 작업 디렉터리 경로에 이 문자열이 들어간 것만 (예: "miriboa").
+    - host: 그 창이 어느 앱 안에서 도는지(VS Code, Ptyxis 터미널, Claude Desktop 등).
     - open=true 면 그 세션의 창(프로세스)이 살아 있다. window_status 는 Claude Code 가
       스스로 적는 상태(idle 등), window_name 은 창 이름.
     - active_recently=true 면 최근 2분 안에 기록이 늘어난 세션.

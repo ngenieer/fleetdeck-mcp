@@ -11,7 +11,7 @@ Claude Desktop 같은 MCP 클라이언트가 이 기계의 Claude Code 에 작�
 | `get_task(task_id, wait_seconds=0)` | 상태·결과 조회(최대 50초 대기) |
 | `list_tasks(limit=10)` | 최근 작업 |
 | `cancel_task(task_id)` | 프로세스 그룹 SIGTERM |
-| `list_cli_sessions(limit=10, cwd_contains?, open_only=false)` | 이 기계의 Claude Code 세션(터미널·IDE·run_task). 열린 창(`open`) 먼저, 그다음 최근 활동 순. 제목·cwd·첫/마지막 지시·창 이름·`window_status`(idle/busy) |
+| `list_cli_sessions(limit=10, cwd_contains?, open_only=false)` | 이 기계의 Claude Code 세션(터미널·IDE·run_task). 열린 창(`open`) 먼저, 그다음 최근 활동 순. 제목·cwd·첫/마지막 지시·창 이름·`host`(VS Code·Ptyxis 터미널·Claude Desktop 등, 조상 프로세스로 판정)·`window_status`(idle/busy) |
 | `read_cli_session(session_id, last_n=30, include_tool_output=false)` | 세션 최근 흐름(지시·답·도구 요약) + `state_hint`(working / waiting_for_user / idle) |
 
 - 작업은 분리 프로세스로 돌고 결과는 `~/.local/state/claude-cli-mcp/tasks/<id>/` 에 남는다 → Desktop 타임아웃·재시작 뒤에도 `get_task` 로 받는다.
