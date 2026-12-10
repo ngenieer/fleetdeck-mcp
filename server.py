@@ -70,6 +70,9 @@ _INSTR_COMMON = """\
   (그 창 화면에는 안 보이고 같은 세션이 둘로 갈라진다).
 - read_cli_session 은 기본으로 도구 출력을 빼고 읽는다. 사용자가 원할 때만 include_tool_output 을 켠다(비밀값이 섞일 수 있다).
 - 세션 ID 는 사람 화면에 안 보인다. 사용자에게 창을 말할 때는 창 이름·앱·폴더·그 창에 마지막으로 친 지시로 말한다.
+- 새 일을 맡길 때: 결과만 필요하면 run_task(화면 없이 뒤에서 돈다), 사용자가 화면에서 보고 끼어들 창이 필요하면
+  open_cli_window(사용자 화면에 새 터미널 창). 창을 열기 전엔 suggest_window_setup 으로 후보를 받아 작업 폴더·창 이름을
+  선택 UI 로 사용자에게 확정받는다(사용자가 이미 말했으면 생략). 연 창에 이어 말 걸기는 send_to_session.
 - send_to_session 은 받은 창의 답을 그 창 기록에서 읽어 reply 로 돌려준다(SendMessage 답장은 너에게 오지 않는다).
   reply_status=still_working 이면 get_reply 로 나중에 받는다."""
 
@@ -220,6 +223,7 @@ def run_task(
     wait_seconds: int = 45,
 ) -> dict:
     """Claude Code 에이전트에게 작업을 맡기고, 끝나면 최종 답(result)을 돌려준다.
+    화면 없이 뒤에서 돈다(claude -p) — 사용자가 화면에서 보고 끼어들 창이 필요하면 open_cli_window.
 
     wait_seconds(최대 50) 안에 안 끝나면 status=running 과 task_id 를 돌려준다.
     그때는 get_task(task_id, wait_seconds=50) 를 반복 호출해 결과를 받는다.
@@ -1324,6 +1328,172 @@ def get_reply(cli_session_id: str, wait_seconds: int = 45) -> dict:
     - cli_session_id: send_to_session 결과의 target_session_id(앞 8자 이상)."""
     sid = _resolve_session(cli_session_id).stem
     return {"cli_session_id": sid, **_wait_reply(sid, None, 0.0, min(max(wait_seconds, 0), 55))}
+
+
+# ── 화면에 보이는 새 Claude Code 창 열기 ─────────────────────────────
+# run_task 와 다른 점: run_task 는 화면 없이 뒤에서 돌고 결과만 돌려준다(-p).
+# open_cli_window 는 사용자 화면에 터미널 창을 띄워 대화형 claude 를 시작한다 — 사용자가 보고 끼어들 수 있고,
+# 이어서 말 걸기는 send_to_session, 답 받기는 get_reply.
+_NAME_MAX = 60
+_MODEL_RE = re.compile(r"^[A-Za-z0-9._\[\]-]{1,64}$")
+
+
+def _open_window_names() -> set[str]:
+    return {(v.get("window_name") or "").strip() for v in _open_sessions_registry().values()}
+
+
+def _unique_name(name: str) -> str:
+    taken = _open_window_names()
+    if name not in taken:
+        return name
+    n = 2
+    while f"{name} ({n})" in taken:
+        n += 1
+    return f"{name} ({n})"
+
+
+def _suggest_name(prompt: str) -> str:
+    first = _norm(prompt.strip().splitlines()[0] if prompt.strip() else "새 작업")
+    return _unique_name(first[:30].rstrip(" .,·-") or "새 작업")
+
+
+def _recent_cwds(limit_files: int = 60) -> dict[str, dict]:
+    """최근 세션들이 쓴 작업 폴더 → {마지막 사용 시각, 그 폴더의 최근 세션 이름}."""
+    out: dict[str, dict] = {}
+    try:
+        files = sorted(PROJECTS_DIR.glob("*/*.jsonl"), key=lambda f: f.stat().st_mtime, reverse=True)[:limit_files]
+    except OSError:
+        return out
+    for f in files:
+        head = _read_head(f, 64 * 1024)
+        cwd = next((r.get("cwd") for r in head if r.get("cwd")), None)
+        if not cwd or cwd in out:
+            continue
+        title = next((r.get("aiTitle") for r in reversed(_read_tail(f, 128 * 1024)) if r.get("type") == "ai-title"), None)
+        out[cwd] = {"last_used": datetime.fromtimestamp(f.stat().st_mtime).isoformat(timespec="minutes"),
+                    "recent_session": title}
+    return out
+
+
+def _check_cwd(cwd: str | None) -> Path:
+    p = Path(os.path.expanduser(cwd or DEFAULT_CWD)).resolve()
+    home = Path.home().resolve()
+    if not p.is_dir():
+        raise ValueError(f"작업 폴더가 없다: {p}")
+    if p != home and home not in p.parents:
+        raise ValueError(f"작업 폴더는 홈 폴더 안이어야 한다: {p}")
+    return p
+
+
+@mcp.tool()
+def suggest_window_setup(prompt: str) -> dict:
+    """open_cli_window 로 새 창을 열기 전에 부른다: 작업 폴더 후보와 창 이름 제안을 돌려준다.
+    받은 뒤 사용자에게 선택 UI(대화 화면 선택 모달·선택지 질문)로 보여 주고 확정받아라:
+    "작업 폴더"(folders 중 고르기 또는 직접 입력)와 "창 이름"(suggested_name, 고칠 수 있음).
+    사용자가 폴더와 이름을 이미 말했으면 이 도구 없이 바로 열어도 된다.
+    - prompt: 새 창에 줄 첫 지시(폴더 후보를 고르는 데 쓴다).
+    - folders: 첫 지시에 이름이 나온 폴더 → 최근 세션이 쓴 폴더 → ~/Projects 아래 git 레포 순.
+      각 항목 label 은 사람에게 보여 줄 설명(폴더 · 최근 세션 이름)."""
+    home = str(Path.home())
+    words = {w.lower() for w in re.findall(r"[A-Za-z0-9][A-Za-z0-9._-]{2,}", prompt or "")}
+    recent = _recent_cwds()
+    repos = []
+    try:
+        base = Path(DEFAULT_CWD)
+        repos = sorted(str(d) for d in base.iterdir() if d.is_dir() and (d / ".git").exists())
+    except OSError:
+        pass
+    cands: dict[str, dict] = {}
+    for path in [DEFAULT_CWD, *recent.keys(), *repos]:
+        if path in cands or not Path(path).is_dir():
+            continue
+        name = Path(path).name.lower()
+        cands[path] = {
+            "path": path,
+            "mentioned": any(w == name or w in name.split("-") or name in w for w in words) if name else False,
+            "is_git_repo": (Path(path) / ".git").exists(),
+            **(recent.get(path) or {}),
+        }
+    order = list(cands.values())
+    exact = lambda c: Path(c["path"]).name.lower() in words
+    order = (sorted([c for c in order if c["mentioned"]], key=lambda c: not exact(c))
+             + sorted([c for c in order if not c["mentioned"] and c.get("last_used")], key=lambda c: c["last_used"], reverse=True)
+             + [c for c in order if not c["mentioned"] and not c.get("last_used")])
+    for c in order:
+        disp = c["path"].replace(home, "~")
+        c["label"] = disp + (f" · 최근 세션 “{_norm(c['recent_session'])[:30]}”" if c.get("recent_session") else "")
+    return {"folders": order[:12], "default_folder": DEFAULT_CWD, "suggested_name": _suggest_name(prompt or ""),
+            "open_window_names": sorted(n for n in _open_window_names() if n)}
+
+
+@mcp.tool()
+def open_cli_window(
+    prompt: str,
+    cwd: str | None = None,
+    name: str | None = None,
+    permission_mode: str | None = None,
+    model: str | None = None,
+    wait_seconds: int = 20,
+) -> dict:
+    """사용자 화면에 새 터미널 창을 열고 대화형 Claude Code 를 첫 지시와 함께 시작한다.
+    run_task 와 다르다: run_task 는 화면 없이 뒤에서 돌고 결과만 돌려준다. 이 도구로 연 창은 사용자 화면에 남아
+    사용자가 직접 보고 끼어들 수 있다. 이어서 말 걸기는 send_to_session(target=session_id, target_label=…),
+    답 받기는 get_reply. 방금 연 창은 '직전에 연락한 창' 이므로 이어 보낼 때 선택 모달이 필요 없다.
+
+    **열기 전에** suggest_window_setup 으로 후보를 받아, 작업 폴더와 창 이름을 사용자에게 선택 UI 로 보여 주고
+    확정받아라(사용자가 이미 말했으면 생략). 사용자가 취소하면 열지 마라.
+    - prompt: 첫 지시(최대 4000자). 셸을 거치지 않고 인자 하나로 넘어간다.
+    - cwd: 작업 폴더(기본 ~/Projects, 홈 안의 있는 폴더만).
+    - name: 창 이름(없으면 첫 지시로 만든다). 열린 창과 겹치면 ' (2)' 를 붙인다.
+    - permission_mode: acceptEdits·auto·manual·dontAsk·plan 중 하나 또는 생략(사용자 평소 설정).
+      모든 권한 검사를 건너뛰는 모드는 받지 않는다.
+    - model: (선택) 예 sonnet, opus.
+    - 결과: session_id·target_label(send_to_session 에 그대로), opened(창 등록이 확인됐는지)."""
+    if not prompt or not prompt.strip():
+        raise ValueError("prompt 가 비었다")
+    if len(prompt) > 4000:
+        raise ValueError("prompt 는 4000자까지")
+    if permission_mode and permission_mode not in ALLOWED_MODES:
+        raise ValueError(f"permission_mode 는 {sorted(ALLOWED_MODES)} 중 하나")
+    if model and not _MODEL_RE.match(model):
+        raise ValueError("model 이름이 이상하다")
+    wd = _check_cwd(cwd)
+    nm = _norm(name or "")[:_NAME_MAX] if name else ""
+    nm = _unique_name(nm) if nm else _suggest_name(prompt)
+    env = _native_env()
+    if not (env.get("WAYLAND_DISPLAY") or env.get("DISPLAY")):
+        raise ValueError("화면 접속 정보를 찾지 못해 창을 띄울 수 없다")
+    sid = str(uuid.uuid4())
+    cl = [_claude_bin(), "--session-id", sid, "--name", nm]
+    if permission_mode:
+        cl += ["--permission-mode", permission_mode]
+    if model:
+        cl += ["--model", model]
+    cl += ["--", prompt]
+    if shutil.which("ptyxis"):
+        term = ["ptyxis", "--new-window", "-d", str(wd), "-T", nm, "--", *cl]
+    elif shutil.which("gnome-terminal"):
+        term = ["gnome-terminal", "--window", f"--working-directory={wd}", f"--title={nm}", "--", *cl]
+    else:
+        raise ValueError("터미널 프로그램(ptyxis·gnome-terminal)이 없다")
+    subprocess.Popen(term, cwd=str(wd), env=env, stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    _log("open_window", sid=sid, cwd=str(wd), name=nm, mode=permission_mode, term=term[0])
+    deadline = time.time() + max(0, min(wait_seconds, 50))
+    opt = None
+    while time.time() < deadline:
+        if sid in _open_sessions_registry():
+            opt = next((o for o in _window_options() if o["sid"] == sid), None)
+            break
+        time.sleep(1)
+    out = {"session_id": sid, "window_name": nm, "cwd": str(wd), "terminal": term[0],
+           "permission_mode": permission_mode or "(사용자 평소 설정)"}
+    if opt:
+        out.update({"opened": True, "target_label": opt["label"], "host": opt.get("host")})
+    else:
+        out.update({"opened": "unknown",
+                    "note": "창 등록이 아직 안 보인다. 창이 떴는지 사용자에게 확인하고, 잠시 뒤 list_cli_sessions(open_only=true) 로 이 session_id 를 찾아라."})
+    return out
 
 
 KNOWN_GOOD_CLI_VERSION = "2.1.341"  # 기록·등록 형식을 마지막으로 실물 대조한 Claude Code 버전

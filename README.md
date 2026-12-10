@@ -15,6 +15,8 @@ Claude Desktop 같은 MCP 클라이언트가 이 기계의 Claude Code 에 작�
 | `cli_session_tools(cli_session_id, include_tool_names=false)` | 그 세션에 연결된 MCP 서버별 도구 수(또는 이름)·내장 도구·연결 실패 서버. 세션 기록의 `api-request-shape` + `deferred_tools_delta` 누적으로 재구성(`recorded_at` 이후 변화는 모름) |
 | `send_to_session(message, target?, expect_cwd?, wait_seconds=45)` | **열린 창**에 메시지 전송. **받을 창은 사람이 직접 고른다**: 대화 화면 선택 양식(elicitation)이 있으면 그것, 없으면 **서버가 바탕화면 확인 창(zenity)** 을 띄운다(창 이름·앱·폴더·그 창에 마지막으로 친 지시, 제안 창 미리 선택 — 세션 ID 는 사람에게 안 보이는 숨은 칸으로만 짚는다). '보내기' 를 눌러야 보내고, 안 보내면 `outcome` 으로 구분: `declined_by_user`(거절 — 다시 보내지 말 것) / `no_response`(55초 무응답 — 사용자에게 먼저 물을 것) / `dialog_failed`. 둘 다 안 되면 보내지 않음. 받는 창 기록과 본문 대조로 `delivered` 확인 |
 | `get_reply(cli_session_id, wait_seconds=45)` | `send_to_session` 으로 보낸 마지막 메시지에 그 창이 적은 답. 턴 끝(`system/turn_duration`)까지 기다림 |
+| `suggest_window_setup(prompt)` | 새 창을 열기 전 작업 폴더 후보(지시에 나온 폴더 → 최근 세션 폴더 → ~/Projects git 레포, 최근 세션 이름 붙임)와 창 이름 제안. 클라이언트가 선택 모달로 사용자에게 확정받는다 |
+| `open_cli_window(prompt, cwd?, name?, permission_mode?, model?)` | **사용자 화면에 새 터미널 창**(ptyxis, 없으면 gnome-terminal)을 열어 대화형 `claude` 를 첫 지시와 함께 시작. 세션 ID 는 `--session-id` 로 미리 정해 창 등록을 확인한 뒤 `session_id`·`target_label` 을 돌려준다(→ `send_to_session`). 셸을 거치지 않음, 폴더는 홈 안만, 권한 검사 전부 건너뛰기 모드 거부. `run_task` 는 화면 없이 뒤에서 도는 쪽 |
 | `self_check()` | 이 서버가 기대는 Claude Code 내부 형식(세션 기록·창 등록)이 지금도 맞는지 점검. ok / degraded / broken 과 그 영향 |
 | `read_cli_session(cli_session_id, last_n=30, include_tool_output=false)` | 세션 최근 흐름(지시·답·도구 요약) + `state_hint`(working / waiting_for_user / idle) |
 
