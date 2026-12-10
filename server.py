@@ -899,18 +899,25 @@ def _native_choose(opts: list[dict], suggested: dict | None, message: str) -> tu
                 (o.get("window_name") or "(이름 없음)").strip(), o.get("host") or "?",
                 (o.get("window_cwd") or "?").replace(home, "~"),
                 _norm(o.get("last_prompt") or "")[:50], (o["sid"] or "")[:8] or "-"]
+    t0 = time.monotonic()
     try:
         r = subprocess.run(cmd, env=_native_env(), capture_output=True, text=True, timeout=NATIVE_TIMEOUT + 10)
     except (OSError, subprocess.TimeoutExpired) as e:
         _log("native_dialog_error", error=str(e))
         return "error", None
-    if r.returncode == 5:
-        return "timeout", None
+    elapsed = time.monotonic() - t0
+    _log("native_dialog", rc=r.returncode, elapsed_s=round(elapsed, 1), out=r.stdout.strip()[:20])
     if r.returncode != 0:
-        if r.returncode != 1:
-            _log("native_dialog_error", rc=r.returncode, stderr=r.stderr[-300:])
-            return "error", None
-        return "cancel", None
+        # zenity 4.2.1 은 --timeout 이 걸려 있으면 '보내지 않음' 에도 5(시간 초과)를 돌려준다(12-10 실측).
+        # 그래서 종료 코드가 아니라 걸린 시간으로 가른다: 제한 시간 전에 끝났으면 사람이 닫은 것.
+        if r.returncode in (1, 5) and elapsed < NATIVE_TIMEOUT - 1:
+            return "cancel", None
+        if r.returncode == 5:
+            return "timeout", None
+        if r.returncode == 1:
+            return "cancel", None
+        _log("native_dialog_error", rc=r.returncode, stderr=r.stderr[-300:])
+        return "error", None
     picked = r.stdout.strip().split("|")[0]
     chosen = next((o for o in opts if (o["sid"] or "")[:8] == picked and picked != "-"), None)
     return ("accept", chosen) if chosen else ("cancel", None)
@@ -1020,7 +1027,8 @@ async def send_to_session(
     **받을 창은 사용자가 직접 고른다 — 너(모델)는 고를 수 없다.**
     호출하면 사용자에게 열린 창 목록(창 이름·앱·폴더·그 창에 마지막으로 친 지시)과 메시지 앞부분이
     뜬다: 대화 화면 안 드롭다운(지원하는 클라이언트) 또는 사용자 컴퓨터의 바탕화면 확인 창.
-    사용자가 창을 골라 '보내기' 를 눌러야 보내진다. 취소·무응답(약 55초)이면 보내지 않는다(sent=false).
+    사용자가 창을 골라 '보내기' 를 눌러야 보내진다. sent=false 면 outcome 을 보라:
+    declined_by_user(사용자가 거절 — 다시 보내지 마라) / no_response(약 55초 무응답 — 사용자에게 먼저 물어라).
     결과의 chosen_by_user 가 실제로 보낸 창이다 — 사용자에게 그 창 이름으로 보고하라.
 
     - message: 보낼 내용(최대 4000자).
@@ -1071,8 +1079,10 @@ async def send_to_session(
             schema=Choose,
         )
         if res.action != "accept":
-            _log("send_not_confirmed", action=res.action)
-            return {"sent": False, "reason": f"사용자가 승인하지 않음({res.action})"}
+            _log("send_not_confirmed", via="elicitation", action=res.action)
+            return {"sent": False, "outcome": "declined_by_user",
+                    "reason": f"사용자가 선택 양식에서 승인하지 않았다({res.action}).",
+                    "next_step": "다시 보내지 마라. 사용자가 거절했다."}
         chosen = next((o for o in opts if o["label"] == res.data.window), None)
         if chosen is None:
             raise ValueError(f"고른 창을 목록에서 찾지 못했다: {res.data.window!r}")
@@ -1081,10 +1091,21 @@ async def send_to_session(
         action, chosen = await anyio.to_thread.run_sync(lambda: _native_choose(opts, suggested, message))
         if action != "accept":
             _log("send_not_confirmed", via="native", action=action)
-            reason = {"cancel": "사용자가 '보내지 않음'을 눌렀거나 창을 고르지 않음",
-                      "timeout": f"바탕화면 확인 창에서 {NATIVE_TIMEOUT}초 안에 응답이 없음",
-                      "error": "바탕화면 확인 창을 띄우지 못함"}[action]
-            return {"sent": False, "reason": reason}
+            return {
+                "sent": False,
+                "outcome": {"cancel": "declined_by_user", "timeout": "no_response",
+                            "error": "dialog_failed"}[action],
+                "reason": {
+                    "cancel": "사용자가 확인 창에서 '보내지 않음'을 눌렀다(또는 창을 고르지 않고 닫았다). 사용자가 거절한 것이다.",
+                    "timeout": f"바탕화면 확인 창이 {NATIVE_TIMEOUT}초 동안 응답 없이 닫혔다. 사용자가 확인 창을 못 봤을 수 있다.",
+                    "error": "바탕화면 확인 창을 띄우지 못했다.",
+                }[action],
+                "next_step": {
+                    "cancel": "다시 보내지 마라. 사용자가 거절했다. 이유를 묻거나 다른 창으로 보낼지 물어라.",
+                    "timeout": "곧바로 다시 보내지 마라. 사용자에게 확인 창을 봤는지, 지금 컴퓨터 앞에 있는지 먼저 물어라.",
+                    "error": "다시 시도하지 말고 사용자에게 그 창에 직접 입력하도록 안내하라.",
+                }[action],
+            }
         confirmed = "사용자 선택(바탕화면 확인 창)"
     elif CONFIRM_MODE == "client-approval":
         if suggested is None or suggested["sid"] is None:
