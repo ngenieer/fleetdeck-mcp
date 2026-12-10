@@ -489,7 +489,11 @@ def read_cli_session(
             continue
         ts = _local_ts(r.get("timestamp"))
         t = r.get("type")
-        if (u := _user_text(r)) is not None:
+        org = r.get("origin") if isinstance(r.get("origin"), dict) else {}
+        if t == "user" and org.get("kind") == "peer":  # 다른 세션이 보낸 메시지(SendMessage)
+            items.append({"t": ts, "role": "peer", "from": org.get("name"),
+                          "text": str(org.get("body") or "")[:cap]})
+        elif (u := _user_text(r)) is not None:
             items.append({"t": ts, "role": "user", "text": u[:cap]})
         elif t == "assistant":
             for b in (r.get("message") or {}).get("content") or []:
