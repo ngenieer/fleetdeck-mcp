@@ -506,5 +506,80 @@ def read_cli_session(
     return s
 
 
+def _session_toolset(f: Path) -> dict:
+    """세션 기록에서 그 세션이 본 도구 집합을 재구성.
+    api-request-shape(처음부터 실린 도구) + deferred_tools_delta(MCP 연결로 늘고 준 도구) 누적."""
+    upfront: list[str] = []
+    deferred: set[str] = set()
+    failed: list[dict] = []
+    pending: list = []
+    last_ts = None
+    with open(f, "rb") as fh:
+        for ln in fh:
+            if b'"api-request-shape"' not in ln and b'"deferred_tools_delta"' not in ln:
+                continue
+            try:
+                d = json.loads(ln)
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                continue
+            if d.get("type") == "api-request-shape":
+                tools = (d.get("shape") or {}).get("tools") or []
+                upfront = [t.get("name") if isinstance(t, dict) else str(t) for t in tools]
+                last_ts = d.get("timestamp") or last_ts
+            elif d.get("type") == "attachment" and (d.get("attachment") or {}).get("type") == "deferred_tools_delta":
+                a = d["attachment"]
+                deferred |= set(a.get("addedNames") or []) | set(a.get("readdedNames") or [])
+                deferred -= set(a.get("removedNames") or [])
+                failed = a.get("failedMcpServers") or []
+                pending = a.get("pendingMcpServers") or []
+                last_ts = d.get("timestamp") or last_ts
+    names = [n for n in dict.fromkeys(upfront + sorted(deferred)) if n and n != "DeferredToolPlaceholder"]
+    return {"names": names, "failed": failed, "pending": pending, "recorded_at": _local_ts(last_ts)}
+
+
+@mcp.tool()
+def cli_session_tools(session_id: str, include_tool_names: bool = False) -> dict:
+    """그 Claude Code 세션에 연결된 MCP 서버와 도구 목록(세션 기록 기준).
+
+    - mcp_servers: 서버별 도구 수(include_tool_names=true 면 도구 이름까지).
+      서버 이름은 도구 접두어 그대로: claude_ai_* = claude.ai 커넥터, plugin_* = 플러그인,
+      그 밖은 ~/.claude.json·프로젝트 .mcp.json 에 등록된 서버.
+    - builtin_tools: Bash·Read 같은 Claude Code 내장 도구.
+    - failed_mcp_servers / pending_mcp_servers: 연결 실패·대기 중이던 서버.
+    - recorded_at: 이 정보가 마지막으로 기록된 시각. 그 뒤 연결 상태가 바뀌었을 수 있다.
+    session_id 는 list_cli_sessions 의 것(local_... 도 받는다).
+    """
+    _log("cli_session_tools", session_id=session_id)
+    f = _resolve_session(session_id)
+    ts = _session_toolset(f)
+    servers: dict[str, list[str]] = {}
+    builtin: list[str] = []
+    for n in ts["names"]:
+        if n.startswith("mcp__"):
+            parts = n.split("__", 2)
+            servers.setdefault(parts[1], []).append(parts[2] if len(parts) > 2 else n)
+        else:
+            builtin.append(n)
+    summ = _summary(f)
+    return {
+        "session_id": f.stem,
+        "title": summ["title"],
+        "cwd": summ["cwd"],
+        "open": summ["open"],
+        "host": summ.get("host"),
+        "recorded_at": ts["recorded_at"],
+        "mcp_server_count": len(servers),
+        "mcp_servers": {
+            k: (sorted(v) if include_tool_names else len(v)) for k, v in sorted(servers.items())
+        },
+        "builtin_tools": builtin,
+        "failed_mcp_servers": [
+            {"name": x.get("name"), "error": (x.get("errorCode") or x.get("error") or "")[:160]}
+            for x in ts["failed"] if isinstance(x, dict)
+        ],
+        "pending_mcp_servers": ts["pending"],
+    }
+
+
 if __name__ == "__main__":
     mcp.run()
