@@ -1,0 +1,37 @@
+# claude-task-mcp
+
+Claude Desktop 같은 MCP 클라이언트가 이 기계의 Claude Code 에 작업을 맡기고 **최종 답을 돌려받는** 서버.
+내부는 `claude -p <prompt> --output-format json` 이다(Max 구독 CLI, API 키 안 씀).
+
+## 도구
+
+| 도구 | 하는 일 |
+|---|---|
+| `run_task(prompt, cwd?, permission_mode?, allowed_tools?, resume_session_id?, model?, wait_seconds=45)` | 작업 시작. 시간 안에 끝나면 결과, 아니면 `status=running` + `task_id` |
+| `get_task(task_id, wait_seconds=0)` | 상태·결과 조회(최대 50초 대기) |
+| `list_tasks(limit=10)` | 최근 작업 |
+| `cancel_task(task_id)` | 프로세스 그룹 SIGTERM |
+| `list_sessions(limit=10, cwd_contains?)` | 이 기계의 Claude Code 세션(터미널·IDE·run_task) 최근 활동 순. 제목·cwd·첫/마지막 지시·`active_recently` |
+| `read_session(session_id, last_n=30, include_tool_output=false)` | 세션 최근 흐름(지시·답·도구 요약) + `state_hint`(working / waiting_for_user / idle) |
+
+- 작업은 분리 프로세스로 돌고 결과는 `~/.local/state/claude-task-mcp/tasks/<id>/` 에 남는다 → Desktop 타임아웃·재시작 뒤에도 `get_task` 로 받는다.
+- 비대화 모드라 승인 프롬프트가 없다. 허용 안 된 도구는 거부되니 `permission_mode`·`allowed_tools` 로 연다. `bypassPermissions` 는 일부러 막았다.
+- `cost_usd` 는 CLI 가 내는 API 환산치다. Max 구독이면 실제 청구가 아니라 사용량 한도를 쓴다.
+- 세션 읽기는 `~/.claude/projects/*/<session_id>.jsonl` 을 읽는 것뿐(쓰기 없음). 서브에이전트 내부는 뺀다. 도구 출력은 비밀이 섞일 수 있어 기본으로 뺀다.
+- 터미널 세션을 Desktop 에서 이어 시키려면 `run_task(resume_session_id=<그 id>)`. 그 세션이 터미널에서 아직 열려 있으면 두 곳이 같은 기록에 이어 쓰게 되니, 터미널 쪽이 멈춘 뒤에 쓸 것.
+- 기본 cwd 는 `~/Projects`(`CLAUDE_TASK_MCP_CWD` 로 변경).
+
+## 등록 (Claude Desktop, Linux)
+
+`~/.config/Claude/claude_desktop_config.json`:
+
+```json
+"mcpServers": {
+  "claude-task": {
+    "command": "/home/manny/.local/bin/uv",
+    "args": ["run", "--directory", "/home/manny/Projects/claude-task-mcp", "server.py"]
+  }
+}
+```
+
+의존성은 `mcp==1.30.0` 고정(`uv.lock`).

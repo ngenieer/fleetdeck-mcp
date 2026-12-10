@@ -1,0 +1,391 @@
+"""claude-task-mcp — Claude Code 에 작업을 통째로 맡기고 최종 결과를 돌려받는 MCP 서버.
+
+내부에서 `claude -p <prompt> --output-format json` 을 실행한다. 작업은 분리된
+프로세스로 돌고 결과는 상태 디렉터리에 파일로 남으므로, 클라이언트 타임아웃이나
+서버 재시작이 있어도 get_task 로 나중에 받을 수 있다.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import time
+import uuid
+from datetime import datetime
+from pathlib import Path
+
+from mcp.server.fastmcp import FastMCP
+
+STATE_DIR = Path(
+    os.environ.get("CLAUDE_TASK_MCP_STATE", Path.home() / ".local/state/claude-task-mcp")
+) / "tasks"
+DEFAULT_CWD = os.environ.get("CLAUDE_TASK_MCP_CWD", str(Path.home() / "Projects"))
+# bypassPermissions 는 일부러 뺐다: 비대화 모드에서 모든 도구를 무승인으로 열게 된다.
+ALLOWED_MODES = {"acceptEdits", "auto", "manual", "dontAsk", "plan"}
+MAX_WAIT = 50  # Desktop 쪽 도구 호출 타임아웃보다 짧게
+
+mcp = FastMCP("claude-task")
+_procs: dict[str, subprocess.Popen] = {}
+
+
+def _claude_bin() -> str:
+    # Desktop 이 띄우는 프로세스는 PATH 가 짧을 수 있다
+    return shutil.which("claude") or str(Path.home() / ".local/bin/claude")
+
+
+def _task_dir(task_id: str) -> Path:
+    d = (STATE_DIR / task_id).resolve()
+    if d.parent != STATE_DIR.resolve():
+        raise ValueError("bad task_id")
+    return d
+
+
+def _is_running(task_id: str, meta: dict) -> bool:
+    p = _procs.get(task_id)
+    if p is not None:
+        return p.poll() is None
+    # 서버 재시작 뒤: 이 서버의 자식이 아니므로 init 이 거둬 간다 → pid 확인으로 충분
+    try:
+        os.kill(meta["pid"], 0)
+    except (ProcessLookupError, KeyError):
+        return False
+    except PermissionError:
+        return True
+    # pid 재사용 방지: 명령줄에 claude 가 있는지 확인
+    try:
+        cmdline = Path(f"/proc/{meta['pid']}/cmdline").read_bytes()
+        return b"claude" in cmdline
+    except OSError:
+        return False
+
+
+def _status(task_id: str) -> dict:
+    d = _task_dir(task_id)
+    if not (d / "meta.json").exists():
+        return {"task_id": task_id, "status": "unknown", "error": "no such task"}
+    meta = json.loads((d / "meta.json").read_text())
+    out = {
+        "task_id": task_id,
+        "started_at": meta["started_at"],
+        "cwd": meta["cwd"],
+        "prompt": meta["prompt"][:200],
+    }
+    if _is_running(task_id, meta):
+        out["status"] = "running"
+        out["elapsed_s"] = round(time.time() - meta["started_ts"])
+        return out
+
+    raw = (d / "stdout.json").read_text() if (d / "stdout.json").exists() else ""
+    try:
+        res = json.loads(raw)
+    except json.JSONDecodeError:
+        res = None
+    if (d / "cancelled").exists():
+        out["status"] = "cancelled"
+    elif isinstance(res, dict) and "result" in res:
+        out["status"] = "failed" if res.get("is_error") else "done"
+        out["result"] = res.get("result")
+        out["session_id"] = res.get("session_id")
+        out["num_turns"] = res.get("num_turns")
+        out["duration_s"] = round((res.get("duration_ms") or 0) / 1000)
+        out["cost_usd"] = res.get("total_cost_usd")
+    else:
+        out["status"] = "failed"
+        err = (d / "stderr.log").read_text()[-2000:] if (d / "stderr.log").exists() else ""
+        out["error"] = err or raw[-2000:] or "no output"
+    return out
+
+
+def _start(prompt: str, cwd: str | None, permission_mode: str | None,
+           allowed_tools: list[str] | None, resume_session_id: str | None,
+           model: str | None) -> str:
+    cwd = os.path.expanduser(cwd or DEFAULT_CWD)
+    if not os.path.isdir(cwd):
+        raise ValueError(f"cwd 가 없다: {cwd}")
+    if permission_mode and permission_mode not in ALLOWED_MODES:
+        raise ValueError(f"permission_mode 는 {sorted(ALLOWED_MODES)} 중 하나")
+
+    cmd = [_claude_bin(), "-p", prompt, "--output-format", "json"]
+    if permission_mode:
+        cmd += ["--permission-mode", permission_mode]
+    if allowed_tools:
+        cmd += ["--allowedTools", *allowed_tools]
+    if resume_session_id:
+        cmd += ["--resume", resume_session_id]
+    if model:
+        cmd += ["--model", model]
+
+    task_id = datetime.now().strftime("%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
+    d = _task_dir(task_id)
+    d.mkdir(parents=True)
+    with open(d / "stdout.json", "wb") as so, open(d / "stderr.log", "wb") as se:
+        p = subprocess.Popen(
+            cmd, cwd=cwd, stdin=subprocess.DEVNULL, stdout=so, stderr=se,
+            start_new_session=True,  # 서버가 죽어도 작업은 계속, 취소는 그룹째
+        )
+    _procs[task_id] = p
+    (d / "meta.json").write_text(json.dumps({
+        "pid": p.pid, "cwd": cwd, "prompt": prompt,
+        "started_at": datetime.now().isoformat(timespec="seconds"),
+        "started_ts": time.time(), "permission_mode": permission_mode,
+        "allowed_tools": allowed_tools, "resume_session_id": resume_session_id,
+    }, ensure_ascii=False, indent=1))
+    return task_id
+
+
+def _wait(task_id: str, wait_seconds: int) -> dict:
+    deadline = time.time() + max(0, min(wait_seconds, MAX_WAIT))
+    while True:
+        st = _status(task_id)
+        if st["status"] != "running" or time.time() >= deadline:
+            return st
+        time.sleep(1)
+
+
+@mcp.tool()
+def run_task(
+    prompt: str,
+    cwd: str | None = None,
+    permission_mode: str | None = None,
+    allowed_tools: list[str] | None = None,
+    resume_session_id: str | None = None,
+    model: str | None = None,
+    wait_seconds: int = 45,
+) -> dict:
+    """Claude Code 에이전트에게 작업을 맡기고, 끝나면 최종 답(result)을 돌려준다.
+
+    wait_seconds(최대 50) 안에 안 끝나면 status=running 과 task_id 를 돌려준다.
+    그때는 get_task(task_id, wait_seconds=50) 를 반복 호출해 결과를 받는다.
+
+    - cwd: 작업 디렉터리(기본 ~/Projects). 그 디렉터리의 CLAUDE.md·설정이 적용된다.
+    - permission_mode: acceptEdits | auto | manual | dontAsk | plan. 생략하면 사용자 설정을 따른다.
+      비대화 모드라 승인 프롬프트를 띄울 수 없으므로, 허용 안 된 도구는 거부된다.
+    - allowed_tools: 추가로 허용할 도구 규칙, 예: ["Bash(git log:*)", "Edit"].
+    - resume_session_id: 이전 결과의 session_id 를 주면 그 대화를 이어서 시킨다.
+    """
+    task_id = _start(prompt, cwd, permission_mode, allowed_tools, resume_session_id, model)
+    return _wait(task_id, wait_seconds)
+
+
+@mcp.tool()
+def get_task(task_id: str, wait_seconds: int = 0) -> dict:
+    """작업 상태·결과를 본다. wait_seconds(최대 50) 동안 끝나기를 기다릴 수 있다.
+
+    status: running | done | failed | cancelled | unknown
+    """
+    return _wait(task_id, wait_seconds)
+
+
+@mcp.tool()
+def list_tasks(limit: int = 10) -> list[dict]:
+    """최근 작업 목록(새 것부터). 결과 본문은 빼고 상태만."""
+    if not STATE_DIR.exists():
+        return []
+    ids = sorted((p.name for p in STATE_DIR.iterdir() if p.is_dir()), reverse=True)
+    rows = []
+    for tid in ids[: max(1, min(limit, 50))]:
+        st = _status(tid)
+        st.pop("result", None)
+        st.pop("error", None)
+        rows.append(st)
+    return rows
+
+
+@mcp.tool()
+def cancel_task(task_id: str) -> dict:
+    """실행 중인 작업을 멈춘다(프로세스 그룹에 SIGTERM)."""
+    d = _task_dir(task_id)
+    if not (d / "meta.json").exists():
+        return {"task_id": task_id, "status": "unknown"}
+    meta = json.loads((d / "meta.json").read_text())
+    if not _is_running(task_id, meta):
+        return _status(task_id)
+    (d / "cancelled").touch()
+    try:
+        os.killpg(meta["pid"], signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    return _wait(task_id, 5)
+
+
+# ---------------------------------------------------------------------------
+# 터미널 등에서 돈 Claude Code 세션 읽기 (~/.claude/projects/<폴더>/<세션>.jsonl)
+# ---------------------------------------------------------------------------
+
+PROJECTS_DIR = Path.home() / ".claude/projects"
+_UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+
+
+def _read_head(f: Path, n: int) -> list[dict]:
+    with open(f, "rb") as fh:
+        chunk = fh.read(n)
+    return _parse_lines(chunk, drop_last=len(chunk) == n)
+
+
+def _read_tail(f: Path, n: int) -> list[dict]:
+    size = f.stat().st_size
+    with open(f, "rb") as fh:
+        fh.seek(max(0, size - n))
+        chunk = fh.read()
+    if size > n:  # 잘린 첫 줄 버림
+        chunk = chunk.split(b"\n", 1)[-1]
+    return _parse_lines(chunk)
+
+
+def _parse_lines(chunk: bytes, drop_last: bool = False) -> list[dict]:
+    lines = chunk.split(b"\n")
+    if drop_last:
+        lines = lines[:-1]
+    out = []
+    for ln in lines:
+        try:
+            out.append(json.loads(ln))
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            continue
+    return out
+
+
+def _user_text(rec: dict) -> str | None:
+    """사람이 친 프롬프트만(도구 결과·시스템 주입 제외)."""
+    if rec.get("type") != "user" or rec.get("isSidechain") or rec.get("isMeta"):
+        return None
+    c = (rec.get("message") or {}).get("content")
+    if isinstance(c, str):
+        text = c
+    elif isinstance(c, list):
+        text = "\n".join(x.get("text", "") for x in c if x.get("type") == "text")
+    else:
+        return None
+    text = text.strip()
+    if not text or text.startswith(("<command-", "<local-command", "<system-reminder")):
+        return None
+    return text
+
+
+def _local_ts(ts: str | None) -> str:
+    """기록의 UTC(Z) 시각 → 이 기계 현지 시각."""
+    if not ts:
+        return ""
+    try:
+        return datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%dT%H:%M:%S")
+    except ValueError:
+        return ts[:19]
+
+
+def _session_file(session_id: str) -> Path:
+    if not _UUID.match(session_id):
+        raise ValueError("session_id 는 UUID 형식")
+    hits = list(PROJECTS_DIR.glob(f"*/{session_id}.jsonl"))
+    if not hits:
+        raise ValueError(f"세션 없음: {session_id}")
+    return hits[0]
+
+
+def _summary(f: Path) -> dict:
+    head = _read_head(f, 128 * 1024)
+    tail = _read_tail(f, 256 * 1024)
+    cwd = next((r.get("cwd") for r in head if r.get("cwd")), None)
+    entry = next((r.get("entrypoint") for r in head if r.get("entrypoint")), None)
+    first = next((t for r in head if (t := _user_text(r))), None)
+    title = next((r.get("aiTitle") for r in reversed(tail) if r.get("type") == "ai-title"), None)
+    last_prompt = next((t for r in reversed(tail) if (t := _user_text(r))), None)
+    age = time.time() - f.stat().st_mtime
+    return {
+        "session_id": f.stem,
+        "title": title,
+        "cwd": cwd,
+        "entrypoint": entry,  # cli = 터미널 대화형, sdk-cli 등 = -p/SDK
+        "last_activity": datetime.fromtimestamp(f.stat().st_mtime).isoformat(timespec="seconds"),
+        "active_recently": age < 120,
+        "first_prompt": (first or "")[:200],
+        "last_prompt": last_prompt[:200] if last_prompt else None,
+    }
+
+
+@mcp.tool()
+def list_sessions(limit: int = 10, cwd_contains: str | None = None) -> list[dict]:
+    """이 기계의 Claude Code 세션(터미널·IDE·run_task 포함)을 최근 활동 순으로 보여준다.
+
+    - cwd_contains: 작업 디렉터리 경로에 이 문자열이 들어간 것만 (예: "miriboa").
+    - active_recently=true 면 최근 2분 안에 기록이 늘어난 세션(지금 돌고 있을 가능성).
+    session_id 는 read_session 으로 읽거나 run_task(resume_session_id=...) 로 이어 시킬 때 쓴다.
+    """
+    if not PROJECTS_DIR.exists():
+        return []
+    files = sorted(PROJECTS_DIR.glob("*/*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
+    limit = max(1, min(limit, 50))
+    out = []
+    for f in files:
+        if not _UUID.match(f.stem):
+            continue
+        s = _summary(f)
+        if cwd_contains and cwd_contains not in (s["cwd"] or ""):
+            continue
+        out.append(s)
+        if len(out) >= limit:
+            break
+    return out
+
+
+@mcp.tool()
+def read_session(
+    session_id: str,
+    last_n: int = 30,
+    include_tool_output: bool = False,
+    max_chars_per_item: int = 1500,
+) -> dict:
+    """세션의 최근 흐름을 읽는다: 사용자 지시, Claude 답, 쓴 도구(요약).
+
+    - last_n: 최근 항목 수(최대 200).
+    - include_tool_output: 도구 출력(명령 결과 등)도 포함. 기본 꺼짐 — 출력에
+      토큰·.env 값 같은 비밀이 섞일 수 있으니 필요할 때만 켠다.
+    서브에이전트 내부 흐름은 뺀다.
+    """
+    f = _session_file(session_id)
+    last_n = max(1, min(last_n, 200))
+    cap = max(200, min(max_chars_per_item, 8000))
+    recs = _read_tail(f, 8 * 1024 * 1024)
+
+    items: list[dict] = []
+    for r in recs:
+        if r.get("isSidechain"):
+            continue
+        ts = _local_ts(r.get("timestamp"))
+        t = r.get("type")
+        if (u := _user_text(r)) is not None:
+            items.append({"t": ts, "role": "user", "text": u[:cap]})
+        elif t == "assistant":
+            for b in (r.get("message") or {}).get("content") or []:
+                if b.get("type") == "text" and b.get("text", "").strip():
+                    items.append({"t": ts, "role": "claude", "text": b["text"][:cap]})
+                elif b.get("type") == "tool_use":
+                    inp = b.get("input") or {}
+                    desc = inp.get("description") or inp.get("command") or inp.get("file_path") \
+                        or inp.get("pattern") or inp.get("prompt") or ""
+                    items.append({"t": ts, "role": "tool", "text": f"{b.get('name')}: {str(desc)[:300]}"})
+        elif t == "user" and include_tool_output:
+            for b in (r.get("message") or {}).get("content") or []:
+                if isinstance(b, dict) and b.get("type") == "tool_result":
+                    c = b.get("content")
+                    if isinstance(c, list):
+                        c = "\n".join(x.get("text", "") for x in c if isinstance(x, dict))
+                    items.append({"t": ts, "role": "tool_output", "text": str(c)[:cap]})
+
+    last = items[-1]["role"] if items else None
+    s = _summary(f)
+    s["state_hint"] = (
+        "working" if s["active_recently"] and last in ("tool", "tool_output", "user")
+        else "waiting_for_user" if last == "claude"
+        else "idle"
+    )
+    s["items"] = items[-last_n:]
+    s["items_total_in_window"] = len(items)
+    return s
+
+
+if __name__ == "__main__":
+    mcp.run()
