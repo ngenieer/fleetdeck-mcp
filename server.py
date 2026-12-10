@@ -69,7 +69,9 @@ _INSTR_COMMON = """\
 - 열려 있는 창에 일을 시키려면 send_to_session 을 쓴다. run_task 의 resume_session_id 로 열린 창의 세션을 이어 돌리지 마라
   (그 창 화면에는 안 보이고 같은 세션이 둘로 갈라진다).
 - read_cli_session 은 기본으로 도구 출력을 빼고 읽는다. 사용자가 원할 때만 include_tool_output 을 켠다(비밀값이 섞일 수 있다).
-- 세션 ID 는 사람 화면에 안 보인다. 사용자에게 창을 말할 때는 창 이름·앱·폴더·그 창에 마지막으로 친 지시로 말한다."""
+- 세션 ID 는 사람 화면에 안 보인다. 사용자에게 창을 말할 때는 창 이름·앱·폴더·그 창에 마지막으로 친 지시로 말한다.
+- send_to_session 은 받은 창의 답을 그 창 기록에서 읽어 reply 로 돌려준다(SendMessage 답장은 너에게 오지 않는다).
+  reply_status=still_working 이면 get_reply 로 나중에 받는다."""
 
 _INSTR_PICKER = """
 - **다른 창에 메시지를 보낼 때마다 반드시**: list_cli_sessions(open_only=true) 로 열린 창을 받고, 선택 UI(대화 화면 선택 모달·선택지
@@ -871,6 +873,80 @@ def _find_peer_delivery(f: Path, body: str, since_ts: float) -> dict | None:
     return None
 
 
+REPLY_NOTE = ("\n\n(claude-cli 전달 안내: 보낸 쪽은 SendMessage 답장을 받을 수 없다. "
+              "답은 SendMessage 로 보내지 말고 이 창에 그대로 적어라 — 보낸 쪽이 이 창 기록에서 읽어 간다.)")
+
+
+def _ts(r: dict) -> float | None:
+    try:
+        return datetime.fromisoformat(r["timestamp"].replace("Z", "+00:00")).timestamp()
+    except (KeyError, ValueError, AttributeError):
+        return None
+
+
+def _reply_scan(f: Path, body: str | None = None, since_ts: float = 0.0) -> dict:
+    """받는 창 기록에서 (body 가 같은) 마지막 peer 메시지 뒤로 그 창이 적은 답을 모은다.
+    턴 끝 표시는 system/turn_duration(2.1.341 실측). 사용자가 새로 친 지시가 끼면 거기서 멈춘다."""
+    recs = _read_tail(f, 4 * 1024 * 1024)
+    want = _norm(body) if body else None
+    idx = None
+    for i in range(len(recs) - 1, -1, -1):
+        r = recs[i]
+        org = r.get("origin") if isinstance(r.get("origin"), dict) else {}
+        if r.get("type") != "user" or org.get("kind") != "peer":
+            continue
+        ts = _ts(r)
+        if ts is not None and ts < since_ts - 5:
+            break
+        if want is None or _norm(str(org.get("body") or "")).startswith(want[:200]):
+            idx = i
+            break
+    if idx is None:
+        return {"found": False}
+    peer = recs[idx]
+    texts, done, ended_by = [], False, None
+    for r in recs[idx + 1:]:
+        if r.get("isSidechain"):
+            continue
+        t = r.get("type")
+        if t == "system" and r.get("subtype") == "turn_duration":
+            done, ended_by = True, "turn_end"
+            break
+        if t == "user" and _user_text(r):
+            done, ended_by = True, "user_typed_next"
+            break
+        if t == "assistant":
+            c = (r.get("message") or {}).get("content")
+            if isinstance(c, str):
+                c = [{"type": "text", "text": c}]
+            for b in c or []:
+                if isinstance(b, dict) and b.get("type") == "text" and b.get("text", "").strip():
+                    texts.append(b["text"].strip())
+    return {"found": True, "message_at": _local_ts(peer.get("timestamp", "")),
+            "message": str((peer.get("origin") or {}).get("body") or "")[:300],
+            "reply": "\n\n".join(texts), "done": done, "ended_by": ended_by}
+
+
+def _wait_reply(sid: str, body: str | None, since_ts: float, wait_seconds: int) -> dict:
+    f = _resolve_session(sid)
+    deadline = time.time() + max(0, wait_seconds)
+    while True:
+        r = _reply_scan(f, body, since_ts)
+        if r.get("done") or time.time() >= deadline:
+            break
+        time.sleep(2)
+    if not r.get("found"):
+        return {"reply_status": "message_not_found"}
+    out = {"reply_status": "done" if r["done"] else "still_working", "reply": r["reply"] or None,
+           "message_at": r["message_at"]}
+    if r["ended_by"] == "user_typed_next":
+        out["reply_note"] = "그 창에서 사용자가 새 지시를 쳐서 답이 거기서 끊겼다."
+    if not r["done"]:
+        out["reply_note"] = ("그 창이 아직 처리 중이다. 끝난 답은 get_reply(cli_session_id=...) 로 다시 받는다"
+                             "(지금까지 적은 부분은 reply).")
+    return out
+
+
 # 받을 창은 사람이 확인한다(12-10 오너 결정: 여러 창이 열려 있을 때 엉뚱한 창으로 가는 것 방지).
 # 확인 수단 우선순위(CLAUDE_CLI_MCP_CONFIRM=auto):
 #  1) 클라이언트 선택 양식(elicitation form) — 대화 화면 안 드롭다운
@@ -1057,7 +1133,9 @@ _SEND_DOC_DIALOG = """지금 열려 있는 Claude Code 창(터미널·VS Code·D
     - expect_cwd: (선택) 제안한 창의 작업 폴더에 이 문자열이 없으면 묻기 전에 거부한다(예: "sizlon-platform").
     - 결과: chosen_by_user(사용자가 고른 창), changed_from_suggestion(제안과 다른 창을 골랐는지),
       delivered=true 는 받는 창 기록에 같은 본문이 실제로 들어온 것을 대조해 확인한 것.
-      답은 기다리지 않는다: 잠시 뒤 read_cli_session(cli_session_id=...) 으로 읽는다.
+    - wait_reply_seconds: 받은 창이 답을 마칠 때까지 기다리는 시간(기본 40, 0=안 기다림). 받는 창은 SendMessage 로
+      답할 수 없으니(보조 세션은 전달 뒤 끝난다) 서버가 그 창 기록에서 답을 읽어 reply 로 돌려준다.
+      reply_status=still_working 이면 get_reply(cli_session_id=target_session_id) 로 나중에 받는다.
     - 내부적으로 짧은 보조 세션(claude -p, 기본 haiku, 메시지 도구만)을 한 번 돌린다(약 4초).
     """
 _SEND_DOC_PICKER = """지금 열려 있는 Claude Code 창(터미널·VS Code·Desktop Code 탭)에 메시지를 보낸다.
@@ -1082,7 +1160,9 @@ _SEND_DOC_PICKER = """지금 열려 있는 Claude Code 창(터미널·VS Code·D
     - expect_cwd: (선택) 제안한 창의 작업 폴더에 이 문자열이 없으면 묻기 전에 거부한다(예: "sizlon-platform").
     - 결과: chosen_by_user(사용자가 고른 창), changed_from_suggestion(제안과 다른 창을 골랐는지),
       delivered=true 는 받는 창 기록에 같은 본문이 실제로 들어온 것을 대조해 확인한 것.
-      답은 기다리지 않는다: 잠시 뒤 read_cli_session(cli_session_id=...) 으로 읽는다.
+    - wait_reply_seconds: 받은 창이 답을 마칠 때까지 기다리는 시간(기본 40, 0=안 기다림). 받는 창은 SendMessage 로
+      답할 수 없으니(보조 세션은 전달 뒤 끝난다) 서버가 그 창 기록에서 답을 읽어 reply 로 돌려준다.
+      reply_status=still_working 이면 get_reply(cli_session_id=target_session_id) 로 나중에 받는다.
     - 내부적으로 짧은 보조 세션(claude -p, 기본 haiku, 메시지 도구만)을 한 번 돌린다(약 4초).
     """
 
@@ -1095,6 +1175,7 @@ async def send_to_session(
     target_label: str | None = None,
     expect_cwd: str | None = None,
     wait_seconds: int = 45,
+    wait_reply_seconds: int = 40,
 ) -> dict:
 
     if not message or not message.strip():
@@ -1178,13 +1259,27 @@ async def send_to_session(
             "그래서 보내지 않는다. 사용자가 그 창에 직접 입력하게 안내하라."
         )
 
-    out = await anyio.to_thread.run_sync(lambda: _deliver(chosen, message, wait_seconds))
+    full = message + REPLY_NOTE
+    sent_at = time.time()
+    out = await anyio.to_thread.run_sync(lambda: _deliver(chosen, full, wait_seconds))
+    if out.get("delivered") and wait_reply_seconds > 0:
+        out.update(await anyio.to_thread.run_sync(
+            lambda: _wait_reply(chosen["sid"], full, sent_at, min(wait_reply_seconds, 120))))
     out["sent"] = True
     out["confirmed"] = confirmed
     out["chosen_by_user"] = chosen["label"]
     out["suggested"] = suggested["label"] if suggested else None
     out["changed_from_suggestion"] = bool(suggested) and chosen is not suggested
     return out
+
+
+@mcp.tool()
+def get_reply(cli_session_id: str, wait_seconds: int = 45) -> dict:
+    """send_to_session 으로 보낸 마지막 메시지에 그 창이 적은 답을 받는다.
+    그 창이 아직 처리 중이면 최대 wait_seconds(≤55) 기다린다. reply_status: done / still_working / message_not_found.
+    - cli_session_id: send_to_session 결과의 target_session_id(앞 8자 이상)."""
+    sid = _resolve_session(cli_session_id).stem
+    return {"cli_session_id": sid, **_wait_reply(sid, None, 0.0, min(max(wait_seconds, 0), 55))}
 
 
 KNOWN_GOOD_CLI_VERSION = "2.1.341"  # 기록·등록 형식을 마지막으로 실물 대조한 Claude Code 버전

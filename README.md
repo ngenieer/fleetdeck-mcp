@@ -14,6 +14,7 @@ Claude Desktop 같은 MCP 클라이언트가 이 기계의 Claude Code 에 작�
 | `list_cli_sessions(limit=10, cwd_contains?, open_only=false)` | 이 기계의 Claude Code 세션(터미널·IDE·run_task). 열린 창(`open`) 먼저, 그다음 최근 활동 순. 제목·cwd·첫/마지막 지시·창 이름·`host`(VS Code·Ptyxis 터미널·Claude Desktop 등, 조상 프로세스로 판정)·`window_status`(idle/busy) |
 | `cli_session_tools(cli_session_id, include_tool_names=false)` | 그 세션에 연결된 MCP 서버별 도구 수(또는 이름)·내장 도구·연결 실패 서버. 세션 기록의 `api-request-shape` + `deferred_tools_delta` 누적으로 재구성(`recorded_at` 이후 변화는 모름) |
 | `send_to_session(message, target?, expect_cwd?, wait_seconds=45)` | **열린 창**에 메시지 전송. **받을 창은 사람이 직접 고른다**: 대화 화면 선택 양식(elicitation)이 있으면 그것, 없으면 **서버가 바탕화면 확인 창(zenity)** 을 띄운다(창 이름·앱·폴더·그 창에 마지막으로 친 지시, 제안 창 미리 선택 — 세션 ID 는 사람에게 안 보이는 숨은 칸으로만 짚는다). '보내기' 를 눌러야 보내고, 안 보내면 `outcome` 으로 구분: `declined_by_user`(거절 — 다시 보내지 말 것) / `no_response`(55초 무응답 — 사용자에게 먼저 물을 것) / `dialog_failed`. 둘 다 안 되면 보내지 않음. 받는 창 기록과 본문 대조로 `delivered` 확인 |
+| `get_reply(cli_session_id, wait_seconds=45)` | `send_to_session` 으로 보낸 마지막 메시지에 그 창이 적은 답. 턴 끝(`system/turn_duration`)까지 기다림 |
 | `self_check()` | 이 서버가 기대는 Claude Code 내부 형식(세션 기록·창 등록)이 지금도 맞는지 점검. ok / degraded / broken 과 그 영향 |
 | `read_cli_session(cli_session_id, last_n=30, include_tool_output=false)` | 세션 최근 흐름(지시·답·도구 요약) + `state_hint`(working / waiting_for_user / idle) |
 
@@ -62,3 +63,10 @@ Claude Desktop 같은 MCP 클라이언트가 이 기계의 Claude Code 에 작�
 서버가 뜰 때 `self_check` 를 한 번 돌려 로그에 남긴다(`startup_self_check`). `KNOWN_GOOD_CLI_VERSION` 은 형식을 마지막으로 실물 대조한 버전.
 
 회귀 시험(실제 ~/.claude 안 건드림, 보조 세션 안 띄움): `.venv/bin/python tests/test_format_guard.py`
+
+## 답장 받기 (12-10)
+
+보조 세션(`claude -p`)은 전달 뒤 끝나므로 받는 창이 SendMessage 로 답하면 아무 데도 안 간다. 그래서:
+- 보내는 본문 끝에 안내 한 줄을 붙인다: "답은 SendMessage 로 보내지 말고 이 창에 적어라 — 보낸 쪽이 이 창 기록에서 읽는다."
+- `send_to_session` 은 전달 뒤 `wait_reply_seconds`(기본 40, 최대 120) 동안 받는 창 기록에서 그 메시지 뒤의 답을 모아 `reply` 로 돌려준다. 턴 끝 표시는 `system`/`turn_duration`(2.1.341 실측), 사용자가 그 창에 새 지시를 치면 거기서 끊는다.
+- 시간 안에 안 끝나면 `reply_status=still_working` + 지금까지의 답, 나머지는 `get_reply` 로.
