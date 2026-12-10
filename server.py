@@ -29,12 +29,27 @@ DEFAULT_CWD = os.environ.get("CLAUDE_CLI_MCP_CWD", str(Path.home() / "Projects")
 ALLOWED_MODES = {"acceptEdits", "auto", "manual", "dontAsk", "plan"}
 MAX_WAIT = 50  # Desktop 쪽 도구 호출 타임아웃보다 짧게
 
-mcp = FastMCP("claude-cli")
+def _log(event: str, **kw) -> None:
+    """stderr 기록 (Desktop 은 logs/mcp-server-claude-cli.log 에 남긴다)."""
+    print(f"[claude-cli] {event} {json.dumps(kw, ensure_ascii=False, default=str)[:600]}",
+          file=sys.stderr, flush=True)
 
 
-def _log(tool: str, **kw) -> None:
-    """도구 호출 기록 → stderr (Desktop 은 logs/mcp-server-claude-cli.log 에 남긴다)."""
-    print(f"[claude-cli] {tool} {json.dumps(kw, ensure_ascii=False)[:300]}", file=sys.stderr, flush=True)
+class _LoggedFastMCP(FastMCP):
+    """모든 도구 호출을 인자 검사보다 앞에서 기록한다: 도구 이름·원본 인자·오류.
+    (12-10 Desktop 호출 하나가 인자 로그 없이 실패한 일 — 무엇이 왔는지 남기려고)"""
+
+    async def call_tool(self, name, arguments):
+        _log("call", tool=name, args=arguments)
+        try:
+            out = await super().call_tool(name, arguments)
+        except Exception as e:
+            _log("call_error", tool=name, error=f"{type(e).__name__}: {e}")
+            raise
+        return out
+
+
+mcp = _LoggedFastMCP("claude-cli")
 _procs: dict[str, subprocess.Popen] = {}
 
 
@@ -424,10 +439,9 @@ def list_cli_sessions(
     - open=true 면 그 세션의 창(프로세스)이 살아 있다. window_status 는 Claude Code 가
       스스로 적는 상태(idle 등), window_name 은 창 이름.
     - active_recently=true 면 최근 2분 안에 기록이 늘어난 세션.
-    session_id 는 read_cli_session 으로 읽거나 run_task(resume_session_id=...) 로 이어 시킬 때 쓴다.
+    그 session_id 값을 read_cli_session·cli_session_tools 의 cli_session_id 로 넘겨 읽거나 run_task(resume_session_id=...) 로 이어 시킬 때 쓴다.
     단 open=true 인 세션을 이어 시키면 열린 창과 기록이 섞이니 피한다.
     """
-    _log("list_cli_sessions", limit=limit, cwd_contains=cwd_contains, open_only=open_only)
     if not PROJECTS_DIR.exists():
         return []
     opened = _open_sessions()
@@ -449,22 +463,22 @@ def list_cli_sessions(
 
 @mcp.tool()
 def read_cli_session(
-    session_id: str,
+    cli_session_id: str,
     last_n: int = 30,
     include_tool_output: bool = False,
     max_chars_per_item: int = 1500,
 ) -> dict:
     """CLI 세션의 최근 흐름을 읽는다: 사용자 지시, Claude 답, 쓴 도구(요약).
 
-    session_id: list_cli_sessions 의 session_id. Desktop 내장 도구의 local_... ID 도 받는다.
+    cli_session_id: list_cli_sessions 가 준 session_id 값. Desktop 내장 도구의 local_... ID 도 받는다.
+    (인자 이름이 session_id 가 아닌 것은 일부러다: Desktop 이 그 이름의 인자를 따로 다룬다.)
 
     - last_n: 최근 항목 수(최대 200).
     - include_tool_output: 도구 출력(명령 결과 등)도 포함. 기본 꺼짐 — 출력에
       토큰·.env 값 같은 비밀이 섞일 수 있으니 필요할 때만 켠다.
     서브에이전트 내부 흐름은 뺀다.
     """
-    _log("read_cli_session", session_id=session_id)
-    f = _resolve_session(session_id)
+    f = _resolve_session(cli_session_id)
     last_n = max(1, min(last_n, 200))
     cap = max(200, min(max_chars_per_item, 8000))
     recs = _read_tail(f, 8 * 1024 * 1024)
@@ -538,7 +552,7 @@ def _session_toolset(f: Path) -> dict:
 
 
 @mcp.tool()
-def cli_session_tools(session_id: str, include_tool_names: bool = False) -> dict:
+def cli_session_tools(cli_session_id: str, include_tool_names: bool = False) -> dict:
     """그 Claude Code 세션에 연결된 MCP 서버와 도구 목록(세션 기록 기준).
 
     - mcp_servers: 서버별 도구 수(include_tool_names=true 면 도구 이름까지).
@@ -547,10 +561,9 @@ def cli_session_tools(session_id: str, include_tool_names: bool = False) -> dict
     - builtin_tools: Bash·Read 같은 Claude Code 내장 도구.
     - failed_mcp_servers / pending_mcp_servers: 연결 실패·대기 중이던 서버.
     - recorded_at: 이 정보가 마지막으로 기록된 시각. 그 뒤 연결 상태가 바뀌었을 수 있다.
-    session_id 는 list_cli_sessions 의 것(local_... 도 받는다).
+    cli_session_id: list_cli_sessions 가 준 session_id 값(local_... 도 받는다).
     """
-    _log("cli_session_tools", session_id=session_id)
-    f = _resolve_session(session_id)
+    f = _resolve_session(cli_session_id)
     ts = _session_toolset(f)
     servers: dict[str, list[str]] = {}
     builtin: list[str] = []

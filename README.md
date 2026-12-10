@@ -12,14 +12,14 @@ Claude Desktop 같은 MCP 클라이언트가 이 기계의 Claude Code 에 작�
 | `list_tasks(limit=10)` | 최근 작업 |
 | `cancel_task(task_id)` | 프로세스 그룹 SIGTERM |
 | `list_cli_sessions(limit=10, cwd_contains?, open_only=false)` | 이 기계의 Claude Code 세션(터미널·IDE·run_task). 열린 창(`open`) 먼저, 그다음 최근 활동 순. 제목·cwd·첫/마지막 지시·창 이름·`host`(VS Code·Ptyxis 터미널·Claude Desktop 등, 조상 프로세스로 판정)·`window_status`(idle/busy) |
-| `cli_session_tools(session_id, include_tool_names=false)` | 그 세션에 연결된 MCP 서버별 도구 수(또는 이름)·내장 도구·연결 실패 서버. 세션 기록의 `api-request-shape` + `deferred_tools_delta` 누적으로 재구성(`recorded_at` 이후 변화는 모름) |
-| `read_cli_session(session_id, last_n=30, include_tool_output=false)` | 세션 최근 흐름(지시·답·도구 요약) + `state_hint`(working / waiting_for_user / idle) |
+| `cli_session_tools(cli_session_id, include_tool_names=false)` | 그 세션에 연결된 MCP 서버별 도구 수(또는 이름)·내장 도구·연결 실패 서버. 세션 기록의 `api-request-shape` + `deferred_tools_delta` 누적으로 재구성(`recorded_at` 이후 변화는 모름) |
+| `read_cli_session(cli_session_id, last_n=30, include_tool_output=false)` | 세션 최근 흐름(지시·답·도구 요약) + `state_hint`(working / waiting_for_user / idle) |
 
 - 작업은 분리 프로세스로 돌고 결과는 `~/.local/state/claude-cli-mcp/tasks/<id>/` 에 남는다 → Desktop 타임아웃·재시작 뒤에도 `get_task` 로 받는다.
 - 비대화 모드라 승인 프롬프트가 없다. 허용 안 된 도구는 거부되니 `permission_mode`·`allowed_tools` 로 연다. `bypassPermissions` 는 일부러 막았다.
 - `cost_usd` 는 CLI 가 내는 API 환산치다. Max 구독이면 실제 청구가 아니라 사용량 한도를 쓴다.
 - Desktop 에는 자체 Code 세션용 내장 `list_sessions`·`get_session` 이 있다. 이름 충돌을 피하려고 `_cli_` 를 붙였다. `read_cli_session` 은 내장 도구의 `local_<uuid>` ID 도 받아 `cliSessionId` 로 바꿔 읽는다(UUID 앞 8자 이상도 됨).
-- 도구 호출 인자는 stderr 로 남는다 → `~/.config/Claude/logs/mcp-server-claude-cli.log`.
+- 모든 도구 호출(이름·원본 인자·오류)을 인자 검사 앞에서 stderr 로 남긴다. 세션 ID 인자 이름이 `session_id` 가 아니라 `cli_session_id` 인 것은 Desktop 이 `session_id` 이름을 따로 다루기 때문(12-10 Desktop 호출이 인자 없이 실패한 일) → `~/.config/Claude/logs/mcp-server-claude-cli.log`.
 - 열린 창 판정은 Claude Code 가 실행 중 쓰는 `~/.claude/sessions/<pid>.json` 을 읽고, `/proc/<pid>/stat` 시작 시각이 `procStart` 와 같을 때만 열린 것으로 친다(죽은 등록·pid 재사용 제외).
 - 세션 읽기는 `~/.claude/projects/*/<session_id>.jsonl` 을 읽는 것뿐(쓰기 없음). 서브에이전트 내부는 뺀다. 도구 출력은 비밀이 섞일 수 있어 기본으로 뺀다.
 - 터미널 세션을 Desktop 에서 이어 시키려면 `run_task(resume_session_id=<그 id>)`. 그 세션이 터미널에서 아직 열려 있으면 두 곳이 같은 기록에 이어 쓰게 되니, 터미널 쪽이 멈춘 뒤에 쓸 것.
