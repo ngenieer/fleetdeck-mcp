@@ -888,17 +888,17 @@ def _native_choose(opts: list[dict], suggested: dict | None, message: str) -> tu
     cmd = ["zenity", "--list", "--radiolist",
            "--title=Claude: 다른 Claude Code 창에 메시지 보내기",
            "--text=" + "Claude 가 아래 메시지를 다른 창에 보내려 합니다. <b>받을 창을 고르고 '보내기'</b>를 누르세요.\n"
-                       f"제안된 창: {html.escape(suggested['stable_label']) if suggested else '(없음)'}\n\n"
+                       f"제안된 창: {html.escape(suggested['label']) if suggested else '(없음)'}\n\n"
                        f"<tt>{html.escape(preview)}</tt>",
            "--column=선택", "--column=창 이름", "--column=앱", "--column=작업 폴더",
-           "--column=그 창에 마지막으로 친 지시", "--column=ID",
-           "--print-column=6", "--width=1150", "--height=460",
+           "--column=그 창에 마지막으로 친 지시", "--column=key",
+           "--print-column=6", "--hide-column=6", "--width=1150", "--height=460",
            "--ok-label=보내기", "--cancel-label=보내지 않음", f"--timeout={NATIVE_TIMEOUT}"]
-    for o in opts:
+    for i, o in enumerate(opts):
         cmd += ["TRUE" if suggested is not None and o is suggested else "FALSE",
                 (o.get("window_name") or "(이름 없음)").strip(), o.get("host") or "?",
                 (o.get("window_cwd") or "?").replace(home, "~"),
-                _norm(o.get("last_prompt") or "")[:50], (o["sid"] or "")[:8] or "-"]
+                _norm(o.get("last_prompt") or "")[:50], str(i)]  # 숨은 칸: 몇 번째 항목인지
     t0 = time.monotonic()
     try:
         r = subprocess.run(cmd, env=_native_env(), capture_output=True, text=True, timeout=NATIVE_TIMEOUT + 10)
@@ -919,7 +919,7 @@ def _native_choose(opts: list[dict], suggested: dict | None, message: str) -> tu
         _log("native_dialog_error", rc=r.returncode, stderr=r.stderr[-300:])
         return "error", None
     picked = r.stdout.strip().split("|")[0]
-    chosen = next((o for o in opts if (o["sid"] or "")[:8] == picked and picked != "-"), None)
+    chosen = opts[int(picked)] if picked.isdigit() and int(picked) < len(opts) else None
     return ("accept", chosen) if chosen else ("cancel", None)
 
 
@@ -933,15 +933,11 @@ def _window_options() -> list[dict]:
     if not _open_sessions_registry():
         opts += [{"sid": None, **u} for u in _FALLBACK_CACHE["unmatched"]]
     home = str(Path.home())
-    seen: set[str] = set()
     for o in opts:
         cwd = (o.get("window_cwd") or "?").replace(home, "~")
+        # 사람에게 보이는 설명에는 세션 ID 를 넣지 않는다(창 화면에 안 보여 단서가 못 된다).
+        # 어느 창인지는 ID(sid) 로 서버가 짚고, 사람은 이름·앱·폴더·마지막 지시로 알아본다.
         stable = f"{(o.get('window_name') or '(이름 없음)').strip()} — {o.get('host') or '?'} · {cwd}"
-        if o["sid"]:
-            stable += f" · ID {o['sid'][:8]}"
-        while stable in seen:
-            stable += "'"
-        seen.add(stable)
         last = None
         if o["sid"]:
             try:
@@ -952,6 +948,15 @@ def _window_options() -> list[dict]:
         o["stable_label"] = stable
         o["last_prompt"] = last
         o["label"] = stable + (f" · 마지막 지시 “{_norm(last)[:40]}”" if last else "")
+    # 드롭다운 항목은 서로 달라야 한다: 겹치면 번호를 붙인다(ID 대신)
+    counts: dict[str, int] = {}
+    for o in opts:
+        counts[o["label"]] = counts.get(o["label"], 0) + 1
+    seen_n: dict[str, int] = {}
+    for o in opts:
+        if counts[o["label"]] > 1:
+            seen_n[o["label"]] = seen_n.get(o["label"], 0) + 1
+            o["label"] = f"{o['label']} ({seen_n[o['label']]}번째)"
     return opts
 
 
@@ -1034,7 +1039,7 @@ async def send_to_session(
     - message: 보낼 내용(최대 4000자).
     - target: (선택) 제안할 창의 session_id(list_cli_sessions, 앞 8자 이상). 미리 선택돼 보일 뿐이다.
     - target_label: (보통 불필요) 서버가 client-approval 모드일 때만 쓴다. list_cli_sessions 의 target_label 그대로
-      (예: "라라벨 동작 원리 설명 — VS Code · ~/laravel.io · ID 12b7519b · 마지막 지시 “artisan 에서 ...”").
+      (예: "라라벨 동작 원리 설명 — VS Code · ~/laravel.io · 마지막 지시 “artisan 에서 ...”").
       사용자는 이 설명(특히 그 창에 마지막으로 친 지시)으로 창을 알아본다.
     - expect_cwd: (선택) 제안한 창의 작업 폴더에 이 문자열이 없으면 묻기 전에 거부한다(예: "sizlon-platform").
     - 결과: chosen_by_user(사용자가 고른 창), changed_from_suggestion(제안과 다른 창을 골랐는지),
@@ -1126,7 +1131,7 @@ async def send_to_session(
     out = await anyio.to_thread.run_sync(lambda: _deliver(chosen, message, wait_seconds))
     out["sent"] = True
     out["confirmed"] = confirmed
-    out["chosen_by_user"] = chosen["stable_label"] if "stable_label" in chosen else chosen["label"]
+    out["chosen_by_user"] = chosen["label"]
     out["suggested"] = suggested["label"] if suggested else None
     out["changed_from_suggestion"] = bool(suggested) and chosen is not suggested
     return out
