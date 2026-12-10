@@ -604,14 +604,40 @@ def _open_sessions_registry() -> dict[str, dict]:
     return out
 
 
+_LAST_SCAN = 4 * 1024 * 1024  # 도구 출력이 큰 창은 256KB 안에 사람 입력이 없을 수 있다(12-10 P0 창 실측)
+
+
+def _last_inputs(tail: list[dict]) -> dict:
+    """마지막으로 사람이 친 지시와 마지막으로 다른 세션에서 받은 메시지. 둘 다 (본문, 시각)."""
+    typed = received = None
+    for r in reversed(tail):
+        if typed is None and (t := _user_text(r)):
+            typed = {"text": t, "at": _local_ts(r.get("timestamp", ""))}
+        org = r.get("origin") if isinstance(r.get("origin"), dict) else {}
+        if received is None and r.get("type") == "user" and org.get("kind") == "peer":
+            body = str(org.get("body") or "")
+            note = globals().get("REPLY_NOTE", "")
+            if note and body.endswith(note):
+                body = body[: -len(note)]
+            received = {"text": body.strip(), "at": _local_ts(r.get("timestamp", "")), "from": org.get("name")}
+        if typed and received:
+            break
+    latest = None
+    if typed or received:
+        latest = max((x for x in (typed and {**typed, "kind": "typed"}, received and {**received, "kind": "received"}) if x),
+                     key=lambda x: x["at"] or "")
+    return {"typed": typed, "received": received, "latest": latest}
+
+
 def _summary(f: Path, opened: dict[str, dict] | None = None) -> dict:
     head = _read_head(f, 128 * 1024)
-    tail = _read_tail(f, 256 * 1024)
+    tail = _read_tail(f, _LAST_SCAN)
     cwd = next((r.get("cwd") for r in head if r.get("cwd")), None)
     entry = next((r.get("entrypoint") for r in head if r.get("entrypoint")), None)
     first = next((t for r in head if (t := _user_text(r))), None)
     title = next((r.get("aiTitle") for r in reversed(tail) if r.get("type") == "ai-title"), None)
-    last_prompt = next((t for r in reversed(tail) if (t := _user_text(r))), None)
+    li = _last_inputs(tail)
+    last_prompt = li["typed"]["text"] if li["typed"] else None
     age = time.time() - f.stat().st_mtime
     chk = _transcript_check(tail)
     warn = {} if chk["status"] == "ok" else {
@@ -624,7 +650,9 @@ def _summary(f: Path, opened: dict[str, dict] | None = None) -> dict:
         "last_activity": datetime.fromtimestamp(f.stat().st_mtime).isoformat(timespec="seconds"),
         "active_recently": age < 120,
         "first_prompt": (first or "")[:200],
-        "last_prompt": last_prompt[:200] if last_prompt else None,
+        "last_prompt": last_prompt[:200] if last_prompt else None,  # 사람이 친 것만
+        "last_prompt_at": li["typed"]["at"] if li["typed"] else None,
+        "last_received": ({**li["received"], "text": li["received"]["text"][:200]} if li["received"] else None),  # 다른 세션이 보낸 것
         "open": f.stem in (opened if opened is not None else _open_sessions()),
         **((opened if opened is not None else _open_sessions()).get(f.stem) or {}),
         **warn,
@@ -989,14 +1017,16 @@ def _native_choose(opts: list[dict], suggested: dict | None, message: str) -> tu
            "--text=" + "Claude 가 아래 메시지를 다른 창에 보내려 합니다. <b>받을 창을 고르고 '보내기'</b>를 누르세요.\n\n"
                        f"<tt>{html.escape(preview)}</tt>",  # 제안 창은 목록에서 미리 선택돼 있어 따로 안 적는다
            "--column=선택", "--column=창 이름", "--column=앱", "--column=작업 폴더",
-           "--column=그 창에 마지막으로 친 지시", "--column=key",
-           "--print-column=6", "--hide-column=6", "--width=1150", "--height=460",
+           "--column=최근 입력(지시·받은 메시지)", "--column=상태", "--column=key",
+           "--print-column=7", "--hide-column=7", "--width=1150", "--height=460",
            "--ok-label=보내기", "--cancel-label=보내지 않음", f"--timeout={NATIVE_TIMEOUT}"]
     for i, o in enumerate(opts):
         cmd += ["TRUE" if suggested is not None and o is suggested else "FALSE",
                 (o.get("window_name") or "(이름 없음)").strip(), o.get("host") or "?",
                 (o.get("window_cwd") or "?").replace(home, "~"),
-                _norm(o.get("last_prompt") or "")[:50], str(i)]  # 숨은 칸: 몇 번째 항목인지
+                o.get("recent_display") or "",
+                "작업 중" if o.get("window_status") == "busy" else "대기",
+                str(i)]  # 숨은 칸: 몇 번째 항목인지
     t0 = time.monotonic()
     try:
         r = subprocess.run(cmd, env=_native_env(), capture_output=True, text=True, timeout=NATIVE_TIMEOUT + 10)
@@ -1036,16 +1066,24 @@ def _window_options() -> list[dict]:
         # 사람에게 보이는 설명에는 세션 ID 를 넣지 않는다(창 화면에 안 보여 단서가 못 된다).
         # 어느 창인지는 ID(sid) 로 서버가 짚고, 사람은 이름·앱·폴더·마지막 지시로 알아본다.
         stable = f"{(o.get('window_name') or '(이름 없음)').strip()} — {o.get('host') or '?'} · {cwd}"
-        last = None
+        li = {"typed": None, "received": None, "latest": None}
         if o["sid"]:
             try:
-                tail = _read_tail(_resolve_session(o["sid"]), 4 * 1024 * 1024)
-                last = next((t for r in reversed(tail) if (t := _user_text(r))), None)
+                li = _last_inputs(_read_tail(_resolve_session(o["sid"]), _LAST_SCAN))
             except (ValueError, OSError):
-                last = None
+                pass
         o["stable_label"] = stable
-        o["last_prompt"] = last
-        o["label"] = stable + (f" · 마지막 지시 “{_norm(last)[:40]}”" if last else "")
+        o["last_prompt"] = li["typed"]["text"] if li["typed"] else None
+        o["last_received"] = li["received"]["text"] if li["received"] else None
+        lt = li["latest"]
+        # 사람이 친 것과 다른 세션에서 받은 것 중 더 최근 것을 보여 준다(방금 보낸 창을 알아보게)
+        tail_txt = ""
+        if lt:
+            tail_txt = (f" · 마지막 지시 “{_norm(lt['text'])[:40]}”" if lt["kind"] == "typed"
+                        else f" · 받은 메시지 “{_norm(lt['text'])[:40]}”")
+        o["recent_display"] = (("" if lt["kind"] == "typed" else "[받음] ") + _norm(lt["text"])[:50]) if lt else ""
+        busy = " · 작업 중" if o.get("window_status") == "busy" else ""
+        o["label"] = stable + tail_txt + busy
     # 드롭다운 항목은 서로 달라야 한다: 겹치면 번호를 붙인다(ID 대신)
     counts: dict[str, int] = {}
     for o in opts:
@@ -1096,6 +1134,9 @@ def _deliver(opt: dict, message: str, wait_seconds: int) -> dict:
         "target_host": opt.get("host"),
         "target_cwd": opt.get("window_cwd"),
         "target_status_before": opt.get("window_status"),
+        **({"busy_note": "받는 창이 작업 중이었다. 이 메시지는 그 작업이 끝난 뒤 처리되므로 답이 늦을 수 있다 — "
+                         "reply_status=still_working 이면 get_reply 로 받는다."}
+           if opt.get("window_status") == "busy" else {}),
         "delivered": bool(hit),
         "helper_task_id": task_id,
         "helper_status": st["status"],
