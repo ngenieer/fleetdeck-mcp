@@ -79,3 +79,9 @@ Claude Desktop 같은 MCP 클라이언트가 이 기계의 Claude Code 에 작�
 - 다른 세션에서 받은 메시지를 `last_received`(본문·시각·보낸 이름, 전달 안내 문구 뺌)로 따로 준다. 창 설명엔 사람이 친 것과 받은 것 중 더 최근 것을 "마지막 지시 “…”" / "받은 메시지 “…”" 로 붙인다.
 - 창이 작업 중(`busy`)이면 설명 끝에 "· 작업 중", 그 창에 보내면 결과에 `busy_note`(작업이 끝난 뒤 처리되니 답이 늦을 수 있음 → `get_reply`).
 - 창 대조는 바뀌지 않는 앞부분(이름·앱·폴더)만 보므로 최근 입력·상태가 바뀌어도 거부되지 않는다.
+
+## 확인 대기 구분 (12-11 실측)
+
+받는 창이 권한 확인을 띄우면 창 등록(`~/.claude/sessions/<pid>.json`)이 `status: "waiting"`, `waitingFor: "permission prompt"` 로 바뀐다(평소 `idle`, 작업 중 `busy`). 기록(jsonl)에는 승인 전까지 도구 요청조차 안 적혀 기록만으론 '작업 중' 과 구분이 안 된다. 그래서:
+- `send_to_session`·`get_reply` 는 답을 기다리다 그 창이 `waiting` 이면 바로 멈추고 `reply_status: "waiting_for_user"` + `waiting_for` 를 돌려준다(사용자에게 그 창에서 승인·거절하라고 알리라는 안내, 승인을 대신 보내지 말라는 안내 포함).
+- 창 설명 끝에 "· 확인 대기", 그런 창에 보내면 `busy_note`.

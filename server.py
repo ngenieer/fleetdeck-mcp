@@ -74,7 +74,8 @@ _INSTR_COMMON = """\
   open_cli_window(사용자 화면에 새 터미널 탭 — 최근 쓴 터미널 창에 붙는다). 창을 열기 전엔 suggest_window_setup 으로 후보를 받아 작업 폴더·창 이름을
   선택 UI 로 사용자에게 확정받는다(사용자가 이미 말했으면 생략). 연 창에 이어 말 걸기는 send_to_session.
 - send_to_session 은 받은 창의 답을 그 창 기록에서 읽어 reply 로 돌려준다(SendMessage 답장은 너에게 오지 않는다).
-  reply_status=still_working 이면 get_reply 로 나중에 받는다."""
+  reply_status=still_working 이면 get_reply 로 나중에 받는다. waiting_for_user 면 그 창이 사람 확인을
+  기다리는 중이니 사용자에게 그 창에서 승인·거절하라고 알리고, 승인을 대신 보내지 마라."""
 
 _INSTR_PICKER = """
 - **받을 창이 분명하지 않으면** 선택 UI(대화 화면 선택 모달·선택지 질문)로 사용자에게 받을 창을 고르게 한다
@@ -604,7 +605,8 @@ def _open_sessions_registry() -> dict[str, dict]:
                 "pid": pid,
                 "host": _host_app(pid),  # VS Code / Ptyxis 터미널 / Claude Desktop 등
                 "window_name": d.get("name"),
-                "window_status": d.get("status"),  # idle / busy 등, Claude Code 가 쓰는 값
+                "window_status": d.get("status"),  # idle / busy / waiting(사람 확인 대기, 12-11 실측)
+                "window_waiting_for": d.get("waitingFor"),  # 예: "permission prompt"
                 "kind": d.get("kind"),
                 "window_cwd": d.get("cwd"),
             }
@@ -962,21 +964,44 @@ def _reply_scan(f: Path, body: str | None = None, since_ts: float = 0.0) -> dict
             "reply": "\n\n".join(texts), "done": done, "ended_by": ended_by}
 
 
+def _window_state(sid: str) -> tuple[str | None, str | None]:
+    v = _open_sessions_registry().get(sid) or {}
+    return v.get("window_status"), v.get("window_waiting_for")
+
+
 def _wait_reply(sid: str, body: str | None, since_ts: float, wait_seconds: int) -> dict:
+    """답이 끝나거나(턴 종료), 그 창이 사람 확인을 기다리거나, 시간이 다 될 때까지 기다린다.
+    확인 대기는 기록엔 안 남는다(도구 요청조차 승인 전엔 안 적힘) → 창 등록의 status=waiting 으로 본다(2.1.341 실측)."""
     f = _resolve_session(sid)
     deadline = time.time() + max(0, wait_seconds)
+    status = waiting_for = None
     while True:
         r = _reply_scan(f, body, since_ts)
-        if r.get("done") or time.time() >= deadline:
+        if r.get("done"):
+            break
+        status, waiting_for = _window_state(sid)
+        if r.get("found") and status == "waiting":
+            break
+        if time.time() >= deadline:
             break
         time.sleep(2)
     if not r.get("found"):
         return {"reply_status": "message_not_found"}
-    out = {"reply_status": "done" if r["done"] else "still_working", "reply": r["reply"] or None,
-           "message_at": r["message_at"]}
+    if r["done"]:
+        st = "done"
+    elif status == "waiting":
+        st = "waiting_for_user"
+    else:
+        st = "still_working"
+    out = {"reply_status": st, "reply": r["reply"] or None, "message_at": r["message_at"]}
     if r["ended_by"] == "user_typed_next":
         out["reply_note"] = "그 창에서 사용자가 새 지시를 쳐서 답이 거기서 끊겼다."
-    if not r["done"]:
+    elif st == "waiting_for_user":
+        out["waiting_for"] = waiting_for
+        out["reply_note"] = (f"그 창이 사용자 확인을 기다리며 멈춰 있다({waiting_for or '확인 대기'}). "
+                             "사용자에게 그 창으로 가서 승인·거절하라고 알려라. 그 전엔 get_reply 를 되풀이해도 진전이 없다. "
+                             "다른 세션에서 승인을 대신 보내지 마라 — 확인은 사람이 그 창에서 한다.")
+    elif st == "still_working":
         out["reply_note"] = ("그 창이 아직 처리 중이다. 끝난 답은 get_reply(cli_session_id=...) 로 다시 받는다"
                              "(지금까지 적은 부분은 reply).")
     return out
@@ -1032,7 +1057,7 @@ def _native_choose(opts: list[dict], suggested: dict | None, message: str) -> tu
                 (o.get("window_name") or "(이름 없음)").strip(), o.get("host") or "?",
                 (o.get("window_cwd") or "?").replace(home, "~"),
                 o.get("recent_display") or "",
-                "작업 중" if o.get("window_status") == "busy" else "대기",
+                {"busy": "작업 중", "waiting": "확인 대기"}.get(o.get("window_status") or "", "대기"),
                 str(i)]  # 숨은 칸: 몇 번째 항목인지
     t0 = time.monotonic()
     try:
@@ -1089,7 +1114,7 @@ def _window_options() -> list[dict]:
             tail_txt = (f" · 마지막 지시 “{_norm(lt['text'])[:40]}”" if lt["kind"] == "typed"
                         else f" · 받은 메시지 “{_norm(lt['text'])[:40]}”")
         o["recent_display"] = (("" if lt["kind"] == "typed" else "[받음] ") + _norm(lt["text"])[:50]) if lt else ""
-        busy = " · 작업 중" if o.get("window_status") == "busy" else ""
+        busy = {"busy": " · 작업 중", "waiting": " · 확인 대기"}.get(o.get("window_status") or "", "")
         o["label"] = stable + tail_txt + busy
     # 드롭다운 항목은 서로 달라야 한다: 겹치면 번호를 붙인다(ID 대신)
     counts: dict[str, int] = {}
@@ -1144,6 +1169,9 @@ def _deliver(opt: dict, message: str, wait_seconds: int) -> dict:
         **({"busy_note": "받는 창이 작업 중이었다. 이 메시지는 그 작업이 끝난 뒤 처리되므로 답이 늦을 수 있다 — "
                          "reply_status=still_working 이면 get_reply 로 받는다."}
            if opt.get("window_status") == "busy" else {}),
+        **({"busy_note": "받는 창이 사용자 확인을 기다리며 멈춰 있었다. 사용자가 그 창에서 승인·거절하기 전엔 "
+                         "이 메시지를 처리하지 못한다."}
+           if opt.get("window_status") == "waiting" else {}),
         "delivered": bool(hit),
         "helper_task_id": task_id,
         "helper_status": st["status"],
