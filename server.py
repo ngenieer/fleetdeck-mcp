@@ -13,6 +13,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import time
 import uuid
 from datetime import datetime
@@ -29,6 +30,11 @@ ALLOWED_MODES = {"acceptEdits", "auto", "manual", "dontAsk", "plan"}
 MAX_WAIT = 50  # Desktop 쪽 도구 호출 타임아웃보다 짧게
 
 mcp = FastMCP("claude-task")
+
+
+def _log(tool: str, **kw) -> None:
+    """도구 호출 기록 → stderr (Desktop 은 logs/mcp-server-claude-task.log 에 남긴다)."""
+    print(f"[claude-task] {tool} {json.dumps(kw, ensure_ascii=False)[:300]}", file=sys.stderr, flush=True)
 _procs: dict[str, subprocess.Popen] = {}
 
 
@@ -276,12 +282,38 @@ def _local_ts(ts: str | None) -> str:
         return ts[:19]
 
 
-def _session_file(session_id: str) -> Path:
-    if not _UUID.match(session_id):
-        raise ValueError("session_id 는 UUID 형식")
-    hits = list(PROJECTS_DIR.glob(f"*/{session_id}.jsonl"))
+DESKTOP_SESSIONS_DIR = Path.home() / ".config/Claude/claude-code-sessions"
+
+
+def _resolve_session(raw: str) -> Path:
+    """세션 ID → 기록 파일. 다음을 모두 받는다:
+    - CLI 세션 UUID (list_cli_sessions 의 session_id)
+    - Desktop 내장 도구의 local_<uuid> (Desktop 기록의 cliSessionId 로 변환)
+    - UUID 앞부분 8자 이상(유일할 때)
+    """
+    sid = (raw or "").strip().strip("\"'`").strip().lower()
+    if sid.startswith("local_"):
+        mapped = None
+        for j in DESKTOP_SESSIONS_DIR.glob(f"*/*/{sid}.json"):
+            try:
+                mapped = json.loads(j.read_text()).get("cliSessionId")
+            except (OSError, json.JSONDecodeError):
+                pass
+        sid = (mapped or sid[len("local_"):]).lower()
+    if _UUID.match(sid):
+        hits = list(PROJECTS_DIR.glob(f"*/{sid}.jsonl"))
+    elif re.fullmatch(r"[0-9a-f-]{8,35}", sid):
+        hits = [p for p in PROJECTS_DIR.glob(f"*/{sid}*.jsonl") if _UUID.match(p.stem)]
+        if len(hits) > 1:
+            raise ValueError(f"앞부분 '{sid}' 에 맞는 세션이 {len(hits)}개. 더 길게 주세요.")
+    else:
+        raise ValueError(
+            f"세션 ID 형식이 아님: {raw!r}. list_cli_sessions 가 준 session_id(UUID)를 넘기세요."
+        )
     if not hits:
-        raise ValueError(f"세션 없음: {session_id}")
+        raise ValueError(
+            f"세션 기록 없음: {raw!r}. list_cli_sessions 로 목록을 먼저 보세요."
+        )
     return hits[0]
 
 
@@ -307,13 +339,16 @@ def _summary(f: Path) -> dict:
 
 
 @mcp.tool()
-def list_sessions(limit: int = 10, cwd_contains: str | None = None) -> list[dict]:
-    """이 기계의 Claude Code 세션(터미널·IDE·run_task 포함)을 최근 활동 순으로 보여준다.
+def list_cli_sessions(limit: int = 10, cwd_contains: str | None = None) -> list[dict]:
+    """이 기계의 Claude Code CLI 세션(터미널·IDE·run_task·Desktop Code 탭 포함)을 최근 활동 순으로 보여준다.
+
+    Desktop 내장 list_sessions 와는 별개다: 이 도구는 터미널에서 돈 세션까지 다 본다.
 
     - cwd_contains: 작업 디렉터리 경로에 이 문자열이 들어간 것만 (예: "miriboa").
     - active_recently=true 면 최근 2분 안에 기록이 늘어난 세션(지금 돌고 있을 가능성).
-    session_id 는 read_session 으로 읽거나 run_task(resume_session_id=...) 로 이어 시킬 때 쓴다.
+    session_id 는 read_cli_session 으로 읽거나 run_task(resume_session_id=...) 로 이어 시킬 때 쓴다.
     """
+    _log("list_cli_sessions", limit=limit, cwd_contains=cwd_contains)
     if not PROJECTS_DIR.exists():
         return []
     files = sorted(PROJECTS_DIR.glob("*/*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
@@ -332,20 +367,23 @@ def list_sessions(limit: int = 10, cwd_contains: str | None = None) -> list[dict
 
 
 @mcp.tool()
-def read_session(
+def read_cli_session(
     session_id: str,
     last_n: int = 30,
     include_tool_output: bool = False,
     max_chars_per_item: int = 1500,
 ) -> dict:
-    """세션의 최근 흐름을 읽는다: 사용자 지시, Claude 답, 쓴 도구(요약).
+    """CLI 세션의 최근 흐름을 읽는다: 사용자 지시, Claude 답, 쓴 도구(요약).
+
+    session_id: list_cli_sessions 의 session_id. Desktop 내장 도구의 local_... ID 도 받는다.
 
     - last_n: 최근 항목 수(최대 200).
     - include_tool_output: 도구 출력(명령 결과 등)도 포함. 기본 꺼짐 — 출력에
       토큰·.env 값 같은 비밀이 섞일 수 있으니 필요할 때만 켠다.
     서브에이전트 내부 흐름은 뺀다.
     """
-    f = _session_file(session_id)
+    _log("read_cli_session", session_id=session_id)
+    f = _resolve_session(session_id)
     last_n = max(1, min(last_n, 200))
     cap = max(200, min(max_chars_per_item, 8000))
     recs = _read_tail(f, 8 * 1024 * 1024)
