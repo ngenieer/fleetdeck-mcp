@@ -71,7 +71,7 @@ _INSTR_COMMON = """\
 - read_cli_session 은 기본으로 도구 출력을 빼고 읽는다. 사용자가 원할 때만 include_tool_output 을 켠다(비밀값이 섞일 수 있다).
 - 세션 ID 는 사람 화면에 안 보인다. 사용자에게 창을 말할 때는 창 이름·앱·폴더·그 창에 마지막으로 친 지시로 말한다.
 - 새 일을 맡길 때: 결과만 필요하면 run_task(화면 없이 뒤에서 돈다), 사용자가 화면에서 보고 끼어들 창이 필요하면
-  open_cli_window(사용자 화면에 새 터미널 창). 창을 열기 전엔 suggest_window_setup 으로 후보를 받아 작업 폴더·창 이름을
+  open_cli_window(사용자 화면에 새 터미널 탭 — 최근 쓴 터미널 창에 붙는다). 창을 열기 전엔 suggest_window_setup 으로 후보를 받아 작업 폴더·창 이름을
   선택 UI 로 사용자에게 확정받는다(사용자가 이미 말했으면 생략). 연 창에 이어 말 걸기는 send_to_session.
 - send_to_session 은 받은 창의 답을 그 창 기록에서 읽어 reply 로 돌려준다(SendMessage 답장은 너에게 오지 않는다).
   reply_status=still_working 이면 get_reply 로 나중에 받는다."""
@@ -1433,9 +1433,10 @@ def open_cli_window(
     name: str | None = None,
     permission_mode: str | None = None,
     model: str | None = None,
+    placement: str = "tab",
     wait_seconds: int = 20,
 ) -> dict:
-    """사용자 화면에 새 터미널 창을 열고 대화형 Claude Code 를 첫 지시와 함께 시작한다.
+    """사용자 화면에 새 터미널 탭(또는 창)을 열고 대화형 Claude Code 를 첫 지시와 함께 시작한다.
     run_task 와 다르다: run_task 는 화면 없이 뒤에서 돌고 결과만 돌려준다. 이 도구로 연 창은 사용자 화면에 남아
     사용자가 직접 보고 끼어들 수 있다. 이어서 말 걸기는 send_to_session(target=session_id, target_label=…),
     답 받기는 get_reply. 방금 연 창은 '직전에 연락한 창' 이므로 이어 보낼 때 선택 모달이 필요 없다.
@@ -1448,6 +1449,8 @@ def open_cli_window(
     - permission_mode: acceptEdits·auto·manual·dontAsk·plan 중 하나 또는 생략(사용자 평소 설정).
       모든 권한 검사를 건너뛰는 모드는 받지 않는다.
     - model: (선택) 예 sonnet, opus.
+    - placement: "tab"(기본) = 가장 최근에 쓴 터미널 창에 새 탭으로(12-10 실측: Ptyxis 활성 창에 붙는다,
+      어느 창에 붙일지는 고를 수 없다). 터미널 창이 하나도 없으면 새 창. "window" = 항상 새 창.
     - 결과: session_id·target_label(send_to_session 에 그대로), opened(창 등록이 확인됐는지)."""
     if not prompt or not prompt.strip():
         raise ValueError("prompt 가 비었다")
@@ -1470,10 +1473,18 @@ def open_cli_window(
     if model:
         cl += ["--model", model]
     cl += ["--", prompt]
+    if placement not in ("tab", "window"):
+        raise ValueError('placement 는 "tab" 또는 "window"')
+
+    def _running(proc: str) -> bool:
+        return subprocess.run(["pgrep", "-x", "-u", str(os.getuid()), proc], capture_output=True).returncode == 0
+
     if shutil.which("ptyxis"):
-        term = ["ptyxis", "--new-window", "-d", str(wd), "-T", nm, "--", *cl]
+        as_tab = placement == "tab" and _running("ptyxis")
+        term = ["ptyxis", "--tab" if as_tab else "--new-window", "-d", str(wd), "-T", nm, "--", *cl]
     elif shutil.which("gnome-terminal"):
-        term = ["gnome-terminal", "--window", f"--working-directory={wd}", f"--title={nm}", "--", *cl]
+        as_tab = placement == "tab" and _running("gnome-terminal-server")
+        term = ["gnome-terminal", "--tab" if as_tab else "--window", f"--working-directory={wd}", f"--title={nm}", "--", *cl]
     else:
         raise ValueError("터미널 프로그램(ptyxis·gnome-terminal)이 없다")
     subprocess.Popen(term, cwd=str(wd), env=env, stdin=subprocess.DEVNULL,
@@ -1487,6 +1498,7 @@ def open_cli_window(
             break
         time.sleep(1)
     out = {"session_id": sid, "window_name": nm, "cwd": str(wd), "terminal": term[0],
+           "opened_as": "tab" if as_tab else "window",
            "permission_mode": permission_mode or "(사용자 평소 설정)"}
     if opt:
         out.update({"opened": True, "target_label": opt["label"], "host": opt.get("host")})
