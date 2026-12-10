@@ -349,6 +349,10 @@ def _user_text(rec: dict) -> str | None:
     text = text.strip()
     if not text or text.startswith(("<command-", "<local-command", "<system-reminder")):
         return None
+    # 사람이 친 게 아닌 주입: 태그로 시작하는 알림(<task-notification> 등)·대화 압축 요약·중단 표시
+    if re.match(r"<[a-z][\w-]*[ >]", text) or text.startswith(
+            ("This session is being continued from a previous conversation", "[Request interrupted")):
+        return None
     return text
 
 
@@ -623,6 +627,7 @@ def list_cli_sessions(
     if not PROJECTS_DIR.exists():
         return []
     opened = _open_sessions()
+    labels = {o["sid"]: o["label"] for o in _window_options() if o["sid"]}
     files = [f for f in PROJECTS_DIR.glob("*/*.jsonl") if _UUID.match(f.stem)]
     if open_only:
         files = [f for f in files if f.stem in opened]
@@ -633,6 +638,8 @@ def list_cli_sessions(
         s = _summary(f, opened)
         if cwd_contains and cwd_contains not in ((s["cwd"] or "") + (s.get("window_cwd") or "")):
             continue
+        if f.stem in labels:
+            s["target_label"] = labels[f.stem]  # send_to_session 의 target_label 로 그대로(사람이 알아볼 설명)
         out.append(s)
         if len(out) >= limit:
             break
@@ -841,14 +848,21 @@ def _find_peer_delivery(f: Path, body: str, since_ts: float) -> dict | None:
     return None
 
 
-# 받을 창은 사람이 고른다(12-10 오너 결정: 여러 창이 열려 있을 때 엉뚱한 창으로 가는 것 방지).
-# 클라이언트가 선택 양식(elicitation form)을 지원하면 열린 창 목록을 드롭다운으로 띄운다.
-# 지원하지 않으면 기본은 보내지 않는다(CLAUDE_CLI_MCP_REQUIRE_HUMAN=0 이면 session_id 지정만 허용).
-REQUIRE_HUMAN = os.environ.get("CLAUDE_CLI_MCP_REQUIRE_HUMAN", "1") != "0"
+# 받을 창은 사람이 확인한다(12-10 오너 결정: 여러 창이 열려 있을 때 엉뚱한 창으로 가는 것 방지).
+# - 클라이언트가 선택 양식(elicitation form)을 지원하면: 열린 창 목록을 드롭다운으로 띄운다.
+# - 지원하지 않으면(Claude Desktop 12-10 실측: roots·MCP Apps 만 선언): 클라이언트의 도구 실행
+#   승인 창이 확인 단계다. 그 창에 보이는 target_label 이 실제 받는 창과 같은지 서버가 검사한다.
+#   서버는 승인 창이 실제로 떴는지 알 수 없다 — send_to_session 을 '항상 허용' 으로 두면 확인이 없다.
+# CLAUDE_CLI_MCP_CONFIRM=elicitation 이면 양식이 없는 클라이언트에서는 보내지 않는다.
+CONFIRM_MODE = os.environ.get("CLAUDE_CLI_MCP_CONFIRM", "auto")
 
 
 def _window_options() -> list[dict]:
-    """보낼 수 있는 열린 창 목록 + 사람이 읽을 라벨."""
+    """보낼 수 있는 열린 창 목록 + 사람이 알아볼 설명.
+    사람은 세션 ID 로 창을 알아보지 못한다(창 화면에 안 보임). 그래서 설명은
+    창 이름 · 앱 · 작업 폴더 · (그 창에 마지막으로 직접 친 지시) 로 만들고, ID 는 기계용으로 끝에 둔다.
+    stable_label = 바뀌지 않는 부분(이름·앱·폴더·ID) — 검사는 이것만 대조한다.
+    label = stable_label + 마지막 지시 — 사람에게 보여 주는 값."""
     opts = [{"sid": sid, **v} for sid, v in _open_sessions().items()]
     if not _open_sessions_registry():
         opts += [{"sid": None, **u} for u in _FALLBACK_CACHE["unmatched"]]
@@ -856,14 +870,28 @@ def _window_options() -> list[dict]:
     seen: set[str] = set()
     for o in opts:
         cwd = (o.get("window_cwd") or "?").replace(home, "~")
-        label = f"{(o.get('window_name') or '(이름 없음)').strip()} — {o.get('host') or '?'} · {cwd} · {o.get('window_status') or '?'}"
+        stable = f"{(o.get('window_name') or '(이름 없음)').strip()} — {o.get('host') or '?'} · {cwd}"
         if o["sid"]:
-            label += f" · {o['sid'][:8]}"
-        while label in seen:
-            label += "'"
-        seen.add(label)
-        o["label"] = label
+            stable += f" · ID {o['sid'][:8]}"
+        while stable in seen:
+            stable += "'"
+        seen.add(stable)
+        last = None
+        if o["sid"]:
+            try:
+                tail = _read_tail(_resolve_session(o["sid"]), 4 * 1024 * 1024)
+                last = next((t for r in reversed(tail) if (t := _user_text(r))), None)
+            except (ValueError, OSError):
+                last = None
+        o["stable_label"] = stable
+        o["last_prompt"] = last
+        o["label"] = stable + (f" · 마지막 지시 “{_norm(last)[:40]}”" if last else "")
     return opts
+
+
+def _label_matches(given: str | None, opt: dict) -> bool:
+    """사용자에게 보인 설명(given)이 이 창을 가리키는가: 바뀌지 않는 앞부분이 같으면 된다."""
+    return bool(given) and _norm(given).startswith(_norm(opt["stable_label"]))
 
 
 def _form_elicitation_supported(ctx: Context) -> bool:
@@ -922,6 +950,7 @@ async def send_to_session(
     message: str,
     ctx: Context,
     target: str | None = None,
+    target_label: str | None = None,
     expect_cwd: str | None = None,
     wait_seconds: int = 45,
 ) -> dict:
@@ -929,12 +958,18 @@ async def send_to_session(
     받는 창의 화면에 메시지가 나타나고, 그 창의 Claude 가 자기 권한 안에서 처리한다
     (사용자가 친 것이 아니라 '다른 세션이 보낸 메시지' 로 표시된다).
 
-    **받을 창은 사용자가 고른다.** 호출하면 사용자에게 열린 창 목록(드롭다운)과 메시지 앞부분이
-    뜨고, 사용자가 창을 골라 승인해야 보내진다. 취소하면 보내지 않는다(sent=false).
+    **받을 창은 사용자가 확인한다.**
+    - 선택 양식을 띄울 수 있는 클라이언트: 열린 창 목록(드롭다운)과 메시지 앞부분이 뜨고, 사용자가
+      창을 골라 승인해야 보내진다. 취소하면 보내지 않는다(sent=false).
+    - 못 띄우는 클라이언트(Claude Desktop 등): target 과 target_label 을 **둘 다** 줘야 한다.
+      사용자는 도구 실행 승인 창에서 target_label 을 보고 승인한다. 서버는 둘이 같은 창인지 검사해
+      다르면 거부한다. target_label 은 list_cli_sessions 결과의 target_label 값을 **그대로** 쓴다.
 
     - message: 보낼 내용(최대 4000자).
-    - target: (선택) 제안할 창 — list_cli_sessions 의 session_id(앞 8자 이상). 목록에서 미리 선택돼 보일 뿐,
-      최종 결정은 사용자다. 모르면 비워 둔다.
+    - target: 받을 창의 session_id(list_cli_sessions, 앞 8자 이상). 선택 양식이 있으면 미리 선택될 제안일 뿐.
+    - target_label: 받을 창 설명. list_cli_sessions 의 target_label 그대로
+      (예: "라라벨 동작 원리 설명 — VS Code · ~/laravel.io · ID 12b7519b · 마지막 지시 “artisan 에서 ...”").
+      사용자는 이 설명(특히 그 창에 마지막으로 친 지시)으로 창을 알아본다.
     - expect_cwd: (선택) 제안한 창의 작업 폴더에 이 문자열이 없으면 묻기 전에 거부한다(예: "sizlon-platform").
     - 결과: chosen_by_user(사용자가 고른 창), changed_from_suggestion(제안과 다른 창을 골랐는지),
       delivered=true 는 받는 창 기록에 같은 본문이 실제로 들어온 것을 대조해 확인한 것.
@@ -985,15 +1020,23 @@ async def send_to_session(
             raise ValueError(f"고른 창을 목록에서 찾지 못했다: {res.data.window!r}")
         confirmed = "사용자 선택"
     else:
-        if REQUIRE_HUMAN:
+        if CONFIRM_MODE == "elicitation":
             raise ValueError(
-                "이 클라이언트는 선택 양식(elicitation form)을 지원하지 않아, 받을 창을 사람에게 확인받을 수 없다. "
-                "그래서 보내지 않는다. (사람 확인 없이 보내려면 서버 환경변수 CLAUDE_CLI_MCP_REQUIRE_HUMAN=0 — "
-                "그때는 target 에 session_id 를 지정해야 한다.)"
+                "이 클라이언트는 선택 양식(elicitation form)을 지원하지 않아 받을 창을 확인받을 수 없다. "
+                "서버가 CLAUDE_CLI_MCP_CONFIRM=elicitation 이라 보내지 않는다."
             )
         if suggested is None or suggested["sid"] is None:
-            raise ValueError("사람 확인 없이 보낼 때는 target 에 열린 창의 session_id 를 지정해야 한다.")
-        chosen, confirmed = suggested, "없음(클라이언트가 양식을 지원하지 않음)"
+            raise ValueError(
+                "이 클라이언트에서는 target(session_id)과 target_label 을 둘 다 줘야 한다. "
+                "list_cli_sessions(open_only=true) 에서 받을 창의 session_id 와 target_label 을 그대로 가져오라."
+            )
+        if not _label_matches(target_label, suggested):
+            raise ValueError(
+                f"target_label 이 실제 받는 창과 다르다. 이 session_id 의 창은 '{suggested['label']}' 이다. "
+                "사용자에게 보이는 설명과 받는 창이 어긋나지 않게, 이 값을 target_label 로 그대로 넣어 다시 부르라."
+            )
+        chosen = suggested
+        confirmed = "클라이언트의 도구 실행 승인 창(target_label 표시) — 서버는 승인 창이 떴는지 확인할 수 없다"
 
     out = await anyio.to_thread.run_sync(lambda: _deliver(chosen, message, wait_seconds))
     out["sent"] = True
