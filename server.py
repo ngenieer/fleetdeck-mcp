@@ -921,14 +921,24 @@ def _ts(r: dict) -> float | None:
         return None
 
 
-def _reply_scan(f: Path, body: str | None = None, since_ts: float = 0.0) -> dict:
+def _reply_scan(f: Path, body: str | None = None, since_ts: float = 0.0, typed: str | None = None) -> dict:
     """받는 창 기록에서 (body 가 같은) 마지막 peer 메시지 뒤로 그 창이 적은 답을 모은다.
+    typed 를 주면 peer 대신 그 본문으로 시작하는 '사람이 친' 입력을 기준으로 삼는다
+    (open_cli_window 의 첫 지시는 명령줄 인자로 들어가 사람 입력으로 기록된다).
     턴 끝 표시는 system/turn_duration(2.1.341 실측). 사용자가 새로 친 지시가 끼면 거기서 멈춘다."""
     recs = _read_tail(f, 4 * 1024 * 1024)
-    want = _norm(body) if body else None
+    want = _norm(typed if typed is not None else body) if (typed or body) else None
     idx = None
     for i in range(len(recs) - 1, -1, -1):
         r = recs[i]
+        if typed is not None:
+            t = _user_text(r)
+            if not t:
+                continue
+            if _norm(t).startswith(want[:200]):
+                idx = i
+                break
+            continue
         org = r.get("origin") if isinstance(r.get("origin"), dict) else {}
         if r.get("type") != "user" or org.get("kind") != "peer":
             continue
@@ -941,6 +951,7 @@ def _reply_scan(f: Path, body: str | None = None, since_ts: float = 0.0) -> dict
     if idx is None:
         return {"found": False}
     peer = recs[idx]
+    anchor_text = (_user_text(peer) if typed is not None else str((peer.get("origin") or {}).get("body") or ""))
     texts, done, ended_by = [], False, None
     for r in recs[idx + 1:]:
         if r.get("isSidechain"):
@@ -960,7 +971,7 @@ def _reply_scan(f: Path, body: str | None = None, since_ts: float = 0.0) -> dict
                 if isinstance(b, dict) and b.get("type") == "text" and b.get("text", "").strip():
                     texts.append(b["text"].strip())
     return {"found": True, "message_at": _local_ts(peer.get("timestamp", "")),
-            "message": str((peer.get("origin") or {}).get("body") or "")[:300],
+            "message": (anchor_text or "")[:300],
             "reply": "\n\n".join(texts), "done": done, "ended_by": ended_by}
 
 
@@ -969,14 +980,14 @@ def _window_state(sid: str) -> tuple[str | None, str | None]:
     return v.get("window_status"), v.get("window_waiting_for")
 
 
-def _wait_reply(sid: str, body: str | None, since_ts: float, wait_seconds: int) -> dict:
+def _wait_reply(sid: str, body: str | None, since_ts: float, wait_seconds: int, typed: str | None = None) -> dict:
     """답이 끝나거나(턴 종료), 그 창이 사람 확인을 기다리거나, 시간이 다 될 때까지 기다린다.
     확인 대기는 기록엔 안 남는다(도구 요청조차 승인 전엔 안 적힘) → 창 등록의 status=waiting 으로 본다(2.1.341 실측)."""
     f = _resolve_session(sid)
     deadline = time.time() + max(0, wait_seconds)
     status = waiting_for = None
     while True:
-        r = _reply_scan(f, body, since_ts)
+        r = _reply_scan(f, body, since_ts, typed)
         if r.get("done"):
             break
         status, waiting_for = _window_state(sid)
@@ -1349,13 +1360,42 @@ async def send_to_session(
     return out
 
 
+OPENED_FILE = STATE_DIR.parent / "opened_windows.json"  # open_cli_window 로 연 창 → 첫 지시
+
+
+def _opened_load() -> dict:
+    try:
+        return json.loads(OPENED_FILE.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def _opened_save(sid: str, prompt: str) -> None:
+    d = _opened_load()
+    d[sid] = {"prompt": prompt[:4000], "at": datetime.now().isoformat(timespec="seconds")}
+    d = dict(sorted(d.items(), key=lambda kv: kv[1]["at"])[-200:])  # 최근 200개만
+    OPENED_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = OPENED_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(d, ensure_ascii=False))
+    tmp.replace(OPENED_FILE)
+
+
 @mcp.tool()
 def get_reply(cli_session_id: str, wait_seconds: int = 45) -> dict:
     """send_to_session 으로 보낸 마지막 메시지에 그 창이 적은 답을 받는다.
     그 창이 아직 처리 중이면 최대 wait_seconds(≤55) 기다린다. reply_status: done / still_working / message_not_found.
-    - cli_session_id: send_to_session 결과의 target_session_id(앞 8자 이상)."""
+    open_cli_window 로 연 창에 아직 보낸 메시지가 없으면 첫 지시에 대한 답을 준다.
+    - cli_session_id: send_to_session 결과의 target_session_id 또는 open_cli_window 의 session_id(앞 8자 이상)."""
     sid = _resolve_session(cli_session_id).stem
-    return {"cli_session_id": sid, **_wait_reply(sid, None, 0.0, min(max(wait_seconds, 0), 55))}
+    w = min(max(wait_seconds, 0), 55)
+    # 다른 세션이 보낸 메시지가 있으면 그 마지막 것, 없고 open_cli_window 로 연 창이면 첫 지시의 답
+    if _reply_scan(_resolve_session(sid)).get("found"):
+        return {"cli_session_id": sid, **_wait_reply(sid, None, 0.0, w)}
+    op = _opened_load().get(sid)
+    if op:
+        return {"cli_session_id": sid, "answering": "open_cli_window 의 첫 지시",
+                **_wait_reply(sid, None, 0.0, w, typed=op["prompt"])}
+    return {"cli_session_id": sid, "reply_status": "message_not_found"}
 
 
 # ── 화면에 보이는 새 Claude Code 창 열기 ─────────────────────────────
@@ -1475,6 +1515,7 @@ def open_cli_window(
     model: str | None = None,
     placement: str = "tab",
     wait_seconds: int = 20,
+    wait_reply_seconds: int = 40,
 ) -> dict:
     """사용자 화면에 새 터미널 탭(또는 창)을 열고 대화형 Claude Code 를 첫 지시와 함께 시작한다.
     run_task 와 다르다: run_task 는 화면 없이 뒤에서 돌고 결과만 돌려준다. 이 도구로 연 창은 사용자 화면에 남아
@@ -1491,7 +1532,9 @@ def open_cli_window(
     - model: (선택) 예 sonnet, opus.
     - placement: "tab"(기본) = 가장 최근에 쓴 터미널 창에 새 탭으로(12-10 실측: Ptyxis 활성 창에 붙는다,
       어느 창에 붙일지는 고를 수 없다). 터미널 창이 하나도 없으면 새 창. "window" = 항상 새 창.
-    - 결과: session_id·target_label(send_to_session 에 그대로), opened(창 등록이 확인됐는지)."""
+    - wait_reply_seconds: 창이 열린 뒤 첫 지시의 답을 기다리는 시간(기본 40, 최대 50, 0=안 기다림).
+      reply_status 는 send_to_session 과 같다(done / still_working / waiting_for_user). 나중엔 get_reply(session_id).
+    - 결과: session_id·target_label(send_to_session 에 그대로), opened(창 등록이 확인됐는지), reply."""
     if not prompt or not prompt.strip():
         raise ValueError("prompt 가 비었다")
     if len(prompt) > 4000:
@@ -1533,6 +1576,10 @@ def open_cli_window(
     subprocess.Popen(term, cwd=str(wd), env=env, stdin=subprocess.DEVNULL,
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     _log("open_window", sid=sid, cwd=str(wd), name=nm, mode=permission_mode, term=term[0])
+    try:
+        _opened_save(sid, prompt)
+    except OSError as e:
+        _log("opened_save_error", error=str(e))
     deadline = time.time() + max(0, min(wait_seconds, 50))
     opt = None
     while time.time() < deadline:
@@ -1545,6 +1592,11 @@ def open_cli_window(
            "permission_mode": permission_mode or "(사용자 평소 설정)"}
     if opt:
         out.update({"opened": True, "target_label": opt["label"], "host": opt.get("host")})
+        if wait_reply_seconds > 0:
+            out.update(_wait_reply(sid, None, 0.0, min(wait_reply_seconds, 50), typed=prompt))
+            if out.get("reply_status") == "message_not_found":
+                out["reply_status"] = "still_working"
+                out["reply_note"] = "첫 지시가 아직 기록에 안 보인다. 잠시 뒤 get_reply(session_id) 로 받는다."
     else:
         out.update({"opened": "unknown",
                     "note": "창 등록이 아직 안 보인다. 창이 떴는지 사용자에게 확인하고, 잠시 뒤 list_cli_sessions(open_only=true) 로 이 session_id 를 찾아라."})

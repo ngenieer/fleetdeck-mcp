@@ -85,3 +85,4 @@ Claude Desktop 같은 MCP 클라이언트가 이 기계의 Claude Code 에 작�
 받는 창이 권한 확인을 띄우면 창 등록(`~/.claude/sessions/<pid>.json`)이 `status: "waiting"`, `waitingFor: "permission prompt"` 로 바뀐다(평소 `idle`, 작업 중 `busy`). 기록(jsonl)에는 승인 전까지 도구 요청조차 안 적혀 기록만으론 '작업 중' 과 구분이 안 된다. 그래서:
 - `send_to_session`·`get_reply` 는 답을 기다리다 그 창이 `waiting` 이면 바로 멈추고 `reply_status: "waiting_for_user"` + `waiting_for` 를 돌려준다(사용자에게 그 창에서 승인·거절하라고 알리라는 안내, 승인을 대신 보내지 말라는 안내 포함).
 - 창 설명 끝에 "· 확인 대기", 그런 창에 보내면 `busy_note`.
+- `open_cli_window` 도 창이 열린 뒤 첫 지시의 답을 `wait_reply_seconds`(기본 40, 최대 50) 동안 기다려 `reply` 로 준다. 첫 지시는 명령줄 인자로 들어가 '사람이 친 입력' 으로 기록되므로 peer 메시지가 아니라 그 입력을 기준으로 찾는다. 연 창과 첫 지시는 `~/.local/state/claude-cli-mcp/opened_windows.json`(최근 200개)에 남겨, 보낸 메시지가 없는 창에 `get_reply` 하면 첫 지시의 답을 준다.
