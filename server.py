@@ -19,7 +19,10 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
-from mcp.server.fastmcp import FastMCP
+import anyio
+from pydantic import Field, create_model
+
+from mcp.server.fastmcp import Context, FastMCP
 
 STATE_DIR = Path(
     os.environ.get("CLAUDE_CLI_MCP_STATE", Path.home() / ".local/state/claude-cli-mcp")
@@ -39,7 +42,16 @@ class _LoggedFastMCP(FastMCP):
     """모든 도구 호출을 인자 검사보다 앞에서 기록한다: 도구 이름·원본 인자·오류.
     (12-10 Desktop 호출 하나가 인자 로그 없이 실패한 일 — 무엇이 왔는지 남기려고)"""
 
+    _caps_logged = False
+
     async def call_tool(self, name, arguments):
+        if not self._caps_logged:
+            try:
+                cp = self.get_context().session.client_params
+                _log("client", info=cp.clientInfo.model_dump(), capabilities=cp.capabilities.model_dump(exclude_none=True))
+                type(self)._caps_logged = True
+            except Exception as e:
+                _log("client_caps_error", error=str(e))
         _log("call", tool=name, args=arguments)
         try:
             out = await super().call_tool(name, arguments)
@@ -829,66 +841,64 @@ def _find_peer_delivery(f: Path, body: str, since_ts: float) -> dict | None:
     return None
 
 
-@mcp.tool()
-def send_to_session(target: str, message: str, wait_seconds: int = 45) -> dict:
-    """지금 열려 있는 Claude Code 창(터미널·VS Code·Desktop Code 탭)에 메시지를 보낸다.
-    받는 창의 화면에 메시지가 나타나고, 그 창의 Claude 가 자기 권한 안에서 처리한다
-    (사용자가 친 것이 아니라 '다른 세션이 보낸 메시지' 로 표시된다).
+# 받을 창은 사람이 고른다(12-10 오너 결정: 여러 창이 열려 있을 때 엉뚱한 창으로 가는 것 방지).
+# 클라이언트가 선택 양식(elicitation form)을 지원하면 열린 창 목록을 드롭다운으로 띄운다.
+# 지원하지 않으면 기본은 보내지 않는다(CLAUDE_CLI_MCP_REQUIRE_HUMAN=0 이면 session_id 지정만 허용).
+REQUIRE_HUMAN = os.environ.get("CLAUDE_CLI_MCP_REQUIRE_HUMAN", "1") != "0"
 
-    - target: 받을 창. list_cli_sessions 의 session_id(앞 8자 이상, local_... 도 됨) 또는 창 이름(window_name).
-      열려 있는 창(open=true)만 된다. 닫힌 세션을 이어 시키려면 run_task(resume_session_id=...).
-    - message: 보낼 내용(최대 4000자).
-    - 결과의 delivered=true 는 받는 창 기록에 같은 본문이 실제로 들어온 것을 대조해 확인한 것이다.
-      답은 기다리지 않는다: 잠시 뒤 read_cli_session(cli_session_id=...) 으로 그 창의 답을 읽는다.
-    - 내부적으로 짧은 보조 세션(claude -p, 기본 haiku, 메시지 도구만)을 한 번 돌린다(약 4초).
-    """
-    if not message or not message.strip():
-        raise ValueError("message 가 비었다")
-    if len(message) > 4000:
-        raise ValueError("message 는 4000자까지")
-    if re.search(r"</?\s*(body|target)\s*>", message, re.I):
-        raise ValueError("message 에 <body>·<target> 태그를 넣을 수 없다(전달 틀과 겹친다)")
-    opened = _open_sessions()
-    tgt = target.strip()
-    sid = None
+
+def _window_options() -> list[dict]:
+    """보낼 수 있는 열린 창 목록 + 사람이 읽을 라벨."""
+    opts = [{"sid": sid, **v} for sid, v in _open_sessions().items()]
+    if not _open_sessions_registry():
+        opts += [{"sid": None, **u} for u in _FALLBACK_CACHE["unmatched"]]
+    home = str(Path.home())
+    seen: set[str] = set()
+    for o in opts:
+        cwd = (o.get("window_cwd") or "?").replace(home, "~")
+        label = f"{(o.get('window_name') or '(이름 없음)').strip()} — {o.get('host') or '?'} · {cwd} · {o.get('window_status') or '?'}"
+        if o["sid"]:
+            label += f" · {o['sid'][:8]}"
+        while label in seen:
+            label += "'"
+        seen.add(label)
+        o["label"] = label
+    return opts
+
+
+def _form_elicitation_supported(ctx: Context) -> bool:
     try:
-        sid = _resolve_session(tgt).stem
-    except ValueError:
-        named = [k for k, v in opened.items() if (v.get("window_name") or "").strip() == tgt]
-        if len(named) > 1:
-            raise ValueError(f"이름이 '{tgt}' 인 열린 창이 {len(named)}개. session_id 로 지정하세요.")
-        sid = named[0] if named else None
-    if not sid or sid not in opened:
-        # 대체 경로(등록 형식 깨짐)에서 세션 기록과 짝 못 지은 창은 이름으로만 보낸다
-        fb = [u for u in _FALLBACK_CACHE["unmatched"] if (u.get("window_name") or "").strip() == tgt]
-        if not (fb and not _open_sessions_registry()):
-            raise ValueError(
-                f"열린 창이 아니다: {target!r}. list_cli_sessions(open_only=true) 로 열린 창을 보세요."
-            )
-        sid, info = None, fb[0]
-    else:
-        info = opened[sid]
-    name = (info.get("window_name") or "").strip()
+        caps = ctx.session.client_params.capabilities
+    except AttributeError:
+        return False
+    e = getattr(caps, "elicitation", None)
+    if e is None:
+        return False
+    # 규격상 form·url 둘 다 비어 있으면 form 으로 본다. url 만 있으면 양식은 못 띄운다.
+    return not (getattr(e, "form", None) is None and getattr(e, "url", None) is not None)
+
+
+def _deliver(opt: dict, message: str, wait_seconds: int) -> dict:
+    name = (opt.get("window_name") or "").strip()
     if not name:
-        raise ValueError("받는 창에 이름이 없어 지정할 수 없다")
-    same = [k for k, v in opened.items() if (v.get("window_name") or "").strip() == name]
-    same += [u for u in _FALLBACK_CACHE["unmatched"] if (u.get("window_name") or "").strip() == name] \
-        if not _open_sessions_registry() else []
+        raise ValueError("받는 창에 이름이 없어 보낼 수 없다")
+    same = [o for o in _window_options() if (o.get("window_name") or "").strip() == name]
     if len(same) > 1:
         raise ValueError(f"같은 이름 '{name}' 의 열린 창이 {len(same)}개라 구분할 수 없다. 한쪽 창 이름을 바꾸세요(/rename).")
-
     since = time.time()
     task_id = _start(
         _SEND_PROMPT.format(target=name, body=message), DEFAULT_CWD,
         "dontAsk", ["ListAgents", "SendMessage"], None, SEND_MODEL, _SEND_ARGS,
     )
     st = _wait(task_id, wait_seconds)
+    sid = opt["sid"]
     hit = _find_peer_delivery(_resolve_session(sid), message, since) if sid else None
     out = {
         "target_session_id": sid,
         "target_window": name,
-        "target_host": info.get("host"),
-        "target_status_before": info.get("window_status"),
+        "target_host": opt.get("host"),
+        "target_cwd": opt.get("window_cwd"),
+        "target_status_before": opt.get("window_status"),
         "delivered": bool(hit),
         "helper_task_id": task_id,
         "helper_status": st["status"],
@@ -904,6 +914,93 @@ def send_to_session(target: str, message: str, wait_seconds: int = 45) -> dict:
             out["received_text"] = hit.get("received")
     elif st["status"] == "running":
         out["note"] = "보조 세션이 아직 도는 중. get_task(helper_task_id) 뒤 read_cli_session 으로 도착을 확인."
+    return out
+
+
+@mcp.tool()
+async def send_to_session(
+    message: str,
+    ctx: Context,
+    target: str | None = None,
+    expect_cwd: str | None = None,
+    wait_seconds: int = 45,
+) -> dict:
+    """지금 열려 있는 Claude Code 창(터미널·VS Code·Desktop Code 탭)에 메시지를 보낸다.
+    받는 창의 화면에 메시지가 나타나고, 그 창의 Claude 가 자기 권한 안에서 처리한다
+    (사용자가 친 것이 아니라 '다른 세션이 보낸 메시지' 로 표시된다).
+
+    **받을 창은 사용자가 고른다.** 호출하면 사용자에게 열린 창 목록(드롭다운)과 메시지 앞부분이
+    뜨고, 사용자가 창을 골라 승인해야 보내진다. 취소하면 보내지 않는다(sent=false).
+
+    - message: 보낼 내용(최대 4000자).
+    - target: (선택) 제안할 창 — list_cli_sessions 의 session_id(앞 8자 이상). 목록에서 미리 선택돼 보일 뿐,
+      최종 결정은 사용자다. 모르면 비워 둔다.
+    - expect_cwd: (선택) 제안한 창의 작업 폴더에 이 문자열이 없으면 묻기 전에 거부한다(예: "sizlon-platform").
+    - 결과: chosen_by_user(사용자가 고른 창), changed_from_suggestion(제안과 다른 창을 골랐는지),
+      delivered=true 는 받는 창 기록에 같은 본문이 실제로 들어온 것을 대조해 확인한 것.
+      답은 기다리지 않는다: 잠시 뒤 read_cli_session(cli_session_id=...) 으로 읽는다.
+    - 내부적으로 짧은 보조 세션(claude -p, 기본 haiku, 메시지 도구만)을 한 번 돌린다(약 4초).
+    """
+    if not message or not message.strip():
+        raise ValueError("message 가 비었다")
+    if len(message) > 4000:
+        raise ValueError("message 는 4000자까지")
+    if re.search(r"</?\s*(body|target)\s*>", message, re.I):
+        raise ValueError("message 에 <body>·<target> 태그를 넣을 수 없다(전달 틀과 겹친다)")
+
+    opts = await anyio.to_thread.run_sync(_window_options)
+    if not opts:
+        raise ValueError("열린 Claude Code 창이 없다.")
+
+    suggested = None
+    if target:
+        try:
+            sid = _resolve_session(target).stem
+            suggested = next((o for o in opts if o["sid"] == sid), None)
+        except ValueError:
+            suggested = None
+        if suggested is None:
+            raise ValueError(f"제안한 창이 열린 창이 아니다: {target!r}. session_id 를 list_cli_sessions(open_only=true) 에서 고르거나 target 을 비워 두세요.")
+        if expect_cwd and expect_cwd not in (suggested.get("window_cwd") or ""):
+            raise ValueError(f"제안한 창의 작업 폴더({suggested.get('window_cwd')})에 '{expect_cwd}' 가 없다. 다른 창일 가능성이 크다.")
+
+    if _form_elicitation_supported(ctx):
+        labels = [o["label"] for o in opts]
+        field_kw: dict = {"description": "받을 Claude Code 창", "json_schema_extra": {"enum": labels}}
+        if suggested:
+            field_kw["default"] = suggested["label"]
+        Choose = create_model("받을창선택", window=(str, Field(**field_kw)))
+        preview = message if len(message) <= 600 else message[:600] + " …(이하 생략)"
+        res = await ctx.elicit(
+            message=("Claude 가 다른 Claude Code 창에 아래 메시지를 보내려 합니다. 받을 창을 고르고 승인하세요.\n"
+                     f"제안된 창: {suggested['label'] if suggested else '(없음 — 직접 고르세요)'}\n\n"
+                     f"--- 메시지 ---\n{preview}"),
+            schema=Choose,
+        )
+        if res.action != "accept":
+            _log("send_not_confirmed", action=res.action)
+            return {"sent": False, "reason": f"사용자가 승인하지 않음({res.action})"}
+        chosen = next((o for o in opts if o["label"] == res.data.window), None)
+        if chosen is None:
+            raise ValueError(f"고른 창을 목록에서 찾지 못했다: {res.data.window!r}")
+        confirmed = "사용자 선택"
+    else:
+        if REQUIRE_HUMAN:
+            raise ValueError(
+                "이 클라이언트는 선택 양식(elicitation form)을 지원하지 않아, 받을 창을 사람에게 확인받을 수 없다. "
+                "그래서 보내지 않는다. (사람 확인 없이 보내려면 서버 환경변수 CLAUDE_CLI_MCP_REQUIRE_HUMAN=0 — "
+                "그때는 target 에 session_id 를 지정해야 한다.)"
+            )
+        if suggested is None or suggested["sid"] is None:
+            raise ValueError("사람 확인 없이 보낼 때는 target 에 열린 창의 session_id 를 지정해야 한다.")
+        chosen, confirmed = suggested, "없음(클라이언트가 양식을 지원하지 않음)"
+
+    out = await anyio.to_thread.run_sync(lambda: _deliver(chosen, message, wait_seconds))
+    out["sent"] = True
+    out["confirmed"] = confirmed
+    out["chosen_by_user"] = chosen["label"]
+    out["suggested"] = suggested["label"] if suggested else None
+    out["changed_from_suggestion"] = bool(suggested) and chosen["label"] != suggested["label"]
     return out
 
 

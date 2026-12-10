@@ -13,7 +13,7 @@ Claude Desktop 같은 MCP 클라이언트가 이 기계의 Claude Code 에 작�
 | `cancel_task(task_id)` | 프로세스 그룹 SIGTERM |
 | `list_cli_sessions(limit=10, cwd_contains?, open_only=false)` | 이 기계의 Claude Code 세션(터미널·IDE·run_task). 열린 창(`open`) 먼저, 그다음 최근 활동 순. 제목·cwd·첫/마지막 지시·창 이름·`host`(VS Code·Ptyxis 터미널·Claude Desktop 등, 조상 프로세스로 판정)·`window_status`(idle/busy) |
 | `cli_session_tools(cli_session_id, include_tool_names=false)` | 그 세션에 연결된 MCP 서버별 도구 수(또는 이름)·내장 도구·연결 실패 서버. 세션 기록의 `api-request-shape` + `deferred_tools_delta` 누적으로 재구성(`recorded_at` 이후 변화는 모름) |
-| `send_to_session(target, message, wait_seconds=45)` | **열린 창**(터미널·VS Code·Desktop Code 탭)에 메시지 전송 → 받는 창 화면에 '다른 세션이 보낸 메시지' 로 나타나고 그 창이 자기 권한 안에서 처리. 받는 창 기록에서 같은 본문 도착을 대조해 `delivered` 확인. 답은 `read_cli_session` 으로 |
+| `send_to_session(message, target?, expect_cwd?, wait_seconds=45)` | **열린 창**에 메시지 전송. **받을 창은 사용자가 고른다**: 열린 창 목록(이름·앱·폴더·상태·ID)이 드롭다운으로 뜨고 승인해야 보낸다(`target` 은 미리 선택될 제안일 뿐). `expect_cwd` 가 제안 창 폴더와 안 맞으면 묻기 전에 거부. 받는 창 기록에서 같은 본문 도착을 대조해 `delivered` 확인 |
 | `self_check()` | 이 서버가 기대는 Claude Code 내부 형식(세션 기록·창 등록)이 지금도 맞는지 점검. ok / degraded / broken 과 그 영향 |
 | `read_cli_session(cli_session_id, last_n=30, include_tool_output=false)` | 세션 최근 흐름(지시·답·도구 요약) + `state_hint`(working / waiting_for_user / idle) |
 
@@ -26,6 +26,7 @@ Claude Desktop 같은 MCP 클라이언트가 이 기계의 Claude Code 에 작�
 - 세션 읽기는 `~/.claude/projects/*/<session_id>.jsonl` 을 읽는 것뿐(쓰기 없음). 서브에이전트 내부는 뺀다. 도구 출력은 비밀이 섞일 수 있어 기본으로 뺀다.
 - 터미널 세션을 Desktop 에서 이어 시키려면 `run_task(resume_session_id=<그 id>)`. 그 세션이 터미널에서 아직 열려 있으면 두 곳이 같은 기록에 이어 쓰게 되니, 터미널 쪽이 멈춘 뒤에 쓸 것.
 - `send_to_session` 은 Claude Code 세션 간 메시지(SendMessage)를 쓴다. 보조 세션 `claude -p`(기본 haiku, `CLAUDE_CLI_MCP_SEND_MODEL`)를 `dontAsk`·`--tools ListAgents SendMessage`·`--strict-mcp-config`·`--no-session-persistence` 로 한 번 돌린다(12-10 실측 약 4초, API 환산 약 $0.005). 받는 쪽은 권한 상승을 거부하도록 Claude Code 가 안내문을 붙인다. 같은 이름의 열린 창이 둘이면 거부.
+- 받을 창 선택은 MCP elicitation(form)으로 묻는다. 클라이언트가 양식을 지원하지 않으면 **보내지 않는다**(`CLAUDE_CLI_MCP_REQUIRE_HUMAN=0` 이면 session_id 지정으로만 보냄). 첫 도구 호출 때 클라이언트 이름·능력을 로그(`client`)에 남긴다 — Desktop 이 양식을 지원하는지는 여기서 확인.
 - 소켓(`cc-socks/<pid>.sock`) 직접 전송은 **하지 않는다**(12-10 판단). 받는 쪽이 발신 프로세스(pid·시작 시각)를 확인하고 세션마다 인증 키(`~/.claude/sessions/<pid>.<hash>.key`, 0600)를 게시하는 구조라, 직접 보내려면 Claude Code 세션을 흉내 내야 한다. 형식도 비공개이고 실행 파일 안 로직은 바로 읽을 수 없다.
 - 기본 cwd 는 `~/Projects`(`CLAUDE_CLI_MCP_CWD` 로 변경).
 
