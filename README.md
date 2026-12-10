@@ -14,6 +14,7 @@ Claude Desktop 같은 MCP 클라이언트가 이 기계의 Claude Code 에 작�
 | `list_cli_sessions(limit=10, cwd_contains?, open_only=false)` | 이 기계의 Claude Code 세션(터미널·IDE·run_task). 열린 창(`open`) 먼저, 그다음 최근 활동 순. 제목·cwd·첫/마지막 지시·창 이름·`host`(VS Code·Ptyxis 터미널·Claude Desktop 등, 조상 프로세스로 판정)·`window_status`(idle/busy) |
 | `cli_session_tools(cli_session_id, include_tool_names=false)` | 그 세션에 연결된 MCP 서버별 도구 수(또는 이름)·내장 도구·연결 실패 서버. 세션 기록의 `api-request-shape` + `deferred_tools_delta` 누적으로 재구성(`recorded_at` 이후 변화는 모름) |
 | `send_to_session(target, message, wait_seconds=45)` | **열린 창**(터미널·VS Code·Desktop Code 탭)에 메시지 전송 → 받는 창 화면에 '다른 세션이 보낸 메시지' 로 나타나고 그 창이 자기 권한 안에서 처리. 받는 창 기록에서 같은 본문 도착을 대조해 `delivered` 확인. 답은 `read_cli_session` 으로 |
+| `self_check()` | 이 서버가 기대는 Claude Code 내부 형식(세션 기록·창 등록)이 지금도 맞는지 점검. ok / degraded / broken 과 그 영향 |
 | `read_cli_session(cli_session_id, last_n=30, include_tool_output=false)` | 세션 최근 흐름(지시·답·도구 요약) + `state_hint`(working / waiting_for_user / idle) |
 
 - 작업은 분리 프로세스로 돌고 결과는 `~/.local/state/claude-cli-mcp/tasks/<id>/` 에 남는다 → Desktop 타임아웃·재시작 뒤에도 `get_task` 로 받는다.
@@ -42,3 +43,19 @@ Claude Desktop 같은 MCP 클라이언트가 이 기계의 Claude Code 에 작�
 ```
 
 의존성은 `mcp==1.30.0` 고정(`uv.lock`).
+
+## 형식이 깨졌을 때
+
+세션 기록(jsonl)·창 등록(`~/.claude/sessions/<pid>.json`)은 공개 규격이 아니라 Claude Code 업데이트로 바뀔 수 있다.
+코드를 스스로 고치지는 않고, **알아채고 · 조용히 틀리지 않고 · 대체 경로가 있으면 돌아간다.**
+
+| 깨진 곳 | 감지 | 동작 |
+|---|---|---|
+| 세션 기록이 통째로 낯섦(user/assistant 기록 0, content 모양 80%↑ 낯섦) | `_transcript_check` → broken | `read_cli_session` 오류로 거부, 목록에 `format_warning` |
+| 세션 기록 일부 낯섦(못 읽는 줄 5%↑, content·timestamp 20%↑) | degraded | 결과에 `format_warning` 을 붙여 반환 |
+| 창 등록 형식(필수 `pid`·`sessionId`·`procStart`) | 대화형 claude 가 도는데 쓸 만한 등록 0 → broken | 공식 `ListAgents` 로 열린 창 조회(보조 세션, 30초 캐시), 제목이 유일하게 맞는 기록과 짝지음. 짝 못 지은 창은 `session_id` 없이 표시, 이름으로만 전송(도착 대조 불가) |
+| 메시지 전달 | 받는 창 기록과 본문 대조 | `delivered=false` |
+
+서버가 뜰 때 `self_check` 를 한 번 돌려 로그에 남긴다(`startup_self_check`). `KNOWN_GOOD_CLI_VERSION` 은 형식을 마지막으로 실물 대조한 버전.
+
+회귀 시험(실제 ~/.claude 안 건드림, 보조 세션 안 띄움): `.venv/bin/python tests/test_format_guard.py`

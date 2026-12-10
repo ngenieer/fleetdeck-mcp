@@ -239,7 +239,7 @@ def cancel_task(task_id: str) -> dict:
 # 터미널 등에서 돈 Claude Code 세션 읽기 (~/.claude/projects/<폴더>/<세션>.jsonl)
 # ---------------------------------------------------------------------------
 
-PROJECTS_DIR = Path.home() / ".claude/projects"
+PROJECTS_DIR = Path(os.environ.get("CLAUDE_CLI_MCP_PROJECTS_DIR", Path.home() / ".claude/projects"))
 _UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
 
@@ -270,6 +270,57 @@ def _parse_lines(chunk: bytes, drop_last: bool = False) -> list[dict]:
         except (json.JSONDecodeError, UnicodeDecodeError):
             continue
     return out
+
+
+def _read_tail_counted(f: Path, n: int) -> tuple[list[dict], int]:
+    """_read_tail 과 같되 JSON 으로 못 읽은 줄 수도 센다(형식 점검용)."""
+    size = f.stat().st_size
+    with open(f, "rb") as fh:
+        fh.seek(max(0, size - n))
+        chunk = fh.read()
+    if size > n:
+        chunk = chunk.split(b"\n", 1)[-1]
+    out, bad = [], 0
+    for ln in chunk.split(b"\n"):
+        if not ln.strip():
+            continue
+        try:
+            out.append(json.loads(ln))
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            bad += 1
+    return out, bad
+
+
+def _transcript_check(recs: list[dict], bad_lines: int = 0) -> dict:
+    """세션 기록(jsonl) 형식이 이 서버가 아는 모양인지 점검.
+    broken = 읽을 수 없음(결과를 내면 틀린다), degraded = 일부만 읽힘(불완전할 수 있다)."""
+    issues: list[str] = []
+    total = len(recs) + bad_lines
+    if total and bad_lines / total > 0.05:
+        issues.append(f"JSON 으로 못 읽는 줄 {bad_lines}/{total}")
+    conv = [r for r in recs if isinstance(r, dict) and r.get("type") in ("user", "assistant")]
+    if len(recs) >= 20 and not conv:
+        return {"status": "broken", "issues": issues + [
+            "user/assistant 기록이 하나도 없다 — 기록의 type 이름이 바뀐 것으로 보인다"], "checked": len(recs)}
+    bad_struct = bad_ts = 0
+    for r in conv:
+        c = (r.get("message") or {}).get("content") if isinstance(r.get("message"), dict) else None
+        if r["type"] == "assistant":
+            ok = isinstance(c, list) and all(isinstance(b, dict) and isinstance(b.get("type"), str) for b in c)
+        else:
+            ok = isinstance(c, (str, list))
+        bad_struct += not ok
+        try:
+            datetime.fromisoformat(str(r.get("timestamp")).replace("Z", "+00:00"))
+        except ValueError:
+            bad_ts += 1
+    if conv and bad_struct / len(conv) > 0.2:
+        issues.append(f"message.content 모양이 낯선 기록 {bad_struct}/{len(conv)}")
+    if conv and bad_ts / len(conv) > 0.2:
+        issues.append(f"timestamp 를 못 읽는 기록 {bad_ts}/{len(conv)}")
+    if conv and bad_struct / len(conv) > 0.8:
+        return {"status": "broken", "issues": issues, "checked": len(recs)}
+    return {"status": "degraded" if issues else "ok", "issues": issues, "checked": len(recs)}
 
 
 def _user_text(rec: dict) -> str | None:
@@ -334,7 +385,7 @@ def _resolve_session(raw: str) -> Path:
     return hits[0]
 
 
-CLI_REGISTRY_DIR = Path.home() / ".claude/sessions"  # 실행 중인 대화형 Claude Code 마다 <pid>.json
+CLI_REGISTRY_DIR = Path(os.environ.get("CLAUDE_CLI_MCP_REGISTRY_DIR", Path.home() / ".claude/sessions"))  # 실행 중인 대화형 Claude Code 마다 <pid>.json
 
 
 def _proc_start(pid: int) -> str | None:
@@ -378,7 +429,116 @@ def _host_app(pid: int) -> str | None:
         return None
 
 
+def _interactive_claude_pids() -> list[int]:
+    """지금 도는 대화형 claude 프로세스(-p/--print·mcp serve 제외)."""
+    pids = []
+    for d in Path("/proc").iterdir():
+        if not d.name.isdigit():
+            continue
+        try:
+            if (d / "comm").read_text().strip() != "claude":
+                continue
+            argv = (d / "cmdline").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        if any(a in (b"-p", b"--print") for a in argv) or argv[1:3] == [b"mcp", b"serve"]:
+            continue
+        pids.append(int(d.name))
+    return pids
+
+
+_REQUIRED_REG = ("pid", "sessionId", "procStart")
+
+
+def _registry_health() -> dict:
+    """창 등록 파일(~/.claude/sessions/<pid>.json) 형식 점검.
+    broken = 대화형 claude 가 도는데 쓸 만한 등록이 하나도 없음 → ListAgents 대체 경로로."""
+    files = list(CLI_REGISTRY_DIR.glob("*.json")) if CLI_REGISTRY_DIR.exists() else []
+    valid = missing = 0
+    missing_fields: set[str] = set()
+    for j in files:
+        try:
+            d = json.loads(j.read_text())
+        except (OSError, json.JSONDecodeError):
+            missing += 1
+            continue
+        lack = [k for k in _REQUIRED_REG if k not in d]
+        if lack:
+            missing += 1
+            missing_fields |= set(lack)
+        else:
+            valid += 1
+    live = _interactive_claude_pids()
+    issues = []
+    if missing:
+        issues.append(f"필수 항목 없는 등록 {missing}/{len(files)}: {sorted(missing_fields)}")
+    if live and not valid:
+        issues.append(f"대화형 claude {len(live)}개가 도는데 쓸 만한 등록이 0")
+        status = "broken"
+    else:
+        status = "degraded" if issues else "ok"
+    return {"status": status, "issues": issues, "registry_files": len(files),
+            "valid": valid, "interactive_claude_procs": len(live)}
+
+
+_FALLBACK_CACHE: dict = {"at": 0.0, "opened": {}, "unmatched": []}
+_LIST_PROMPT = """ListAgents 를 한 번 호출하고, 결과의 다른 세션(peer) 목록을 JSON 배열 하나로만 답해.
+각 원소는 {"name": 세션 이름(대괄호 참조 빼고), "status": "idle"·"busy" 등}. 다른 말은 쓰지 마."""
+
+
+def _open_via_listagents() -> tuple[dict[str, dict], list[dict]]:
+    """등록 파일을 못 읽을 때의 대체 경로: 공식 ListAgents 로 열린 창 이름·상태를 얻고,
+    세션 기록의 제목(ai-title)이 유일하게 맞는 것만 session_id 와 짝짓는다. 30초 캐시."""
+    if time.time() - _FALLBACK_CACHE["at"] < 30:
+        return _FALLBACK_CACHE["opened"], _FALLBACK_CACHE["unmatched"]
+    task_id = _start(_LIST_PROMPT, DEFAULT_CWD, "dontAsk", ["ListAgents"], None, SEND_MODEL,
+                     ["--strict-mcp-config", "--tools", "ListAgents",
+                      "--disable-slash-commands", "--no-session-persistence"])
+    st = _wait(task_id, 45)
+    peers: list[dict] = []
+    m = re.search(r"\[.*\]", st.get("result") or "", re.S)
+    if m:
+        try:
+            peers = [p for p in json.loads(m.group(0)) if isinstance(p, dict) and p.get("name")]
+        except json.JSONDecodeError:
+            peers = []
+    # 최근 세션 제목 → session_id (제목이 유일할 때만)
+    by_title: dict[str, list[str]] = {}
+    files = sorted((f for f in PROJECTS_DIR.glob("*/*.jsonl") if _UUID.match(f.stem)),
+                   key=lambda p: p.stat().st_mtime, reverse=True)[:200]
+    for f in files:
+        t = next((r.get("aiTitle") for r in reversed(_read_tail(f, 64 * 1024))
+                  if r.get("type") == "ai-title"), None)
+        if t:
+            by_title.setdefault(t.strip(), []).append(f.stem)
+    opened, unmatched = {}, []
+    for p in peers:
+        info = {"window_name": p["name"], "window_status": p.get("status"),
+                "open_source": "ListAgents(대체 경로)"}
+        ids = by_title.get(p["name"].strip(), [])
+        if len(ids) == 1:
+            opened[ids[0]] = info
+        else:
+            unmatched.append(info)
+    _FALLBACK_CACHE.update(at=time.time(), opened=opened, unmatched=unmatched)
+    _log("registry_fallback", peers=len(peers), matched=len(opened), unmatched=len(unmatched))
+    return opened, unmatched
+
+
 def _open_sessions() -> dict[str, dict]:
+    """열린 창: 등록 파일이 기본, 등록 형식이 깨졌으면 ListAgents 대체 경로."""
+    reg = _open_sessions_registry()
+    if reg:
+        return reg
+    if os.environ.get("CLAUDE_CLI_MCP_NO_FALLBACK"):
+        return reg
+    h = _registry_health()
+    if h["status"] != "broken":
+        return reg
+    return _open_via_listagents()[0]
+
+
+def _open_sessions_registry() -> dict[str, dict]:
     """지금 열려 있는 Claude Code 창: sessionId → 창 정보.
     등록 파일이 남아도 프로세스가 죽었거나 pid 가 재사용됐으면 뺀다."""
     out: dict[str, dict] = {}
@@ -412,6 +572,9 @@ def _summary(f: Path, opened: dict[str, dict] | None = None) -> dict:
     title = next((r.get("aiTitle") for r in reversed(tail) if r.get("type") == "ai-title"), None)
     last_prompt = next((t for r in reversed(tail) if (t := _user_text(r))), None)
     age = time.time() - f.stat().st_mtime
+    chk = _transcript_check(tail)
+    warn = {} if chk["status"] == "ok" else {
+        "format_warning": f"기록 형식 {chk['status']}: " + "; ".join(chk["issues"])}
     return {
         "session_id": f.stem,
         "title": title,
@@ -423,6 +586,7 @@ def _summary(f: Path, opened: dict[str, dict] | None = None) -> dict:
         "last_prompt": last_prompt[:200] if last_prompt else None,
         "open": f.stem in (opened if opened is not None else _open_sessions()),
         **((opened if opened is not None else _open_sessions()).get(f.stem) or {}),
+        **warn,
     }
 
 
@@ -460,6 +624,11 @@ def list_cli_sessions(
         out.append(s)
         if len(out) >= limit:
             break
+    if (_FALLBACK_CACHE["at"] and time.time() - _FALLBACK_CACHE["at"] < 30
+            and not _open_sessions_registry()):
+        for u in _FALLBACK_CACHE["unmatched"]:
+            out.append({"session_id": None, "open": True, **u,
+                        "note": "창 등록 형식을 못 읽어 공식 목록으로 찾은 창. 세션 기록과 짝을 못 지어 session_id 없음"})
     return out
 
 
@@ -483,7 +652,14 @@ def read_cli_session(
     f = _resolve_session(cli_session_id)
     last_n = max(1, min(last_n, 200))
     cap = max(200, min(max_chars_per_item, 8000))
-    recs = _read_tail(f, 8 * 1024 * 1024)
+    recs, bad = _read_tail_counted(f, 8 * 1024 * 1024)
+    check = _transcript_check(recs, bad)
+    if check["status"] == "broken":
+        _log("format_broken", where="read_cli_session", session=f.stem, issues=check["issues"])
+        raise ValueError(
+            "세션 기록 형식을 인식하지 못했다(Claude Code 업데이트로 형식이 바뀐 것으로 보임). "
+            "틀린 내용을 내지 않으려고 읽기를 멈춘다: " + "; ".join(check["issues"])
+        )
 
     items: list[dict] = []
     for r in recs:
@@ -498,8 +674,13 @@ def read_cli_session(
         elif (u := _user_text(r)) is not None:
             items.append({"t": ts, "role": "user", "text": u[:cap]})
         elif t == "assistant":
-            for b in (r.get("message") or {}).get("content") or []:
-                if b.get("type") == "text" and b.get("text", "").strip():
+            content = (r.get("message") or {}).get("content") if isinstance(r.get("message"), dict) else None
+            if isinstance(content, str):  # 형식이 바뀌어 평문이 된 경우도 버티게
+                content = [{"type": "text", "text": content}]
+            for b in content if isinstance(content, list) else []:
+                if not isinstance(b, dict):
+                    continue
+                if b.get("type") == "text" and str(b.get("text", "")).strip():
                     items.append({"t": ts, "role": "claude", "text": b["text"][:cap]})
                 elif b.get("type") == "tool_use":
                     inp = b.get("input") or {}
@@ -507,7 +688,8 @@ def read_cli_session(
                         or inp.get("pattern") or inp.get("prompt") or ""
                     items.append({"t": ts, "role": "tool", "text": f"{b.get('name')}: {str(desc)[:300]}"})
         elif t == "user" and include_tool_output:
-            for b in (r.get("message") or {}).get("content") or []:
+            content = (r.get("message") or {}).get("content") if isinstance(r.get("message"), dict) else None
+            for b in content if isinstance(content, list) else []:
                 if isinstance(b, dict) and b.get("type") == "tool_result":
                     c = b.get("content")
                     if isinstance(c, list):
@@ -523,6 +705,8 @@ def read_cli_session(
     )
     s["items"] = items[-last_n:]
     s["items_total_in_window"] = len(items)
+    if check["status"] != "ok":
+        s["format_warning"] = "결과가 불완전할 수 있다(기록 형식 일부를 인식 못 함): " + "; ".join(check["issues"])
     return s
 
 
@@ -675,14 +859,21 @@ def send_to_session(target: str, message: str, wait_seconds: int = 45) -> dict:
             raise ValueError(f"이름이 '{tgt}' 인 열린 창이 {len(named)}개. session_id 로 지정하세요.")
         sid = named[0] if named else None
     if not sid or sid not in opened:
-        raise ValueError(
-            f"열린 창이 아니다: {target!r}. list_cli_sessions(open_only=true) 로 열린 창을 보세요."
-        )
-    info = opened[sid]
+        # 대체 경로(등록 형식 깨짐)에서 세션 기록과 짝 못 지은 창은 이름으로만 보낸다
+        fb = [u for u in _FALLBACK_CACHE["unmatched"] if (u.get("window_name") or "").strip() == tgt]
+        if not (fb and not _open_sessions_registry()):
+            raise ValueError(
+                f"열린 창이 아니다: {target!r}. list_cli_sessions(open_only=true) 로 열린 창을 보세요."
+            )
+        sid, info = None, fb[0]
+    else:
+        info = opened[sid]
     name = (info.get("window_name") or "").strip()
     if not name:
         raise ValueError("받는 창에 이름이 없어 지정할 수 없다")
     same = [k for k, v in opened.items() if (v.get("window_name") or "").strip() == name]
+    same += [u for u in _FALLBACK_CACHE["unmatched"] if (u.get("window_name") or "").strip() == name] \
+        if not _open_sessions_registry() else []
     if len(same) > 1:
         raise ValueError(f"같은 이름 '{name}' 의 열린 창이 {len(same)}개라 구분할 수 없다. 한쪽 창 이름을 바꾸세요(/rename).")
 
@@ -692,8 +883,7 @@ def send_to_session(target: str, message: str, wait_seconds: int = 45) -> dict:
         "dontAsk", ["ListAgents", "SendMessage"], None, SEND_MODEL, _SEND_ARGS,
     )
     st = _wait(task_id, wait_seconds)
-    f = _resolve_session(sid)
-    hit = _find_peer_delivery(f, message, since)
+    hit = _find_peer_delivery(_resolve_session(sid), message, since) if sid else None
     out = {
         "target_session_id": sid,
         "target_window": name,
@@ -704,7 +894,10 @@ def send_to_session(target: str, message: str, wait_seconds: int = 45) -> dict:
         "helper_status": st["status"],
         "helper_result": st.get("result") or st.get("error"),
     }
-    if hit:
+    if not sid:
+        out["delivered"] = None
+        out["note"] = "창 등록 형식을 못 읽는 상태라 받는 창 기록과 대조할 수 없다. helper_result 만 참고."
+    elif hit:
         out["delivered_at"] = hit["at"]
         out["exact_match"] = hit["exact"]
         if not hit["exact"]:
@@ -714,5 +907,64 @@ def send_to_session(target: str, message: str, wait_seconds: int = 45) -> dict:
     return out
 
 
+KNOWN_GOOD_CLI_VERSION = "2.1.341"  # 기록·등록 형식을 마지막으로 실물 대조한 Claude Code 버전
+
+
+def _cli_version() -> str | None:
+    try:
+        return Path(os.path.realpath(_claude_bin())).name  # ~/.local/share/claude/versions/<버전>
+    except OSError:
+        return None
+
+
+@mcp.tool()
+def self_check() -> dict:
+    """이 서버가 기대는 Claude Code 내부 형식이 지금도 맞는지 점검한다.
+    status: ok | degraded(일부 불완전) | broken(해당 기능 결과를 믿으면 안 됨).
+    Claude Code 업데이트 뒤 도구 결과가 이상하면 먼저 이걸 부른다."""
+    out: dict = {"cli_version": _cli_version(), "known_good_version": KNOWN_GOOD_CLI_VERSION}
+    out["cli_version_changed"] = out["cli_version"] != KNOWN_GOOD_CLI_VERSION
+    out["claude_binary"] = os.path.exists(_claude_bin())
+    out["registry"] = _registry_health()
+    files = sorted((f for f in PROJECTS_DIR.glob("*/*.jsonl") if _UUID.match(f.stem)),
+                   key=lambda p: p.stat().st_mtime, reverse=True)[:3] if PROJECTS_DIR.exists() else []
+    tchecks = []
+    for f in files:
+        recs, bad = _read_tail_counted(f, 1024 * 1024)
+        c = _transcript_check(recs, bad)
+        tchecks.append({"session_id": f.stem, **c})
+    worst = "broken" if any(c["status"] == "broken" for c in tchecks) else \
+        "degraded" if any(c["status"] == "degraded" for c in tchecks) else "ok" if tchecks else "broken"
+    out["transcripts"] = {"status": worst, "sampled": tchecks}
+    out["desktop_sessions_dir"] = DESKTOP_SESSIONS_DIR.exists()
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        (STATE_DIR / ".w").write_text("x"); (STATE_DIR / ".w").unlink()
+        out["state_dir_writable"] = True
+    except OSError:
+        out["state_dir_writable"] = False
+    parts = [out["registry"]["status"], worst]
+    if not out["claude_binary"] or not out["state_dir_writable"]:
+        parts.append("broken")
+    out["status"] = "broken" if "broken" in parts else "degraded" if "degraded" in parts else "ok"
+    out["effects"] = {
+        "read_cli_session": {"ok": "정상", "degraded": "결과에 format_warning", "broken": "오류로 거부"}[worst],
+        "open_windows": "등록 파일" if out["registry"]["status"] != "broken" else "ListAgents 대체 경로(조회마다 약 $0.005, 30초 캐시)",
+    }
+    return out
+
+
+def _startup_check() -> None:
+    try:
+        r = self_check()
+        _log("startup_self_check", status=r["status"], cli=r["cli_version"],
+             registry=r["registry"]["status"], transcripts=r["transcripts"]["status"],
+             issues=r["registry"]["issues"] + [i for c in r["transcripts"]["sampled"] for i in c["issues"]])
+    except Exception as e:  # 점검 실패가 서버를 막지 않게
+        _log("startup_self_check_error", error=f"{type(e).__name__}: {e}")
+
+
 if __name__ == "__main__":
+    import threading
+    threading.Thread(target=_startup_check, daemon=True).start()
     mcp.run()
