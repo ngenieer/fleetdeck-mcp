@@ -86,3 +86,4 @@ Claude Desktop 같은 MCP 클라이언트가 이 기계의 Claude Code 에 작�
 - `send_to_session`·`get_reply` 는 답을 기다리다 그 창이 `waiting` 이면 바로 멈추고 `reply_status: "waiting_for_user"` + `waiting_for` 를 돌려준다(사용자에게 그 창에서 승인·거절하라고 알리라는 안내, 승인을 대신 보내지 말라는 안내 포함).
 - 창 설명 끝에 "· 확인 대기", 그런 창에 보내면 `busy_note`.
 - `open_cli_window` 도 창이 열린 뒤 첫 지시의 답을 `wait_reply_seconds`(기본 40, 최대 50) 동안 기다려 `reply` 로 준다. 첫 지시는 명령줄 인자로 들어가 '사람이 친 입력' 으로 기록되므로 peer 메시지가 아니라 그 입력을 기준으로 찾는다. 연 창과 첫 지시는 `~/.local/state/claude-cli-mcp/opened_windows.json`(최근 200개)에 남겨, 보낸 메시지가 없는 창에 `get_reply` 하면 첫 지시의 답을 준다.
+- 새 창은 `bash -lic 'exec "$@"' … claude …` 로 띄운다: 사람이 터미널을 열어 `claude` 를 친 것과 같은 환경(~/.bashrc 의 PATH — fnm 의 node 등)이 되게. 직접 띄우면 SessionStart 훅이 `node: not found` 로 실패했다(12-11). 첫 지시는 셸 문자열에 끼우지 않고 위치 인자로 넘긴다.

@@ -1559,6 +1559,9 @@ def open_cli_window(
     if model:
         cl += ["--model", model]
     cl += ["--", prompt]
+    # 사람이 터미널을 열어 claude 를 친 것과 같은 환경으로: 대화형 bash 가 ~/.bashrc 를 읽어 PATH(fnm 의 node 등)를 맞춘다.
+    # claude 를 직접 띄우면 SessionStart 훅의 node 를 못 찾았다(12-11 실측). 인자는 문자열에 끼우지 않고 "$@" 로 넘긴다.
+    cl = ["bash", "-lic", 'exec "$@"', "claude-cli-mcp", *cl]
     if placement not in ("tab", "window"):
         raise ValueError('placement 는 "tab" 또는 "window"')
 
