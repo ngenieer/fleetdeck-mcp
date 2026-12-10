@@ -24,7 +24,8 @@ Claude Desktop 같은 MCP 클라이언트가 이 기계의 Claude Code 에 작�
 - 열린 창 판정은 Claude Code 가 실행 중 쓰는 `~/.claude/sessions/<pid>.json` 을 읽고, `/proc/<pid>/stat` 시작 시각이 `procStart` 와 같을 때만 열린 것으로 친다(죽은 등록·pid 재사용 제외).
 - 세션 읽기는 `~/.claude/projects/*/<session_id>.jsonl` 을 읽는 것뿐(쓰기 없음). 서브에이전트 내부는 뺀다. 도구 출력은 비밀이 섞일 수 있어 기본으로 뺀다.
 - 터미널 세션을 Desktop 에서 이어 시키려면 `run_task(resume_session_id=<그 id>)`. 그 세션이 터미널에서 아직 열려 있으면 두 곳이 같은 기록에 이어 쓰게 되니, 터미널 쪽이 멈춘 뒤에 쓸 것.
-- `send_to_session` 은 Claude Code 세션 간 메시지(ListAgents·SendMessage)를 쓴다. 보조 세션 `claude -p`(기본 haiku, `CLAUDE_CLI_MCP_SEND_MODEL`)를 `dontAsk` + 메시지 도구만 허용으로 한 번 돌린다(실측 7초). 받는 쪽은 권한 상승을 거부하도록 Claude Code 가 안내문을 붙인다. 같은 이름의 열린 창이 둘이면 거부.
+- `send_to_session` 은 Claude Code 세션 간 메시지(SendMessage)를 쓴다. 보조 세션 `claude -p`(기본 haiku, `CLAUDE_CLI_MCP_SEND_MODEL`)를 `dontAsk`·`--tools ListAgents SendMessage`·`--strict-mcp-config`·`--no-session-persistence` 로 한 번 돌린다(12-10 실측 약 4초, API 환산 약 $0.005). 받는 쪽은 권한 상승을 거부하도록 Claude Code 가 안내문을 붙인다. 같은 이름의 열린 창이 둘이면 거부.
+- 소켓(`cc-socks/<pid>.sock`) 직접 전송은 **하지 않는다**(12-10 판단). 받는 쪽이 발신 프로세스(pid·시작 시각)를 확인하고 세션마다 인증 키(`~/.claude/sessions/<pid>.<hash>.key`, 0600)를 게시하는 구조라, 직접 보내려면 Claude Code 세션을 흉내 내야 한다. 형식도 비공개이고 실행 파일 안 로직은 바로 읽을 수 없다.
 - 기본 cwd 는 `~/Projects`(`CLAUDE_CLI_MCP_CWD` 로 변경).
 
 ## 등록 (Claude Desktop, Linux)
