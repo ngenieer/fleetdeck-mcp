@@ -1015,16 +1015,7 @@ def _deliver(opt: dict, message: str, wait_seconds: int) -> dict:
     return out
 
 
-@mcp.tool()
-async def send_to_session(
-    message: str,
-    ctx: Context,
-    target: str | None = None,
-    target_label: str | None = None,
-    expect_cwd: str | None = None,
-    wait_seconds: int = 45,
-) -> dict:
-    """지금 열려 있는 Claude Code 창(터미널·VS Code·Desktop Code 탭)에 메시지를 보낸다.
+_SEND_DOC_DIALOG = """지금 열려 있는 Claude Code 창(터미널·VS Code·Desktop Code 탭)에 메시지를 보낸다.
     받는 창의 화면에 메시지가 나타나고, 그 창의 Claude 가 자기 권한 안에서 처리한다
     (사용자가 친 것이 아니라 '다른 세션이 보낸 메시지' 로 표시된다).
 
@@ -1046,6 +1037,43 @@ async def send_to_session(
       답은 기다리지 않는다: 잠시 뒤 read_cli_session(cli_session_id=...) 으로 읽는다.
     - 내부적으로 짧은 보조 세션(claude -p, 기본 haiku, 메시지 도구만)을 한 번 돌린다(약 4초).
     """
+_SEND_DOC_PICKER = """지금 열려 있는 Claude Code 창(터미널·VS Code·Desktop Code 탭)에 메시지를 보낸다.
+    받는 창의 화면에 메시지가 나타나고, 그 창의 Claude 가 자기 권한 안에서 처리한다
+    (사용자가 친 것이 아니라 '다른 세션이 보낸 메시지' 로 표시된다).
+
+    **받을 창은 사용자가 직접 고른다 — 너(모델)가 고르지 마라. 이 도구를 부르기 전에 매번:**
+    1) list_cli_sessions(open_only=true) 로 열린 창 목록을 받는다.
+    2) 사용자에게 선택 UI(대화 화면의 선택 모달·선택지 질문)로 목록을 보여 주고 받을 창을 고르게 한다.
+       각 선택지는 target_label 그대로(창 이름·앱·폴더·그 창에 마지막으로 친 지시) — 세션 ID 는 보이지 마라.
+       사용자가 창 이름을 이미 말했더라도, 창이 둘 이상 열려 있으면 고르게 한다.
+       사용자가 고르지 않거나 취소하면 보내지 마라.
+    3) 사용자가 고른 창의 session_id 를 target, 그 창의 target_label 을 target_label 로 넣어 부른다.
+    서버는 사람 확인 창을 따로 띄우지 않는다 — 확인은 위 선택 단계뿐이다.
+    결과의 chosen_by_user 가 실제로 보낸 창이다 — 사용자에게 그 창 이름으로 보고하라.
+
+    - message: 보낼 내용(최대 4000자).
+    - target: 사용자가 고른 창의 session_id(list_cli_sessions, 앞 8자 이상). 필수.
+    - target_label: 사용자가 고른 창의 list_cli_sessions target_label 그대로. 필수 — session_id 와 다른 창이면 거부된다
+      (예: "라라벨 동작 원리 설명 — VS Code · ~/laravel.io · 마지막 지시 “artisan 에서 ...”").
+      사용자는 이 설명(특히 그 창에 마지막으로 친 지시)으로 창을 알아본다.
+    - expect_cwd: (선택) 제안한 창의 작업 폴더에 이 문자열이 없으면 묻기 전에 거부한다(예: "sizlon-platform").
+    - 결과: chosen_by_user(사용자가 고른 창), changed_from_suggestion(제안과 다른 창을 골랐는지),
+      delivered=true 는 받는 창 기록에 같은 본문이 실제로 들어온 것을 대조해 확인한 것.
+      답은 기다리지 않는다: 잠시 뒤 read_cli_session(cli_session_id=...) 으로 읽는다.
+    - 내부적으로 짧은 보조 세션(claude -p, 기본 haiku, 메시지 도구만)을 한 번 돌린다(약 4초).
+    """
+
+
+@mcp.tool(description=__import__("inspect").cleandoc(_SEND_DOC_PICKER if CONFIRM_MODE == "client-approval" else _SEND_DOC_DIALOG))
+async def send_to_session(
+    message: str,
+    ctx: Context,
+    target: str | None = None,
+    target_label: str | None = None,
+    expect_cwd: str | None = None,
+    wait_seconds: int = 45,
+) -> dict:
+
     if not message or not message.strip():
         raise ValueError("message 가 비었다")
     if len(message) > 4000:
@@ -1120,7 +1148,7 @@ async def send_to_session(
                 "이 값을 target_label 로 그대로 넣어 다시 부르라."
             )
         chosen = suggested
-        confirmed = "클라이언트의 도구 실행 승인 창에 맡김 — 서버는 승인 창이 떴는지 확인할 수 없다"
+        confirmed = "클라이언트 선택 모달에서 사용자가 골랐다고 클라이언트가 보고함 — 서버는 확인할 수 없다"
     else:
         raise ValueError(
             "받을 창을 사람에게 확인받을 수단이 없다(대화 화면 선택 양식도, 바탕화면 확인 창도 띄울 수 없음). "
