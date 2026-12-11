@@ -159,7 +159,7 @@ The session ID is fixed up front with `--session-id`, and the tool waits for the
 
 ## Installation
 
-> **Renamed from `claude-cli-mcp`.** The command is now `fleetdeck-mcp`, the module `fleetdeck_mcp.py`, environment variables `FLEETDECK_*`. For now the old pieces still work: `uv run --directory <repo> server.py` (a small shim), `CLAUDE_CLI_MCP_*` variables (the new name wins if both are set; `self_check.legacy_env_warning` lists them), and the pre-rename state folder `~/.local/state/claude-cli-mcp`. Messages sent to other windows now show the sender as `fleetdeck`.
+> **Renamed from `claude-cli-mcp`.** The command is now `fleetdeck-mcp`, the code the `fleetdeck` package (`fleetdeck_mcp.py` re-exports its entry point), environment variables `FLEETDECK_*`. For now the old pieces still work: `uv run --directory <repo> server.py` (a small shim), `CLAUDE_CLI_MCP_*` variables (the new name wins if both are set; `self_check.legacy_env_warning` lists them), and the pre-rename state folder `~/.local/state/claude-cli-mcp`. Messages sent to other windows now show the sender as `fleetdeck`.
 
 ### Requirements
 
@@ -320,7 +320,7 @@ The server does not fix itself; it **notices, never fails silently, and uses a f
 | Message delivery | Body matched against the receiving window's transcript | `delivered=false` |
 | Inbox message format / `peerProtocol` (direct socket delivery) | Socket write not confirmed in the transcript within 5 s; `peerProtocol` ≠ 1 | Resent through the helper session (`via: "socket→helper"`); `self_check.socket_delivery` lists affected windows |
 
-On startup the server runs `self_check` once and logs it (`startup_self_check`). `self_check.config` lists the main settings as the running server actually uses them, each with where it came from (its `FLEETDECK_*` variable, an old `CLAUDE_CLI_MCP_*` name, or the default); secrets (ntfy topic/URL/token, Telegram token and chat ID, webhook URL/token) appear only as `set` / `not set`. `self_check.server_code` shows whether the running server still matches `fleetdeck_mcp.py` on disk (`up_to_date`, plus the commit it was started from): after a `git pull` or merge, the MCP client has to restart the server before the new code runs. `KNOWN_GOOD_CLI_VERSION` is the Claude Code version the formats were last verified against.
+On startup the server runs `self_check` once and logs it (`startup_self_check`). `self_check.config` lists the main settings as the running server actually uses them, each with where it came from (its `FLEETDECK_*` variable, an old `CLAUDE_CLI_MCP_*` name, or the default); secrets (ntfy topic/URL/token, Telegram token and chat ID, webhook URL/token) appear only as `set` / `not set`. `self_check.server_code` shows whether the running server still matches the code on disk — every file of the `fleetdeck` package plus `fleetdeck_mcp.py` (`up_to_date`, plus the commit it was started from): after a `git pull` or merge, the MCP client has to restart the server before the new code runs. `KNOWN_GOOD_CLI_VERSION` is the Claude Code version the formats were last verified against.
 
 ## Tests
 

@@ -20,8 +20,10 @@ for k in [k for k in os.environ if k.startswith(("FLEETDECK_", "CLAUDE_" "CLI_MC
 os.environ.update(HOME=str(TMP / "home"), FLEETDECK_PROJECTS_DIR=str(TMP / "projects"), FLEETDECK_REGISTRY_DIR=str(TMP / "reg"),
                   FLEETDECK_STATE=str(TMP / "state"), FLEETDECK_NO_FALLBACK="1")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-sys.modules.pop("fleetdeck_mcp", None)
-import fleetdeck_mcp as server  # noqa: E402
+for _m in [m for m in sys.modules if m in ("fleetdeck", "fleetdeck_mcp") or m.startswith("fleetdeck.")]:
+    del sys.modules[_m]  # each test file gets fresh server modules (paths are read at import)
+from fleetdeck import state, tools  # noqa: E402
+from fleetdeck.agents import claude  # noqa: E402
 
 ENV = dict(os.environ)
 REG: dict[str, dict] = {}
@@ -78,22 +80,22 @@ def fake(monkeypatch):
     import shutil
     for d in (TMP / "state/tasks").iterdir():
         shutil.rmtree(d)
-    monkeypatch.setattr(server, "_open_sessions_registry", lambda: dict(REG))
-    monkeypatch.setattr(server, "_registry_entry", lambda sid: ENTRY.get(sid))
+    monkeypatch.setattr(claude, "_open_sessions_registry", lambda: dict(REG))
+    monkeypatch.setattr(claude, "_registry_entry", lambda sid: ENTRY.get(sid))
 
 
 def test_states_sources_and_order():
     a = window("idle one")
     transcript(a, [typed("fix the tests", 300)] + answer("All tests pass now.\nDetails…", 290) + [done(290)])
     b = window("approval", status="waiting", waiting_for="permission prompt")
-    transcript(b, [peer("deploy it" + server.REPLY_NOTE, "fleetdeck", 100)])
+    transcript(b, [peer("deploy it" + claude.REPLY_NOTE, "fleetdeck", 100)])
     c = window("long work", status="busy", rc=True)
     transcript(c, [peer("refactor", "other-session", 900)])
     d = window("short work", status="busy")
     transcript(d, [peer("old name sender", "claude-cli-mcp", 50)])
     e = window("question", status="waiting", waiting_for="input")
     transcript(e, [typed("which db?", 10)])
-    r = server.deck_status()
+    r = tools.deck_status()
     names = [w["window_name"] for w in r["windows"]]
     assert names == ["approval", "question", "long work", "short work", "idle one"], names
     w = {x["window_name"]: x for x in r["windows"]}
@@ -112,7 +114,7 @@ def test_states_sources_and_order():
 def test_no_tool_output_and_short_reply():
     a = window("w")
     transcript(a, [typed("x" * 500, 5)] + answer("y" * 300, 4, tool_output="TOKEN=SECRET-VALUE") + [done(4)])
-    r = server.deck_status()
+    r = tools.deck_status()
     row = r["windows"][0]
     assert len(row["last_instruction"]) == 120 and len(row["reply_first_line"]) == 120
     dump = json.dumps(r)
@@ -123,13 +125,13 @@ def test_instruction_far_back_is_found():
     a = window("big")
     filler = [{"type": "assistant", "message": {"content": [{"type": "text", "text": "z" * 2000}]}, "timestamp": iso(1)}] * 300
     transcript(a, [typed("the real instruction", 60)] + filler)
-    assert (TMP / f"projects/p/{a}.jsonl").stat().st_size > server._DECK_FIRST_SCAN
-    assert server.deck_status()["windows"][0]["last_instruction"] == "the real instruction"
+    assert (TMP / f"projects/p/{a}.jsonl").stat().st_size > claude._DECK_FIRST_SCAN
+    assert tools.deck_status()["windows"][0]["last_instruction"] == "the real instruction"
 
 
 def test_new_window_without_transcript():
     window("fresh", status="busy")
-    row = server.deck_status()["windows"][0]
+    row = tools.deck_status()["windows"][0]
     assert row["window_name"] == "fresh" and row["last_instruction"] is None and row["state"] == "working"
 
 
@@ -140,22 +142,22 @@ def test_cwd_filter_and_recent_closed():
     transcript(b, [typed("b", 5)])
     closed = str(uuid.uuid4())
     transcript(closed, [typed("old work", 4000)], title="gone window", cwd="/w/repo-one")
-    r = server.deck_status(cwd_contains="repo-one", include_recent_closed=5)
+    r = tools.deck_status(cwd_contains="repo-one", include_recent_closed=5)
     assert [(w["window_name"], w["state"]) for w in r["windows"]] == [("in repo", "idle"), ("gone window", "closed")]
-    assert "closed" not in [w["state"] for w in server.deck_status()["windows"]]
+    assert "closed" not in [w["state"] for w in tools.deck_status()["windows"]]
 
 
 def test_watch_flag_and_running_tasks(monkeypatch):
     a = window("watched")
     transcript(a, [typed("go", 5)])
-    monkeypatch.setitem(server._watches, f"open:{a}", {"source": "open_cli_window", "started": time.time()})
-    for tid, prompt in (("1211-100000-aaaaaa", "Summarize the repo"), ("1211-100001-bbbbbb", server._SEND_PROMPT[:200])):
+    monkeypatch.setitem(state._watches, f"open:{a}", {"source": "open_cli_window", "started": time.time()})
+    for tid, prompt in (("1211-100000-aaaaaa", "Summarize the repo"), ("1211-100001-bbbbbb", claude._SEND_PROMPT[:200])):
         d = TMP / "state/tasks" / tid
         d.mkdir()
         (d / "meta.json").write_text(json.dumps({"started_at": "2026-12-11 10:00:00", "cwd": "/w", "prompt": prompt, "pid": os.getpid(),
                                                 "started_ts": time.time()}))
-    monkeypatch.setattr(server, "_is_running", lambda tid, meta: True)
-    r = server.deck_status()
+    monkeypatch.setattr(claude, "_is_running", lambda tid, meta: True)
+    r = tools.deck_status()
     assert r["windows"][0]["fleetdeck_watch"] is True
     assert [t["task_id"] for t in r["running_tasks"]] == ["1211-100000-aaaaaa"]  # helper relay tasks are left out
     assert r["running_tasks"][0]["prompt"] == "Summarize the repo"
@@ -166,7 +168,7 @@ def test_speed_ten_windows():
         sid = window(f"w{i}", status="busy" if i % 2 else "idle")
         transcript(sid, [typed(f"task {i}", 100 + i)] + answer("ok", 50) * 200 + [done(40)])
     t = time.time()
-    r = server.deck_status()
+    r = tools.deck_status()
     assert len(r["windows"]) == 10 and time.time() - t < 1.0, r["elapsed_ms"]
 
 

@@ -1,0 +1,1015 @@
+"""The MCP tool layer: the FastMCP server, the 14 tools (argument checks, result keys, tool docs) and main()."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import signal
+import subprocess
+import time
+import uuid
+from pathlib import Path
+
+import anyio
+from mcp.server.fastmcp import Context, FastMCP
+from pydantic import Field, create_model
+
+from . import notify as notifications
+from . import policy, state, terminals
+from .agents import claude
+
+
+class _LoggedFastMCP(FastMCP):
+    """Log every tool call before argument validation: tool name, raw arguments, errors.
+    (On 12-10 a Desktop call failed with no argument log — this records what actually arrived.)"""
+
+    _caps_logged = False
+
+    async def call_tool(self, name, arguments):
+        if not self._caps_logged:
+            try:
+                cp = self.get_context().session.client_params
+                state._log("client", info=cp.clientInfo.model_dump(), capabilities=cp.capabilities.model_dump(exclude_none=True))
+                type(self)._caps_logged = True
+            except Exception as e:
+                state._log("client_caps_error", error=str(e))
+        state._log("call", tool=name, args=arguments)
+        try:
+            out = await super().call_tool(name, arguments)
+        except Exception as e:
+            state._log("call_error", tool=name, error=f"{type(e).__name__}: {e}")
+            raise
+        return out
+
+
+_INSTR_COMMON = """\
+This server works with Claude Code on this computer: hand off new tasks (run_task), read session transcripts
+(list_cli_sessions, read_cli_session), and send messages to Claude Code windows that are open right now (terminal, VS Code) (send_to_session).
+- To give work to an open window, use send_to_session. Do not continue an open window's session with run_task's resume_session_id
+  (it won't appear on that window's screen, and the same session forks in two).
+- read_cli_session leaves tool output out by default. Turn on include_tool_output only when the user wants it (it may contain secrets).
+- Session IDs are not visible to people. When you refer to a window, use its name, app, folder and the last instruction typed in it.
+- For new work: if only the result is needed, use run_task (runs in the background with no screen); if the user needs a window to
+  watch and step into, use open_cli_window (a new terminal tab on the user's screen — attached to the most recently used terminal window).
+  Before opening a window, get candidates from suggest_window_setup and have the user confirm the working folder and window name
+  through a selection UI (skip this if the user already said). To keep talking to an opened window, use send_to_session.
+- send_to_session reads the receiving window's answer from that window's transcript and returns it as reply (SendMessage replies never reach you).
+  If reply_status=still_working, fetch it later with get_reply. If waiting_for_user, that window is waiting for a human
+  confirmation: tell the user to approve or deny it in that window, and never send the approval on their behalf."""
+
+_INSTR_PICKER = """
+- **If the receiving window is not clear**, have the user pick it through a selection UI (in-chat selection modal or multiple-choice question)
+  (use target_label from list_cli_sessions(open_only=true) as the options; keep session IDs hidden). It is not clear when:
+  (1) you haven't contacted any window with send_to_session yet in this conversation (2) the user says "another session / another window"
+  (3) several open windows fit the instruction (4) the user says they want to choose. If they don't choose or they cancel, don't send.
+- Otherwise (follow-up approvals, extra questions, etc. with the window you last contacted), send straight to **the window you last contacted**.
+  target is that window's session_id; target_label is that window's target_label freshly fetched from list_cli_sessions.
+- Either way, after sending, tell the user which window it went to, using chosen_by_user (the window name) from the result."""
+
+_INSTR_DIALOG = """
+- Calling send_to_session pops up a confirmation dialog on the user's computer for choosing the receiving window. If the result is
+  sent=false with declined_by_user, the user declined: do not send it again."""
+
+mcp = _LoggedFastMCP(
+    "fleetdeck",
+    instructions=_INSTR_COMMON + (_INSTR_PICKER if state._CONFIRM_MODE_AT_START == "client-approval" else _INSTR_DIALOG),
+)
+
+
+@mcp.tool()
+def run_task(
+    prompt: str,
+    cwd: str | None = None,
+    permission_mode: str | None = None,
+    allowed_tools: list[str] | None = None,
+    resume_session_id: str | None = None,
+    model: str | None = None,
+    wait_seconds: int = 45,
+    notify: bool = True,
+) -> dict:
+    """Hand a task to a Claude Code agent and return its final answer (result) when it finishes.
+    Runs in the background with no screen (claude -p) — if the user needs a window to watch and step into, use open_cli_window.
+
+    If it doesn't finish within wait_seconds (max 50), returns status=running and a task_id.
+    Then call get_task(task_id, wait_seconds=50) repeatedly to get the result.
+
+    - cwd: working directory (default ~/Projects, or FLEETDECK_CWD; the home folder if that doesn't exist — the result then has cwd_note). That directory's CLAUDE.md and settings apply.
+    - permission_mode: acceptEdits | auto | manual | dontAsk | plan. If omitted, the user's settings apply.
+      Non-interactive mode can't show approval prompts, so tools that aren't allowed are denied.
+    - allowed_tools: extra tool rules to allow, e.g. ["Bash(git log:*)", "Edit"]. Unscoped shells such as "Bash",
+      "Bash(*)" or "Bash(python:*)" and filesystem-wide writes such as "Edit(//**)" are refused by default.
+    - resume_session_id: pass a previous result's session_id to continue that conversation.
+    - notify: when the server has notifications configured, it pushes a notice when the task ends (default true;
+      false = no notice for this task). The result then has a "notify" key.
+    Server policy: cwd must be inside the allowed roots (default: home; symlinks/.. are resolved first), and
+    allowed_tools rules that open an unrestricted shell or write access to the whole filesystem/home are refused.
+    """
+    wd = policy._check_cwd(cwd)
+    policy._check_allowed_tools(allowed_tools)
+    task_id = claude._start(prompt, str(wd), permission_mode, allowed_tools, resume_session_id, model)
+    watch = notifications._start_watch(f"task:{task_id}", "run_task", lambda dl: notifications._watch_task(task_id, dl), notify)
+    out = claude._wait(task_id, wait_seconds)
+    if watch:
+        out["notify"] = watch
+    if not cwd and (dc := state._default_cwd_info())["fallback"]:
+        out["cwd_note"] = dc["note"]
+    return out
+
+
+@mcp.tool()
+def get_task(task_id: str, wait_seconds: int = 0) -> dict:
+    """Check a task's status and result. Can wait up to wait_seconds (max 50) for it to finish.
+
+    status: running | done | failed | cancelled | unknown
+    """
+    return claude._wait(task_id, wait_seconds)
+
+
+@mcp.tool()
+def list_tasks(limit: int = 10) -> list[dict]:
+    """Recent tasks, newest first. Status only, without result bodies."""
+    if not state.STATE_DIR.exists():
+        return []
+    ids = sorted((p.name for p in state.STATE_DIR.iterdir() if p.is_dir()), reverse=True)
+    rows = []
+    for tid in ids[: max(1, min(limit, 50))]:
+        st = claude._status(tid)
+        st.pop("result", None)
+        st.pop("error", None)
+        rows.append(st)
+    return rows
+
+
+@mcp.tool()
+def cancel_task(task_id: str) -> dict:
+    """Stop a running task (SIGTERM to its process group)."""
+    d = claude._task_dir(task_id)
+    if not (d / "meta.json").exists():
+        return {"task_id": task_id, "status": "unknown"}
+    meta = json.loads((d / "meta.json").read_text())
+    if not claude._is_running(task_id, meta):
+        return claude._status(task_id)
+    (d / "cancelled").touch()
+    try:
+        os.killpg(meta["pid"], signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    return claude._wait(task_id, 5)
+
+
+@mcp.tool()
+def list_cli_sessions(
+    limit: int = 10, cwd_contains: str | None = None, open_only: bool = False
+) -> list[dict]:
+    """List this machine's Claude Code CLI sessions (including terminal, IDE, run_task and Desktop Code tab sessions).
+    Windows open right now (open=true) come first, then by most recent activity.
+
+    Separate from Desktop's built-in list_sessions: this tool also sees sessions run in terminals.
+
+    - open_only: only Claude Code windows open right now. Use this when asked about "the windows I have open".
+    - cwd_contains: only sessions whose working directory path contains this string (e.g. "my-project").
+    - host: which app the window runs in (VS Code, Ptyxis terminal, Claude Desktop, etc.).
+    - open=true means the session's window (process) is alive. window_status is the status Claude Code
+      writes itself (idle, etc.); window_name is the window name.
+    - active_recently=true means the transcript grew within the last 2 minutes.
+    Pass the session_id as cli_session_id to read_cli_session or cli_session_tools, or continue it with run_task(resume_session_id=...).
+    Avoid continuing a session with open=true, though: its transcript would mix with the open window's.
+    """
+    if not state.PROJECTS_DIR.exists():
+        return []
+    opened = claude._open_sessions()
+    labels = {o["sid"]: o["label"] for o in claude._window_options() if o["sid"]}
+    files = [f for f in state.PROJECTS_DIR.glob("*/*.jsonl") if claude._UUID.match(f.stem)]
+    if open_only:
+        files = [f for f in files if f.stem in opened]
+    files.sort(key=lambda p: (p.stem in opened, p.stat().st_mtime), reverse=True)
+    limit = max(1, min(limit, 50))
+    out = []
+    for f in files:
+        s = claude._summary(f, opened)
+        if cwd_contains and cwd_contains not in ((s["cwd"] or "") + (s.get("window_cwd") or "")):
+            continue
+        if f.stem in labels:
+            s["target_label"] = labels[f.stem]  # pass as-is as send_to_session's target_label (a human-readable description)
+        out.append(s)
+        if len(out) >= limit:
+            break
+    if (claude._FALLBACK_CACHE["at"] and time.time() - claude._FALLBACK_CACHE["at"] < 30
+            and not claude._open_sessions_registry()):
+        for u in claude._FALLBACK_CACHE["unmatched"]:
+            out.append({"session_id": None, "open": True, **u,
+                        "note": "Window found through the official list because the registry format couldn't be read. It couldn't be paired with a transcript, so there is no session_id"})
+    return out
+
+
+@mcp.tool()
+def read_cli_session(
+    cli_session_id: str,
+    last_n: int = 30,
+    include_tool_output: bool = False,
+    max_chars_per_item: int = 1500,
+) -> dict:
+    """Read the recent flow of a CLI session: user instructions, Claude's answers, tools used (summarized).
+
+    cli_session_id: a session_id from list_cli_sessions. Also accepts local_... IDs from Desktop's built-in tools.
+    (The argument is deliberately not named session_id: Desktop treats an argument with that name specially.)
+
+    - last_n: number of recent items (max 200).
+    - include_tool_output: also include tool output (command results, etc.). Off by default — output may
+      contain secrets such as tokens or .env values, so turn it on only when needed.
+    Subagent internals are left out.
+    """
+    f = claude._resolve_session(cli_session_id)
+    last_n = max(1, min(last_n, 200))
+    cap = max(200, min(max_chars_per_item, 8000))
+    recs, bad = claude._read_tail_counted(f, 8 * 1024 * 1024)
+    check = claude._transcript_check(recs, bad)
+    if check["status"] == "broken":
+        state._log("format_broken", where="read_cli_session", session=f.stem, issues=check["issues"])
+        raise ValueError(
+            "Could not recognize the transcript format (it seems to have changed in a Claude Code update). "
+            "Stopped reading to avoid returning wrong content: " + "; ".join(check["issues"])
+        )
+
+    items: list[dict] = []
+    for r in recs:
+        if r.get("isSidechain"):
+            continue
+        ts = claude._local_ts(r.get("timestamp"))
+        t = r.get("type")
+        org = claude._peer_origin(r) or {}
+        if org:  # message sent by another session (SendMessage / inbox socket), incl. ones injected mid-turn
+            items.append({"t": ts, "role": "peer", "from": org.get("name"),
+                          "text": str(org.get("body") or "")[:cap]})
+        elif (u := claude._user_text(r)) is not None:
+            items.append({"t": ts, "role": "user", "text": u[:cap]})
+        elif t == "assistant":
+            content = (r.get("message") or {}).get("content") if isinstance(r.get("message"), dict) else None
+            if isinstance(content, str):  # survive a format change to plain text
+                content = [{"type": "text", "text": content}]
+            for b in content if isinstance(content, list) else []:
+                if not isinstance(b, dict):
+                    continue
+                if b.get("type") == "text" and str(b.get("text", "")).strip():
+                    items.append({"t": ts, "role": "claude", "text": b["text"][:cap]})
+                elif b.get("type") == "tool_use":
+                    inp = b.get("input") or {}
+                    desc = inp.get("description") or inp.get("command") or inp.get("file_path") \
+                        or inp.get("pattern") or inp.get("prompt") or ""
+                    items.append({"t": ts, "role": "tool", "text": f"{b.get('name')}: {str(desc)[:300]}"})
+        elif t == "user" and include_tool_output:
+            content = (r.get("message") or {}).get("content") if isinstance(r.get("message"), dict) else None
+            for b in content if isinstance(content, list) else []:
+                if isinstance(b, dict) and b.get("type") == "tool_result":
+                    c = b.get("content")
+                    if isinstance(c, list):
+                        c = "\n".join(x.get("text", "") for x in c if isinstance(x, dict))
+                    items.append({"t": ts, "role": "tool_output", "text": str(c)[:cap]})
+
+    last = items[-1]["role"] if items else None
+    s = claude._summary(f)
+    s["state_hint"] = (
+        "working" if s["active_recently"] and last in ("tool", "tool_output", "user")
+        else "waiting_for_user" if last == "claude"
+        else "idle"
+    )
+    s["items"] = items[-last_n:]
+    s["items_total_in_window"] = len(items)
+    if check["status"] != "ok":
+        s["format_warning"] = "Results may be incomplete (part of the transcript format wasn't recognized): " + "; ".join(check["issues"])
+    return s
+
+
+@mcp.tool()
+def cli_session_tools(cli_session_id: str, include_tool_names: bool = False) -> dict:
+    """MCP servers and tools connected to that Claude Code session (according to its transcript).
+
+    - mcp_servers: tool count per server (tool names too if include_tool_names=true).
+      Server names are the tool prefixes as-is: claude_ai_* = claude.ai connectors, plugin_* = plugins,
+      anything else = servers registered in ~/.claude.json or a project's .mcp.json.
+    - builtin_tools: Claude Code built-in tools such as Bash and Read.
+    - failed_mcp_servers / pending_mcp_servers: servers that failed to connect or were still connecting.
+    - recorded_at: when this information was last recorded. Connection state may have changed since.
+    cli_session_id: a session_id from list_cli_sessions (local_... is accepted too).
+    """
+    f = claude._resolve_session(cli_session_id)
+    ts = claude._session_toolset(f)
+    servers: dict[str, list[str]] = {}
+    builtin: list[str] = []
+    for n in ts["names"]:
+        if n.startswith("mcp__"):
+            parts = n.split("__", 2)
+            servers.setdefault(parts[1], []).append(parts[2] if len(parts) > 2 else n)
+        else:
+            builtin.append(n)
+    summ = claude._summary(f)
+    return {
+        "session_id": f.stem,
+        "title": summ["title"],
+        "cwd": summ["cwd"],
+        "open": summ["open"],
+        "host": summ.get("host"),
+        "recorded_at": ts["recorded_at"],
+        "mcp_server_count": len(servers),
+        "mcp_servers": {
+            k: (sorted(v) if include_tool_names else len(v)) for k, v in sorted(servers.items())
+        },
+        "builtin_tools": builtin,
+        "failed_mcp_servers": [
+            {"name": x.get("name"), "error": (x.get("errorCode") or x.get("error") or "")[:160]}
+            for x in ts["failed"] if isinstance(x, dict)
+        ],
+        "pending_mcp_servers": ts["pending"],
+    }
+
+
+def _label_matches(given: str | None, opt: dict) -> bool:
+    """Does the description shown to the user (given) point at this window? It does if the unchanging leading part matches."""
+    return bool(given) and state._norm(given).startswith(state._norm(opt["stable_label"]))
+
+
+_SEND_DOC_DIALOG = """Send a message to a Claude Code window that is open right now (terminal, VS Code, Desktop Code tab).
+    The message appears on the receiving window's screen, and that window's Claude handles it within its own permissions
+    (it is shown as "a message sent by another session", not as something the user typed).
+
+    **The user picks the receiving window — you (the model) cannot pick it.**
+    Calling this shows the user the list of open windows (window name, app, folder, last instruction typed in it) and the start
+    of the message: either a dropdown in the chat (clients that support it) or a desktop confirmation dialog on the user's computer.
+    It is sent only after the user picks a window and presses 'Send'. If sent=false, look at outcome:
+    declined_by_user (the user declined — don't send again) / no_response (no answer for about 55 seconds — ask the user first).
+    chosen_by_user in the result is the window it was actually sent to — report it to the user by that window name.
+
+    - message: the content to send (max 4000 characters).
+    - target: (optional) session_id of the window to suggest (from list_cli_sessions, 8+ leading characters). It is only preselected.
+    - target_label: (usually unnecessary) used only when the server is in client-approval mode. list_cli_sessions' target_label as-is
+      (e.g. "Explain how Laravel works — VS Code · ~/laravel.io · last instruction “in artisan ...”").
+      The user recognizes the window by this description (especially the last instruction typed in it).
+    - expect_cwd: (optional) refuse before asking if the suggested window's working folder doesn't contain this string (e.g. "my-project").
+    - Result: chosen_by_user (the window the user picked), changed_from_suggestion (whether they picked a different window than suggested);
+      delivered=true means the same body was confirmed to have actually arrived in the receiving window's transcript.
+    - wait_reply_seconds: how long to wait for the receiving window to finish answering (default 40, 0 = don't wait). The receiving
+      window can't answer with SendMessage (the helper session ends after delivery), so the server reads the answer from that
+      window's transcript and returns it as reply.
+      If reply_status=still_working, fetch it later with get_reply(cli_session_id=target_session_id).
+    - Delivery: written straight to the receiving window's inbox socket (about 0.2 s, no model involved), confirmed
+      against its transcript; if that isn't possible or isn't confirmed within 5 s, a short helper session
+      (claude -p, haiku by default, messaging tools only, about 4 s) sends it instead. The result's via says which
+      ("socket" | "helper" | "socket→helper") and fallback_reason why. The sender shows as "fleetdeck".
+    - notify: when the server has notifications configured, it pushes a notice when that window finishes answering
+      (or stops for a confirmation). Default true; false = no notice for this message. The result then has a "notify" key.
+    """
+_SEND_DOC_PICKER = """Send a message to a Claude Code window that is open right now (terminal, VS Code, Desktop Code tab).
+    The message appears on the receiving window's screen, and that window's Claude handles it within its own permissions
+    (it is shown as "a message sent by another session", not as something the user typed).
+
+    **Choosing the receiving window:**
+    - If the receiving window is not clear, have the user pick it through a selection UI (in-chat selection modal or multiple-choice question).
+      Use list_cli_sessions(open_only=true)'s target_label values as the options — don't show session IDs.
+      It is not clear when: (1) you haven't contacted any window with this tool yet in this conversation (2) the user says "another session / another window"
+      (3) several open windows fit the instruction (4) the user says they want to choose. If they don't choose or they cancel, don't send.
+    - Otherwise (follow-up approvals, extra questions, etc. with the window you last contacted), send straight to the window you last contacted.
+    - target is the receiving window's session_id; target_label is that window's target_label (freshly fetched from list_cli_sessions).
+      The server checks that both point at the same window and that it's open, and refuses otherwise.
+    chosen_by_user in the result is the window it was actually sent to — report it to the user by that window name.
+
+    - message: the content to send (max 4000 characters).
+    - target: session_id of the window the user picked (from list_cli_sessions, 8+ leading characters). Required.
+    - target_label: the picked window's target_label from list_cli_sessions, as-is. Required — refused if it's a different window than session_id
+      (e.g. "Explain how Laravel works — VS Code · ~/laravel.io · last instruction “in artisan ...”").
+      The user recognizes the window by this description (especially the last instruction typed in it).
+    - expect_cwd: (optional) refuse before asking if the suggested window's working folder doesn't contain this string (e.g. "my-project").
+    - Result: chosen_by_user (the window the user picked), changed_from_suggestion (whether they picked a different window than suggested);
+      delivered=true means the same body was confirmed to have actually arrived in the receiving window's transcript.
+    - wait_reply_seconds: how long to wait for the receiving window to finish answering (default 40, 0 = don't wait). The receiving
+      window can't answer with SendMessage (the helper session ends after delivery), so the server reads the answer from that
+      window's transcript and returns it as reply.
+      If reply_status=still_working, fetch it later with get_reply(cli_session_id=target_session_id).
+    - Delivery: written straight to the receiving window's inbox socket (about 0.2 s, no model involved), confirmed
+      against its transcript; if that isn't possible or isn't confirmed within 5 s, a short helper session
+      (claude -p, haiku by default, messaging tools only, about 4 s) sends it instead. The result's via says which
+      ("socket" | "helper" | "socket→helper") and fallback_reason why. The sender shows as "fleetdeck".
+    - notify: when the server has notifications configured, it pushes a notice when that window finishes answering
+      (or stops for a confirmation). Default true; false = no notice for this message. The result then has a "notify" key.
+    """
+
+
+@mcp.tool(description=__import__("inspect").cleandoc(_SEND_DOC_PICKER if state.CONFIRM_MODE == "client-approval" else _SEND_DOC_DIALOG))
+async def send_to_session(
+    message: str,
+    ctx: Context,
+    target: str | None = None,
+    target_label: str | None = None,
+    expect_cwd: str | None = None,
+    wait_seconds: int = 45,
+    wait_reply_seconds: int = 40,
+    notify: bool = True,
+) -> dict:
+
+    if not message or not message.strip():
+        raise ValueError("message is empty")
+    if len(message) > 4000:
+        raise ValueError("message is limited to 4000 characters")
+    if claude._CSM_TAG.search(message):
+        raise ValueError("message can't contain <cross-session-message> tags (they clash with the message envelope)")
+    if re.search(r"</?\s*(body|target)\s*>", message, re.I):
+        raise ValueError("message can't contain <body> or <target> tags (they clash with the relay template)")
+
+    opts = await anyio.to_thread.run_sync(claude._window_options)
+    if not opts:
+        raise ValueError("No Claude Code window is open.")
+
+    suggested = None
+    if target:
+        try:
+            sid = claude._session_id(target)
+            suggested = next((o for o in opts if o["sid"] == sid), None)
+        except ValueError:
+            suggested = None
+        if suggested is None:
+            raise ValueError(f"The suggested window is not an open window: {target!r}. Pick a session_id from list_cli_sessions(open_only=true) or leave target empty.")
+        if expect_cwd and expect_cwd not in (suggested.get("window_cwd") or ""):
+            raise ValueError(f"The suggested window's working folder ({suggested.get('window_cwd')}) doesn't contain '{expect_cwd}'. It is probably a different window.")
+
+    if policy._form_elicitation_supported(ctx):
+        labels = [o["label"] for o in opts]
+        field_kw: dict = {"description": "Receiving Claude Code window", "json_schema_extra": {"enum": labels}}
+        if suggested:
+            field_kw["default"] = suggested["label"]
+        Choose = create_model("ChooseWindow", window=(str, Field(**field_kw)))
+        preview = message if len(message) <= 600 else message[:600] + " …(truncated)"
+        res = await ctx.elicit(
+            message=("Claude wants to send the message below to another Claude Code window. Pick the receiving window and approve.\n"
+                     f"Suggested window: {suggested['label'] if suggested else '(none — pick one yourself)'}\n\n"
+                     f"--- message ---\n{preview}"),
+            schema=Choose,
+        )
+        if res.action != "accept":
+            state._log("send_not_confirmed", via="elicitation", action=res.action)
+            return {"sent": False, "outcome": "declined_by_user",
+                    "reason": f"The user did not approve in the selection form ({res.action}).",
+                    "next_step": "Don't send it again. The user declined."}
+        chosen = next((o for o in opts if o["label"] == res.data.window), None)
+        if chosen is None:
+            raise ValueError(f"Couldn't find the chosen window in the list: {res.data.window!r}")
+        confirmed = "picked by user"
+    elif state.CONFIRM_MODE in ("auto", "native") and policy._native_dialog_available():
+        action, chosen = await anyio.to_thread.run_sync(lambda: policy._native_choose(opts, suggested, message))
+        if action != "accept":
+            state._log("send_not_confirmed", via="native", action=action)
+            return {
+                "sent": False,
+                "outcome": {"cancel": "declined_by_user", "timeout": "no_response",
+                            "error": "dialog_failed"}[action],
+                "reason": {
+                    "cancel": "The user pressed 'Don't send' in the confirmation dialog (or closed it without picking a window). The user declined.",
+                    "timeout": f"The desktop confirmation dialog closed after {state.NATIVE_TIMEOUT} seconds with no answer. The user may not have seen it.",
+                    "error": "Couldn't show the desktop confirmation dialog.",
+                }[action],
+                "next_step": {
+                    "cancel": "Don't send it again. The user declined. Ask why, or whether to send it to another window.",
+                    "timeout": "Don't resend right away. First ask the user whether they saw the dialog and whether they're at the computer now.",
+                    "error": "Don't retry; tell the user to type it into that window directly.",
+                }[action],
+            }
+        confirmed = "picked by user (desktop confirmation dialog)"
+    elif state.CONFIRM_MODE == "client-approval":
+        if suggested is None or suggested["sid"] is None:
+            raise ValueError("Both target (session_id) and target_label are required (values from list_cli_sessions, as-is).")
+        if not _label_matches(target_label, suggested):
+            raise ValueError(
+                f"target_label doesn't match the actual receiving window. The window for this session_id is '{suggested['label']}'. "
+                "Call again with exactly this value as target_label."
+            )
+        chosen = suggested
+        confirmed = "the client reports the user picked it in the client's selection modal — the server cannot verify this"
+    else:
+        raise ValueError(
+            "There is no way to have a person confirm the receiving window (neither an in-chat selection form nor a desktop dialog can be shown). "
+            "So the message is not sent. Tell the user to type it into that window directly."
+        )
+
+    full = message + claude.REPLY_NOTE
+    sent_at = time.time()
+    out = await anyio.to_thread.run_sync(lambda: claude._deliver(chosen, full, wait_seconds))
+    if out.get("delivered"):
+        sid, wname = chosen["sid"], (chosen.get("window_name") or "?").strip()
+        watch = notifications._start_watch(f"msg:{sid}:{int(sent_at)}", "send_to_session",
+                             lambda dl: notifications._watch_window(sid, "send_to_session", wname, message, full, sent_at, None, dl),
+                             notify)
+        if watch:
+            out["notify"] = watch
+    if out.get("delivered") and wait_reply_seconds > 0:
+        out.update(await anyio.to_thread.run_sync(
+            lambda: claude._wait_reply(chosen["sid"], full, sent_at, min(wait_reply_seconds, 120))))
+        if out.get("reply_status") == "message_not_found" and out.get("via") == "socket":
+            # queued behind the receiver's current work: it reaches the transcript as a message only when dequeued
+            out["reply_status"] = "still_working"
+            out["reply_note"] = ("The message is queued in that window behind its current work. "
+                                 "Fetch the answer later with get_reply(cli_session_id=...).")
+    out["sent"] = True
+    out["confirmed"] = confirmed
+    out["chosen_by_user"] = chosen["label"]
+    out["suggested"] = suggested["label"] if suggested else None
+    out["changed_from_suggestion"] = bool(suggested) and chosen is not suggested
+    return out
+
+
+@mcp.tool()
+def get_reply(cli_session_id: str, wait_seconds: int = 45) -> dict:
+    """Get what a window wrote in answer to the last message sent to it with send_to_session.
+    If the window is still working, waits up to wait_seconds (≤55). reply_status: done / still_working / message_not_found.
+    For a window opened with open_cli_window that hasn't been sent a message yet, returns the answer to its first instruction.
+    - cli_session_id: target_session_id from send_to_session's result, or session_id from open_cli_window (8+ leading characters)."""
+    sid = claude._session_id(cli_session_id)
+    w = min(max(wait_seconds, 0), 55)
+    op = state._opened_load().get(sid)
+    f = claude._transcript_when_ready(sid, time.time() + (w if op else 0))
+    if f is None:  # an open window that hasn't written its transcript yet
+        return {"cli_session_id": sid, "reply_status": "still_working" if op else "message_not_found",
+                **({"answering": "first instruction from open_cli_window",
+                    "reply_note": "The window hasn't written its transcript yet. Try get_reply again shortly."} if op else {})}
+    # the last message from another session if there is one; otherwise, for a window opened by open_cli_window, the answer to its first instruction
+    if claude._reply_scan(f).get("found"):
+        return {"cli_session_id": sid, **claude._wait_reply(sid, None, 0.0, w)}
+    if op:
+        return {"cli_session_id": sid, "answering": "first instruction from open_cli_window",
+                **claude._wait_reply(sid, None, 0.0, w, typed=op["prompt"])}
+    return {"cli_session_id": sid, "reply_status": "message_not_found"}
+
+
+@mcp.tool()
+async def close_cli_window(ctx: Context, target: str | None = None, target_label: str | None = None, force: bool = False) -> dict:
+    """Close an idle Claude Code window that fleetdeck opened with open_cli_window (a normal shutdown: the conversation is
+    saved and can be resumed with `claude --resume <session_id>`).
+    **Let the user pick the window**: show the windows (deck_status or list_cli_sessions(open_only=true)) and pass the
+    chosen one's session_id as target and its label as target_label, unchanged — the same rules as send_to_session. A
+    person confirms in a dialog before anything is closed.
+    Refused when: the window wasn't opened by fleetdeck (unless the server sets FLEETDECK_CLOSE_SCOPE=all); it is
+    working, waiting for the user, or a fleetdeck completion notice is pending (force=true overrides these); it is waiting
+    on a permission prompt (never closed, even with force).
+    - force: also close a working/waiting window, and if it doesn't end within 10 s of the normal shutdown, end it forcibly.
+    - Result: closed, method, exit_ms, transcript_kept, registry, terminal (+ tmux_window), resume (command)."""
+    if not target or not target_label:
+        raise ValueError("Both target (session_id) and target_label are required — values from deck_status or "
+                         "list_cli_sessions(open_only=true), picked by the user.")
+    opts = await anyio.to_thread.run_sync(claude._window_options)
+    try:
+        sid = claude._session_id(target)
+    except ValueError:
+        sid = None
+    opt = next((o for o in opts if sid and o["sid"] == sid), None)
+    if opt is None:
+        raise ValueError(f"Not an open window: {target!r}. Pick one from deck_status or list_cli_sessions(open_only=true).")
+    if not _label_matches(target_label, opt):
+        raise ValueError(f"target_label doesn't match that window. The window for this session_id is '{opt['label']}'. "
+                         "Call again with exactly this value as target_label.")
+    entry = await anyio.to_thread.run_sync(lambda: claude._registry_entry(opt["sid"]))
+    why = policy._close_refusal(opt, entry, force, state._opened_load())
+    if why:
+        return {"closed": False, "session_id": opt["sid"], "window_name": (opt.get("window_name") or "").strip(), "reason": why}
+
+    name = (opt.get("window_name") or "(no name)").strip()
+    question = (f"Close the Claude Code window '{name}' ({(opt.get('window_cwd') or '?').replace(str(Path.home()), '~')})?\n"
+                "The conversation is saved and can be resumed later." + ("\n(force: it will be interrupted)" if force else ""))
+    if policy._form_elicitation_supported(ctx):
+        Confirm = create_model("ConfirmClose", close=(bool, Field(default=False, description=f"Close '{name}'")))
+        res = await ctx.elicit(message=question, schema=Confirm)
+        if res.action != "accept" or not res.data.close:
+            return {"closed": False, "outcome": "declined_by_user", "session_id": opt["sid"],
+                    "next_step": "Don't ask again right away. The user declined."}
+        confirmed = "user confirmed in the selection form"
+    elif state.CONFIRM_MODE in ("auto", "native") and policy._native_dialog_available():
+        action = await anyio.to_thread.run_sync(lambda: policy._native_confirm("Claude: close a Claude Code window", question,
+                                                                         "Close", "Keep open"))
+        if action != "accept":
+            return {"closed": False, "session_id": opt["sid"],
+                    "outcome": {"cancel": "declined_by_user", "timeout": "no_response", "error": "dialog_failed"}[action],
+                    "next_step": "Don't retry right away; ask the user."}
+        confirmed = "user confirmed (desktop dialog)"
+    elif state.CONFIRM_MODE == "client-approval":
+        confirmed = "the client reports the user picked it — the server cannot verify this"
+    else:
+        raise ValueError("There is no way to have a person confirm closing the window. Ask the user to close it themselves.")
+    out = await anyio.to_thread.run_sync(lambda: claude._close_window(opt, force))
+    out["confirmed"] = confirmed
+    return out
+
+
+_DECK_ORDER = {"waiting_for_approval": 0, "waiting_for_user": 1, "working": 2, "idle": 3, "unknown": 4, "closed": 5}
+
+
+def _deck_state(v: dict | None) -> str:
+    if not v:
+        return "closed"
+    st = v.get("window_status")
+    if st == "busy":
+        return "working"
+    if st == "idle":
+        return "idle"
+    if st == "waiting":
+        return "waiting_for_approval" if "permission" in str(v.get("window_waiting_for") or "").lower() else "waiting_for_user"
+    return "unknown"
+
+
+def _deck_row(sid: str, v: dict | None, f: Path | None, now: float, watched: set[str]) -> dict:
+    scan = claude._deck_scan(f) if f else {}
+    at = scan.get("instruction_at")
+    entry = claude._registry_entry(sid) if v else None
+    home = str(Path.home())
+    cwd, name = (v or {}).get("window_cwd"), (v or {}).get("window_name")
+    if f and not (cwd and name):  # a closed session: take folder and name from the transcript's first records
+        head = claude._read_head(f, 64 * 1024)
+        cwd = cwd or next((r.get("cwd") for r in head if r.get("cwd")), None)
+        titles = [r.get("customTitle") or r.get("agentName") for r in head if r.get("type") in ("custom-title", "agent-name")]
+        name = name or next((t for t in reversed(titles) if t), None)
+    return {
+        "session_id": sid,
+        "window_name": name,
+        "host": (v or {}).get("host"),
+        "cwd": cwd.replace(home, "~", 1) if cwd else None,
+        "state": _deck_state(v),
+        "waiting_for": (v or {}).get("window_waiting_for") if (v or {}).get("window_status") == "waiting" else None,
+        "last_instruction": scan.get("last_instruction"),
+        "instruction_from": scan.get("instruction_from"),  # user / fleetdeck / other_session
+        "from_session": scan.get("from_session"),
+        "since_instruction_s": int(now - at) if at else None,
+        "reply_first_line": scan.get("reply_first_line"),
+        "remote_control": bool(entry and entry.get("bridgeSessionId")),
+        "fleetdeck_watch": sid in watched,
+    }
+
+
+@mcp.tool()
+def deck_status(cwd_contains: str | None = None, include_recent_closed: int = 0) -> dict:
+    """One overview of every open Claude Code window, plus run_task tasks still running. Read-only and fast; nothing is sent.
+    Windows needing attention come first: waiting_for_approval (stopped on a permission prompt) > waiting_for_user >
+    working (longest-running first) > idle > closed.
+    Per window: window_name, host (terminal app), cwd, state, last_instruction (first line) and who sent it
+    (instruction_from: user / fleetdeck / other_session, with from_session), since_instruction_s, reply_first_line
+    (first line of the latest answer, ≤120 chars; no tool output), remote_control, fleetdeck_watch (a completion notice is pending).
+    - cwd_contains: only windows whose folder contains this text.
+    - include_recent_closed: also list this many recently active sessions that are no longer open (max 20).
+    Follow up with read_cli_session / get_reply (session_id) or send_to_session."""
+    t0 = time.time()
+    now = t0
+    reg = claude._open_sessions_registry()
+    with state._watch_lock:
+        keys = list(state._watches)
+    watched = {k.split(":")[1] for k in keys if k.startswith(("open:", "msg:"))}
+    files: dict[str, Path] = {}
+    for sid in reg:
+        try:
+            files[sid] = claude._resolve_session(sid)
+        except ValueError:
+            pass  # a brand-new window may not have a transcript yet
+    rows = [_deck_row(sid, v, files.get(sid), now, watched) for sid, v in reg.items()]
+    n_closed = max(0, min(int(include_recent_closed or 0), 20))
+    if n_closed:
+        cands = sorted(state.PROJECTS_DIR.glob("*/*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for f in cands:
+            if len([r for r in rows if r["state"] == "closed"]) >= n_closed:
+                break
+            if claude._UUID.match(f.stem) and f.stem not in reg:
+                rows.append(_deck_row(f.stem, None, f, now, watched))
+    if cwd_contains:
+        rows = [r for r in rows if cwd_contains in (r["cwd"] or "") or cwd_contains in os.path.expanduser(r["cwd"] or "")]
+    rows.sort(key=lambda r: (_DECK_ORDER[r["state"]], -(r["since_instruction_s"] or 0) if r["state"] == "working" else 0,
+                             (r["window_name"] or "")))
+    tasks = []
+    if state.STATE_DIR.exists():
+        helper_prefixes = (claude._SEND_PROMPT.split("{", 1)[0][:40], claude._LIST_PROMPT[:40])
+        for tid in sorted((p.name for p in state.STATE_DIR.iterdir() if p.is_dir()), reverse=True)[:50]:
+            st = claude._status(tid)
+            if st.get("status") != "running" or str(st.get("prompt", "")).startswith(helper_prefixes):
+                continue
+            tasks.append({"task_id": tid, "started_at": st.get("started_at"), "cwd": st.get("cwd"),
+                          "prompt": state._deck_line(st.get("prompt"), 120), "fleetdeck_watch": f"task:{tid}" in keys})
+    counts: dict[str, int] = {}
+    for r in rows:
+        counts[r["state"]] = counts.get(r["state"], 0) + 1
+    return {"windows": rows, "counts": counts, "running_tasks": tasks,
+            "needs_attention": [r["window_name"] or r["session_id"][:8] for r in rows
+                                if r["state"] in ("waiting_for_approval", "waiting_for_user")],
+            "elapsed_ms": int((time.time() - t0) * 1000)}
+
+
+# ── Opening a new, visible Claude Code window ─────────────────────────────
+# Unlike run_task, which runs in the background with no screen and returns only the result (-p),
+# open_cli_window opens a terminal window on the user's screen and starts interactive claude — the user can watch and step in;
+# follow-up messages go through send_to_session and answers through get_reply.
+_NAME_MAX = 60
+_MODEL_RE = re.compile(r"^[A-Za-z0-9._\[\]-]{1,64}$")
+
+
+def _unique_name(name: str) -> str:
+    taken = claude._open_window_names()
+    if name not in taken:
+        return name
+    n = 2
+    while f"{name} ({n})" in taken:
+        n += 1
+    return f"{name} ({n})"
+
+
+def _suggest_name(prompt: str) -> str:
+    first = state._norm(prompt.strip().splitlines()[0] if prompt.strip() else "New task")
+    return _unique_name(first[:30].rstrip(" .,·-") or "New task")
+
+
+@mcp.tool()
+def suggest_window_setup(prompt: str) -> dict:
+    """Call before opening a new window with open_cli_window: returns working-folder candidates and a suggested window name.
+    Then show them to the user through a selection UI (in-chat selection modal or multiple-choice question) and get confirmation of
+    the "working folder" (pick from folders or type one) and the "window name" (suggested_name, editable).
+    If the user already gave both the folder and the name, you may open the window directly without this tool.
+    - prompt: the first instruction for the new window (used to rank folder candidates).
+    - folders: folders named in the first instruction → folders used by recent sessions → git repos under ~/Projects, in that order.
+      Each item's label is the description to show people (folder · recent session name)."""
+    home = str(Path.home())
+    words = {w.lower() for w in re.findall(r"[A-Za-z0-9][A-Za-z0-9._-]{2,}", prompt or "")}
+    recent = claude._recent_cwds()
+    repos = []
+    try:
+        base = Path(state._default_cwd())
+        repos = sorted(str(d) for d in base.iterdir() if d.is_dir() and (d / ".git").exists())
+    except OSError:
+        pass
+    cands: dict[str, dict] = {}
+    for path in [state._default_cwd(), *recent.keys(), *repos]:
+        if path in cands or not Path(path).is_dir():
+            continue
+        name = Path(path).name.lower()
+        cands[path] = {
+            "path": path,
+            "mentioned": any(w == name or w in name.split("-") or name in w for w in words) if name else False,
+            "is_git_repo": (Path(path) / ".git").exists(),
+            **(recent.get(path) or {}),
+        }
+    order = list(cands.values())
+    def exact(c):
+        return Path(c["path"]).name.lower() in words
+
+    order = (sorted([c for c in order if c["mentioned"]], key=lambda c: not exact(c))
+             + sorted([c for c in order if not c["mentioned"] and c.get("last_used")], key=lambda c: c["last_used"], reverse=True)
+             + [c for c in order if not c["mentioned"] and not c.get("last_used")])
+    for c in order:
+        disp = c["path"].replace(home, "~")
+        c["label"] = disp + (f" · recent session “{state._norm(c['recent_session'])[:30]}”" if c.get("recent_session") else "")
+    folders = order[:12]
+    sname = _suggest_name(prompt or "")
+    dc = state._default_cwd_info()
+    return {
+        **({"default_cwd_note": dc["note"]} if dc["fallback"] else {}),
+        "next_step": ("Now ask the user both ask_user questions below at once through a selection UI (selection modal or multiple-choice question). "
+                      "Don't call open_cli_window before you have the answers. If the user cancels, don't open it."),
+        "ask_user": [
+            {"question": "Pick the working folder for the new window", "options": [f["label"] for f in folders],
+             "allow_custom": True, "maps_to": "open_cli_window.cwd (folders[i].path of the chosen item)"},
+            {"question": "Name for the new window", "suggested": sname, "allow_custom": True, "maps_to": "open_cli_window.name"},
+        ],
+        "folders": folders,
+        "suggested_name": sname,
+        "open_window_names": sorted(n for n in claude._open_window_names() if n),
+    }
+
+
+@mcp.tool()
+def open_cli_window(
+    prompt: str,
+    cwd: str | None = None,  # required — the folder the user picked. Refused if empty (never silently opens in the default folder)
+    name: str | None = None,
+    permission_mode: str | None = None,
+    model: str | None = None,
+    placement: str = "tab",
+    wait_seconds: int = 20,
+    wait_reply_seconds: int = 40,
+    notify: bool = True,
+    remote_control: bool | None = None,
+) -> dict:
+    """Open a new terminal tab (or window) on the user's screen and start interactive Claude Code with a first instruction.
+    Unlike run_task, which runs in the background with no screen and returns only the result, a window opened with this tool
+    stays on the user's screen so the user can watch and step in. Follow up with send_to_session(target=session_id, target_label=…)
+    and get answers with get_reply. The window just opened counts as "the window you last contacted", so no selection modal is needed for follow-ups.
+
+    **Before opening, always** call suggest_window_setup and ask the user its two ask_user questions (working folder, window name)
+    through a selection UI. Skip this only if the user already gave both the folder and the name. If they cancel, don't open.
+    - prompt: the first instruction (max 4000 characters). Passed as a single argument, never through a shell.
+    - cwd: working folder — required, the one the user picked (existing folders inside the allowed roots only,
+      default: home). Refused if empty.
+    - name: window name (derived from the first instruction if omitted). ' (2)' is appended if it clashes with an open window.
+    - permission_mode: one of acceptEdits, auto, manual, dontAsk, plan, or omit (the user's usual setting).
+      Modes that skip all permission checks are not accepted.
+    - model: (optional) e.g. sonnet, opus.
+    - placement: "tab" (default) = a new tab in the most recently used terminal window (observed 12-10: it attaches to the active
+      Ptyxis window; you can't choose which window). A new window if no terminal window exists. "window" = always a new window.
+      Terminals without tabs (kitty, alacritty, foot, xterm) always open a window. With tmux (no display needed — for
+      headless/SSH machines), "tab" = a new tmux window in the running server, otherwise a new detached tmux session;
+      the result's attach_command says how to view it.
+    - wait_reply_seconds: how long to wait for the answer to the first instruction after the window opens (default 40, max 50, 0 = don't wait).
+      reply_status is the same as send_to_session's (done / still_working / waiting_for_user). Later, use get_reply(session_id).
+    - notify: when the server has notifications configured, it pushes a notice when the first instruction is answered
+      (or the window stops for a confirmation). Default true; false = no notice. The result then has a "notify" key.
+    - remote_control: start the window with Claude Code's Remote Control on (claude --remote-control "<window name>"), so the
+      user can follow and drive it from the Claude mobile app's Code tab or claude.ai/code. Default: off, or on when the server
+      sets FLEETDECK_REMOTE_CONTROL=1. Needs a Pro/Max/Ultra/Team/Enterprise login (not an API key); if the account
+      can't use it, the window still opens, just without Remote Control.
+    - Result: session_id and target_label (pass as-is to send_to_session), opened (whether the window registration was confirmed), reply,
+      remote_control (whether it was requested)."""
+    if not prompt or not prompt.strip():
+        raise ValueError("prompt is empty")
+    if len(prompt) > 4000:
+        raise ValueError("prompt is limited to 4000 characters")
+    if not cwd or not cwd.strip():
+        raise ValueError("cwd (working folder) is missing. Call suggest_window_setup, ask the user for the working folder and window name "
+                         "through a selection UI, then call again with the chosen folder as cwd.")
+    if permission_mode and permission_mode not in policy.ALLOWED_MODES:
+        raise ValueError(f"permission_mode must be one of {sorted(policy.ALLOWED_MODES)}")
+    if model and not _MODEL_RE.match(model):
+        raise ValueError("invalid model name")
+    wd = policy._check_cwd(cwd)
+    nm = state._norm(name or "")[:_NAME_MAX] if name else ""
+    nm = _unique_name(nm) if nm else _suggest_name(prompt)
+    if placement not in ("tab", "window"):
+        raise ValueError('placement must be "tab" or "window"')
+    env = policy._native_env()
+    adapter = terminals._pick_terminal(env)
+    if adapter not in ("tmux", "custom") and not (env.get("WAYLAND_DISPLAY") or env.get("DISPLAY")):
+        raise ValueError("Couldn't find display connection info, so no window can be opened "
+                         "(for headless/SSH use, set FLEETDECK_TERMINAL=tmux)")
+    sid = str(uuid.uuid4())
+    cl = [claude._claude_bin(), "--session-id", sid, "--name", nm]
+    if permission_mode:
+        cl += ["--permission-mode", permission_mode]
+    if model:
+        cl += ["--model", model]
+    rc = claude._remote_control_wanted(remote_control)
+    if rc:
+        cl.append(f"--remote-control={nm}")  # "=" form: the name is optional for this flag, so never leave it to parsing
+    cl += ["--", prompt]
+    cl = terminals._shell_wrap(cl)
+    if adapter == "custom":
+        term, as_tab = terminals._custom_terminal_argv(os.environ["FLEETDECK_TERMINAL_CMD"], str(wd), nm, cl), False
+    else:
+        term, as_tab = terminals._terminal_argv(adapter, str(wd), nm, cl, placement)
+    tmux_target = None
+    if adapter == "tmux":  # returns at once; run it to see errors (e.g. a duplicate session name)
+        r = subprocess.run(term, cwd=str(wd), env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+        if r.returncode != 0:
+            raise ValueError(f"tmux couldn't open the window: {(r.stderr or r.stdout).strip()[:300]}")
+        tmux_target = (r.stdout or "").strip().splitlines()[-1] if (r.stdout or "").strip() else None
+    else:
+        subprocess.Popen(term, cwd=str(wd), env=env, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    state._log("open_window", sid=sid, cwd=str(wd), name=nm, mode=permission_mode, term=term[0], adapter=adapter)
+    launched = time.time()
+    watch = notifications._start_watch(f"open:{sid}", "open_cli_window",
+                         lambda dl: notifications._watch_window(sid, "open_cli_window", nm, prompt, None, launched, prompt, dl), notify)
+    try:
+        state._opened_save(sid, prompt, terminal=adapter, tmux_target=tmux_target)
+    except OSError as e:
+        state._log("opened_save_error", error=str(e))
+    deadline = time.time() + max(0, min(wait_seconds, 50))
+    opt = None
+    while time.time() < deadline:
+        if sid in claude._open_sessions_registry():
+            opt = next((o for o in claude._window_options() if o["sid"] == sid), None)
+            break
+        time.sleep(1)
+    out = {"session_id": sid, "window_name": nm, "cwd": str(wd), "terminal": term[0],
+           "opened_as": "tab" if as_tab else "window",
+           "permission_mode": permission_mode or "(user's usual setting)",
+           "terminal_adapter": adapter,
+           "remote_control": rc}
+    if rc:
+        out["remote_control_note"] = (f'Find it as "{nm}" in the Claude app\'s Code tab or at claude.ai/code. '
+                                      "The window shows \"/rc active\" once connected.")
+    if adapter == "tmux":
+        out["attach_command"] = ("tmux attach" if as_tab else f"tmux attach -t {terminals._tmux_session_name(nm)}")
+    if watch:
+        out["notify"] = watch
+    if opt:
+        out.update({"opened": True, "target_label": opt["label"], "host": opt.get("host")})
+        if rc:
+            out["remote_control_registered"] = claude._rc_registered(sid)
+        if wait_reply_seconds > 0:
+            out.update(claude._wait_reply(sid, None, 0.0, min(wait_reply_seconds, 50), typed=prompt))
+            if out.get("reply_status") == "message_not_found":
+                out["reply_status"] = "still_working"
+                out["reply_note"] = "The first instruction doesn't appear in the transcript yet. Fetch it shortly with get_reply(session_id)."
+    else:
+        out.update({"opened": "unknown",
+                    "note": "The window registration isn't visible yet. Check with the user that the window appeared, and shortly look for this session_id with list_cli_sessions(open_only=true)."})
+    return out
+
+
+def _config_report() -> dict:
+    """The main settings as this server process actually uses them, with where each came from. Secrets are reported
+    only as set / not set."""
+    nc = notifications._notify_config()
+    try:
+        terminal = terminals._pick_terminal(policy._native_env())
+    except ValueError as e:
+        terminal = f"unavailable: {e}"
+    shell_choice = os.environ.get(state.ENV_PREFIX + "SHELL") or os.environ.get("SHELL") or "bash"
+    shell = "none (claude started directly)" if shell_choice.strip().lower() == "none" else terminals._shell_wrap(["claude"])[0]
+    shell_from = state._env_source("SHELL") if state._env_source("SHELL") != "default" else ("$SHELL" if os.environ.get("SHELL") else "default")
+    cbin, csrc = claude._claude_bin_source()
+    return {
+        "remote_control_default": state._setting(claude._remote_control_wanted(None), "REMOTE_CONTROL"),
+        "delivery": state._setting(claude._delivery_mode(), "DELIVERY"),
+        "confirm": state._setting(state.CONFIRM_MODE, "CONFIRM"),
+        "allowed_roots": state._setting([str(r) for r in policy._allowed_roots()], "ALLOWED_ROOTS"),
+        "default_cwd": state._setting(state._default_cwd(), "CWD"),
+        "terminal": {"value": terminal,
+                     "from": state._env_source("TERMINAL_CMD") if state._env_source("TERMINAL_CMD") != "default" else state._env_source("TERMINAL")},
+        "shell": {"value": shell, "from": shell_from},
+        "claude_bin": {"value": cbin, "from": state._env_source("CLAUDE_BIN") if csrc == state.ENV_PREFIX + "CLAUDE_BIN" else csrc},
+        "send_model": state._setting(state.SEND_MODEL, "SEND_MODEL"),
+        "allow_unrestricted_bash": state._setting(os.environ.get(state.ENV_PREFIX + "ALLOW_UNRESTRICTED_BASH") == "1", "ALLOW_UNRESTRICTED_BASH"),
+        "allow_broad_write": state._setting(os.environ.get(state.ENV_PREFIX + "ALLOW_BROAD_WRITE") == "1", "ALLOW_BROAD_WRITE"),
+        "state_dir": state._setting(str(state.STATE_DIR.parent), "STATE"),
+        "notify": {
+            "backends": state._setting(nc["backends"], "NOTIFY"),
+            "problems": nc["problems"],
+            "timeout": state._setting(nc["timeout"], "NOTIFY_TIMEOUT"),
+            "max_watches": state._setting(nc["max_watches"], "NOTIFY_MAX_WATCHES"),
+            "include_text": state._setting(nc["include_text"], "NOTIFY_INCLUDE_TEXT"),
+            "secrets": {state.ENV_PREFIX + k: ("set" if os.environ.get(state.ENV_PREFIX + k) else "not set") for k in state._SECRET_ENV},
+        },
+    }
+
+
+@mcp.tool()
+def self_check() -> dict:
+    """Check that the Claude Code internal formats this server relies on still match.
+    status: ok | degraded (partly incomplete) | broken (don't trust that feature's results).
+    If tool results look wrong after a Claude Code update, call this first."""
+    out: dict = {"cli_version": claude._cli_version(), "known_good_version": claude.KNOWN_GOOD_CLI_VERSION}
+    out["cli_version_changed"] = out["cli_version"] != claude.KNOWN_GOOD_CLI_VERSION
+    cbin, csrc = claude._claude_bin_source()
+    out["claude_binary"] = os.path.isfile(cbin) and os.access(cbin, os.X_OK)
+    out["claude_binary_path"] = {"path": cbin, "from": csrc}
+    out["registry"] = claude._registry_health()
+    files = sorted((f for f in state.PROJECTS_DIR.glob("*/*.jsonl") if claude._UUID.match(f.stem)),
+                   key=lambda p: p.stat().st_mtime, reverse=True)[:3] if state.PROJECTS_DIR.exists() else []
+    tchecks = []
+    for f in files:
+        recs, bad = claude._read_tail_counted(f, 1024 * 1024)
+        c = claude._transcript_check(recs, bad)
+        tchecks.append({"session_id": f.stem, **c})
+    worst = "broken" if any(c["status"] == "broken" for c in tchecks) else \
+        "degraded" if any(c["status"] == "degraded" for c in tchecks) else "ok" if tchecks else "broken"
+    out["transcripts"] = {"status": worst, "sampled": tchecks}
+    out["desktop_sessions_dir"] = state.DESKTOP_SESSIONS_DIR.exists()
+    out["default_cwd"] = state._default_cwd_info()
+    out["server_code"] = state._code_freshness()
+    try:
+        out["config"] = _config_report()
+    except Exception as e:  # noqa: BLE001 — informational only
+        out["config"] = {"error": f"config report failed ({type(e).__name__})"}
+    if state._LEGACY_ENV["used"] or state._LEGACY_ENV["ignored"]:
+        out["legacy_env_warning"] = {
+            **state._LEGACY_ENV,
+            "note": ("Old environment variable names (CLAUDE_" "CLI_MCP_*) are set. They still work for now ('used'), but rename "
+                     "them to FLEETDECK_* in the MCP client config. 'ignored' ones are overridden by their FLEETDECK_* names."),
+        }
+    try:
+        out["socket_delivery"] = claude._socket_delivery_check()
+    except Exception as e:  # noqa: BLE001 — informational only
+        out["socket_delivery"] = {"status": f"check failed ({type(e).__name__})"}
+    try:
+        state.STATE_DIR.mkdir(parents=True, exist_ok=True)
+        (state.STATE_DIR / ".w").write_text("x")
+        (state.STATE_DIR / ".w").unlink()
+        out["state_dir_writable"] = True
+    except OSError:
+        out["state_dir_writable"] = False
+    parts = [out["registry"]["status"], worst]
+    if not out["claude_binary"] or not out["state_dir_writable"]:
+        parts.append("broken")
+    out["status"] = "broken" if "broken" in parts else "degraded" if "degraded" in parts else "ok"
+    out["effects"] = {
+        "read_cli_session": {"ok": "normal", "degraded": "format_warning in results", "broken": "refused with an error"}[worst],
+        "open_windows": "registry files" if out["registry"]["status"] != "broken" else "ListAgents fallback (about $0.005 per lookup, 30s cache)",
+        "send_to_session": ("helper session only" if out["socket_delivery"].get("mode") == "helper"
+                            else "inbox socket, helper session as fallback"),
+    }
+    return out
+
+
+def _startup_check() -> None:
+    try:
+        r = self_check()
+        state._log("startup_self_check", status=r["status"], cli=r["cli_version"],
+             registry=r["registry"]["status"], transcripts=r["transcripts"]["status"],
+             issues=r["registry"]["issues"] + [i for c in r["transcripts"]["sampled"] for i in c["issues"]])
+    except Exception as e:  # a failed check must not block the server
+        state._log("startup_self_check_error", error=f"{type(e).__name__}: {e}")
+
+
+def main() -> None:
+    """Console entry point (`fleetdeck-mcp`): run the startup self-check in the background and serve over stdio."""
+    import threading
+    threading.Thread(target=_startup_check, daemon=True).start()
+    mcp.run()

@@ -20,44 +20,46 @@ pytestmark = [
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-sys.modules.pop("fleetdeck_mcp", None)
-import fleetdeck_mcp as server  # noqa: E402
+for _m in [m for m in sys.modules if m in ("fleetdeck", "fleetdeck_mcp") or m.startswith("fleetdeck.")]:
+    del sys.modules[_m]  # each test file gets fresh server modules (paths are read at import)
+from fleetdeck import policy, state, terminals, tools  # noqa: E402
+from fleetdeck.agents import claude  # noqa: E402
 
 ENV = dict(os.environ)
 
 
 @pytest.fixture(scope="module")
 def window():
-    r = server.open_cli_window("Reply with exactly one word: PONG", cwd=str(ROOT), name=f"ccm-live-test {os.getpid()}",
+    r = tools.open_cli_window("Reply with exactly one word: PONG", cwd=str(ROOT), name=f"ccm-live-test {os.getpid()}",
                                model="haiku", placement="window", wait_seconds=40, wait_reply_seconds=50, notify=False)
     try:
         yield r
     finally:
-        entry = server._registry_entry(r["session_id"])
+        entry = claude._registry_entry(r["session_id"])
         if entry:  # close only the window this test opened
             os.kill(entry["pid"], 15)
             for _ in range(20):
-                if not server._registry_entry(r["session_id"]):
+                if not claude._registry_entry(r["session_id"]):
                     break
                 time.sleep(0.5)
 
 
 def test_open_window_answers(window):
     assert window["opened"] is True, window
-    assert window["terminal_adapter"] in server.TERMINAL_ADAPTERS + ("custom",)
+    assert window["terminal_adapter"] in terminals.TERMINAL_ADAPTERS + ("custom",)
     assert window["reply_status"] == "done" and "PONG" in window["reply"], window
 
 
 def test_socket_delivery_to_own_window(window):
-    if server._delivery_mode() == "helper":
+    if claude._delivery_mode() == "helper":
         pytest.skip("FLEETDECK_DELIVERY=helper")
-    opt = next(o for o in server._window_options() if o["sid"] == window["session_id"])
+    opt = next(o for o in claude._window_options() if o["sid"] == window["session_id"])
     msg = "Reply with exactly one word: PONG-2"
     t0 = time.time()
-    r = server._deliver(opt, msg, 20)
+    r = claude._deliver(opt, msg, 20)
     assert r["delivered"] and r["via"] == "socket", r
     assert time.time() - t0 < 5
-    reply = server._wait_reply(window["session_id"], msg, t0 - 1, 50)
+    reply = claude._wait_reply(window["session_id"], msg, t0 - 1, 50)
     assert reply.get("reply_status") == "done" and "PONG-2" in reply.get("reply", ""), reply
 
 
@@ -65,33 +67,33 @@ def test_close_window_opened_by_fleetdeck(monkeypatch):
     """Open a disposable window, then close it the normal way through close_cli_window."""
     import asyncio
 
-    r = server.open_cli_window("Reply with exactly one word: BYE", cwd=str(ROOT), name=f"ccm-close-test {os.getpid()}",
+    r = tools.open_cli_window("Reply with exactly one word: BYE", cwd=str(ROOT), name=f"ccm-close-test {os.getpid()}",
                                model="haiku", placement="window", wait_seconds=40, wait_reply_seconds=50, notify=False)
     sid = r["session_id"]
-    entry = server._registry_entry(sid)
+    entry = claude._registry_entry(sid)
     try:
         assert r["opened"] is True and r["reply_status"] == "done", r
         for _ in range(20):  # wait until the window reports idle
-            if (server._registry_entry(sid) or {}).get("status") == "idle":
+            if (claude._registry_entry(sid) or {}).get("status") == "idle":
                 break
             time.sleep(0.5)
-        transcript = server._resolve_session(sid)
-        monkeypatch.setattr(server, "CONFIRM_MODE", "client-approval")
-        monkeypatch.setattr(server, "_form_elicitation_supported", lambda ctx: False)
+        transcript = claude._resolve_session(sid)
+        monkeypatch.setattr(state, "CONFIRM_MODE", "client-approval")
+        monkeypatch.setattr(policy, "_form_elicitation_supported", lambda ctx: False)
 
         class Ctx:
             session = None
 
-        opt = next(o for o in server._window_options() if o["sid"] == sid)
-        out = asyncio.run(server.close_cli_window(Ctx(), target=sid, target_label=opt["label"]))
+        opt = next(o for o in claude._window_options() if o["sid"] == sid)
+        out = asyncio.run(tools.close_cli_window(Ctx(), target=sid, target_label=opt["label"]))
         assert out["closed"] is True and out["method"] == "SIGTERM" and out["transcript_kept"] is True, out
-        assert not server._pid_alive(entry["pid"], str(entry["procStart"]))
-        assert transcript.exists() and sid not in server._open_sessions_registry()
+        assert not claude._pid_alive(entry["pid"], str(entry["procStart"]))
+        assert transcript.exists() and sid not in claude._open_sessions_registry()
         assert out["resume"].endswith(f"claude --resume {sid}")
         print("close result:", {k: out.get(k) for k in ("method", "exit_ms", "registry", "terminal", "terminal_note")})
     finally:
-        e = server._registry_entry(sid)
-        if e and server._pid_alive(e["pid"], str(e["procStart"])):
+        e = claude._registry_entry(sid)
+        if e and claude._pid_alive(e["pid"], str(e["procStart"])):
             os.kill(e["pid"], 15)
 
 

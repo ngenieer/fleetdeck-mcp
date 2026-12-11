@@ -129,7 +129,7 @@ class _Norm:
         return _TIME_RE.sub("<time>", t)
 
     def v(self, v, key: str | None = None):
-        if key in _VOLATILE and v is not None:
+        if key in _VOLATILE and (v is not None or key.endswith("_commit")):  # no git checkout → commit is null
             return "<volatile>"
         if isinstance(v, dict):
             return {self.s(k): self.v(x, k) for k, x in v.items()}

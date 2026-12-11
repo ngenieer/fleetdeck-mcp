@@ -21,8 +21,10 @@ os.environ.update(
     FLEETDECK_NO_FALLBACK="1",
 )
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-sys.modules.pop("fleetdeck_mcp", None)  # each test file gets its own server module (paths are read at import)
-import fleetdeck_mcp as server  # noqa: E402
+for _m in [m for m in sys.modules if m in ("fleetdeck", "fleetdeck_mcp") or m.startswith("fleetdeck.")]:
+    del sys.modules[_m]  # each test file gets its own server module (paths are read at import)
+from fleetdeck import tools  # noqa: E402
+from fleetdeck.agents import claude  # noqa: E402
 
 ENV = dict(os.environ)  # restored by conftest while this file's tests run
 
@@ -56,31 +58,31 @@ def check(label, cond):
 
 # --- format guard ---
 def test_format_guard():
-    r = server.read_cli_session("11111111")
+    r = tools.read_cli_session("11111111")
     check("a normal transcript reads without a warning", "format_warning" not in r)
     check("peer messages show up as role=peer", any(i["role"] == "peer" for i in r["items"]))
 
     try:
-        server.read_cli_session("22222222")
+        tools.read_cli_session("22222222")
         check("a transcript with renamed record types is refused", False)
     except ValueError as e:
         check("a transcript with renamed record types is refused", "Could not recognize the transcript format" in str(e))
 
-    r = server.read_cli_session("33333333")
+    r = tools.read_cli_session("33333333")
     check("a partly changed transcript reads with a warning", "format_warning" in r)
     check("plain-text content still reads (no crash)", r["items"][-1]["text"] == "plain text")
 
-    h = server._registry_health()
+    h = claude._registry_health()
     check("registrations missing required fields are degraded/broken", h["status"] in ("degraded", "broken"))
 
     for bad in ("af3", "a title string", "00000000-0000-0000-0000-000000000000"):
         try:
-            server._resolve_session(bad)
+            claude._resolve_session(bad)
             check(f"invalid session ID refused: {bad}", False)
         except ValueError:
             check(f"invalid session ID refused: {bad}", True)
 
-    sc = server.self_check()
+    sc = tools.self_check()
     check("self_check reports the broken sample as broken", sc["transcripts"]["status"] == "broken")
 
 

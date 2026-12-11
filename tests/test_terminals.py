@@ -14,8 +14,10 @@ os.environ.update(FLEETDECK_ALLOWED_ROOTS=str(TMP), FLEETDECK_STATE=str(TMP / "s
 for k in ("FLEETDECK_TERMINAL", "FLEETDECK_TERMINAL_CMD", "FLEETDECK_SHELL"):
     os.environ.pop(k, None)
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-sys.modules.pop("fleetdeck_mcp", None)  # each test file gets its own server module (paths are read at import)
-import fleetdeck_mcp as server  # noqa: E402
+for _m in [m for m in sys.modules if m in ("fleetdeck", "fleetdeck_mcp") or m.startswith("fleetdeck.")]:
+    del sys.modules[_m]  # each test file gets its own server module (paths are read at import)
+from fleetdeck import notify, policy, state, terminals, tools  # noqa: E402
+from fleetdeck.agents import claude  # noqa: E402
 
 ENV = dict(os.environ)  # restored by conftest while this file's tests run
 
@@ -39,31 +41,31 @@ WD, TITLE = "/home/u/my project", "my window; $(x)"
 
 # --- login shell wrapper ----------------------------------------------------------------------------------------
 def test_login_shell_wrapper():
-    w = server._shell_wrap(CMD, {"SHELL": "/bin/bash"})
+    w = terminals._shell_wrap(CMD, {"SHELL": "/bin/bash"})
     check("bash: -lic with \"$@\", command kept as separate arguments",
           w[:4] == ["/bin/bash", "-lic", 'exec "$@"', "fleetdeck"] and w[4:] == CMD)
-    check("zsh works the same way", server._shell_wrap(CMD, {"SHELL": "/usr/bin/zsh"})[:3] == ["/usr/bin/zsh", "-lic", 'exec "$@"'])
-    check("fish passes arguments through $argv", server._shell_wrap(CMD, {"SHELL": "/usr/bin/fish"})[:4] == ["/usr/bin/fish", "-l", "-c", "exec $argv"])
-    check("sh/dash: login, no -i", server._shell_wrap(CMD, {"SHELL": "/bin/dash"})[:3] == ["/bin/dash", "-lc", 'exec "$@"'])
-    check("csh/tcsh/nu fall back to bash", Path(server._shell_wrap(CMD, {"SHELL": "/bin/tcsh"})[0]).name == "bash")
+    check("zsh works the same way", terminals._shell_wrap(CMD, {"SHELL": "/usr/bin/zsh"})[:3] == ["/usr/bin/zsh", "-lic", 'exec "$@"'])
+    check("fish passes arguments through $argv", terminals._shell_wrap(CMD, {"SHELL": "/usr/bin/fish"})[:4] == ["/usr/bin/fish", "-l", "-c", "exec $argv"])
+    check("sh/dash: login, no -i", terminals._shell_wrap(CMD, {"SHELL": "/bin/dash"})[:3] == ["/bin/dash", "-lc", 'exec "$@"'])
+    check("csh/tcsh/nu fall back to bash", Path(terminals._shell_wrap(CMD, {"SHELL": "/bin/tcsh"})[0]).name == "bash")
     check("FLEETDECK_SHELL overrides $SHELL",
-          server._shell_wrap(CMD, {"SHELL": "/bin/bash", "FLEETDECK_SHELL": "/usr/bin/zsh"})[0] == "/usr/bin/zsh")
-    check("FLEETDECK_SHELL=none runs the command directly", server._shell_wrap(CMD, {"FLEETDECK_SHELL": "none"}) == CMD)
-    check("no $SHELL → bash", server._shell_wrap(CMD, {})[0] == "bash")
+          terminals._shell_wrap(CMD, {"SHELL": "/bin/bash", "FLEETDECK_SHELL": "/usr/bin/zsh"})[0] == "/usr/bin/zsh")
+    check("FLEETDECK_SHELL=none runs the command directly", terminals._shell_wrap(CMD, {"FLEETDECK_SHELL": "none"}) == CMD)
+    check("no $SHELL → bash", terminals._shell_wrap(CMD, {})[0] == "bash")
 
 
 # --- every adapter ------------------------------------------------------------------------------------------------
 def test_every_adapter():
     yes, no = (lambda *p: True), (lambda *p: False)
-    for adapter in server.TERMINAL_ADAPTERS:
+    for adapter in terminals.TERMINAL_ADAPTERS:
         for place, run in (("tab", yes), ("window", yes), ("tab", no)):
-            argv, as_tab = server._terminal_argv(adapter, WD, TITLE, CMD, place, running=run, tmux_server=run)
+            argv, as_tab = terminals._terminal_argv(adapter, WD, TITLE, CMD, place, running=run, tmux_server=run)
             check(f"{adapter}/{place}/{'running' if run is yes else 'not running'}: command is the argv tail, prompt one argument",
                   argv[-len(CMD):] == CMD and argv.count(EVIL) == 1 and argv[0] == (adapter if adapter != "gnome-terminal" else "gnome-terminal"))
             if place == "window" or run is no:
                 check(f"{adapter}/{place}: not a tab", as_tab is False)
 
-    A = server._terminal_argv
+    A = terminals._terminal_argv
     check("ptyxis tab", A("ptyxis", WD, TITLE, CMD, "tab", running=yes)[0][:6] == ["ptyxis", "--tab", "-d", WD, "-T", TITLE])
     check("ptyxis window", A("ptyxis", WD, TITLE, CMD, "tab", running=no)[0][1] == "--new-window")
     check("gnome-terminal tab", A("gnome-terminal", WD, TITLE, CMD, "tab", running=yes)[0][:4]
@@ -79,18 +81,18 @@ def test_every_adapter():
     check("foot", A("foot", WD, TITLE, CMD, "tab")[0][:3] == ["foot", f"--working-directory={WD}", f"--title={TITLE}"])
     check("xterm", A("xterm", WD, TITLE, CMD, "tab")[0][:4] == ["xterm", "-T", TITLE, "-e"])
     argv, as_tab = A("tmux", WD, TITLE, CMD, "tab", tmux_server=yes)
-    check("tmux with a server, tab → new-window named after the window", argv[:9] == ["tmux", "new-window", "-P", "-F", server._TMUX_ID_FMT, "-n", TITLE, "-c", WD] and as_tab)
+    check("tmux with a server, tab → new-window named after the window", argv[:9] == ["tmux", "new-window", "-P", "-F", terminals._TMUX_ID_FMT, "-n", TITLE, "-c", WD] and as_tab)
     argv, as_tab = A("tmux", WD, TITLE, CMD, "tab", tmux_server=no)
     check("tmux without a server → detached new-session",
-          argv[:8] == ["tmux", "new-session", "-d", "-P", "-F", server._TMUX_ID_FMT, "-s", "my_window;_$(x)"] and not as_tab)
+          argv[:8] == ["tmux", "new-session", "-d", "-P", "-F", terminals._TMUX_ID_FMT, "-s", "my_window;_$(x)"] and not as_tab)
     check("tmux window placement → always a new session", A("tmux", WD, TITLE, CMD, "window", tmux_server=yes)[0][1] == "new-session")
-    check("tmux session names drop '.', ':' and spaces", server._tmux_session_name("a.b: c") == "a_b_c" and server._tmux_session_name("..") == "claude")
+    check("tmux session names drop '.', ':' and spaces", terminals._tmux_session_name("a.b: c") == "a_b_c" and terminals._tmux_session_name("..") == "claude")
     check("unknown adapter refused", raises(lambda: A("nope", WD, TITLE, CMD, "tab"), contains="unknown terminal"))
 
 
 # --- custom template ------------------------------------------------------------------------------------------------
 def test_custom_template():
-    C = server._custom_terminal_argv
+    C = terminals._custom_terminal_argv
     argv = C("kitty --directory {cwd} --title {title} -- {cmd}", WD, TITLE, CMD)
     check("custom: {cmd} expands to separate arguments, {cwd}/{title} stay single arguments",
           argv == ["kitty", "--directory", WD, "--title", TITLE, "--", *CMD])
@@ -105,60 +107,61 @@ def test_custom_template():
 
 # --- choosing the adapter --------------------------------------------------------------------------------------------
 def test_choosing_the_adapter():
-    real_which = server.shutil.which
+    real_which = terminals.shutil.which
     installed = set()
-    server.shutil.which = lambda b: f"/usr/bin/{b}" if b in installed else None
+    terminals.shutil.which = lambda b: f"/usr/bin/{b}" if b in installed else None
     GUI, HEADLESS = {"WAYLAND_DISPLAY": "wayland-0"}, {}
     installed.update({"ptyxis", "gnome-terminal", "tmux"})
-    check("auto with a display: first installed in order (ptyxis)", server._pick_terminal(GUI) == "ptyxis")
+    check("auto with a display: first installed in order (ptyxis)", terminals._pick_terminal(GUI) == "ptyxis")
     installed.discard("ptyxis")
-    check("auto: next one (gnome-terminal)", server._pick_terminal(GUI) == "gnome-terminal")
-    check("auto without a display → tmux", server._pick_terminal(HEADLESS) == "tmux")
+    check("auto: next one (gnome-terminal)", terminals._pick_terminal(GUI) == "gnome-terminal")
+    check("auto without a display → tmux", terminals._pick_terminal(HEADLESS) == "tmux")
     installed.clear()
     installed.add("tmux")
-    check("auto with a display but only tmux → tmux", server._pick_terminal(GUI) == "tmux")
+    check("auto with a display but only tmux → tmux", terminals._pick_terminal(GUI) == "tmux")
     installed.clear()
-    check("nothing installed, headless → refused, mentions tmux", raises(lambda: server._pick_terminal(HEADLESS), contains="tmux"))
+    check("nothing installed, headless → refused, mentions tmux", raises(lambda: terminals._pick_terminal(HEADLESS), contains="tmux"))
     installed.add("kitty")
     os.environ["FLEETDECK_TERMINAL"] = "kitty"
-    check("FLEETDECK_TERMINAL picks an adapter", server._pick_terminal(GUI) == "kitty")
+    check("FLEETDECK_TERMINAL picks an adapter", terminals._pick_terminal(GUI) == "kitty")
     os.environ["FLEETDECK_TERMINAL"] = "konsole"
-    check("FLEETDECK_TERMINAL not installed → refused", raises(lambda: server._pick_terminal(GUI), contains="not installed"))
+    check("FLEETDECK_TERMINAL not installed → refused", raises(lambda: terminals._pick_terminal(GUI), contains="not installed"))
     os.environ["FLEETDECK_TERMINAL"] = "cmd.exe"
-    check("FLEETDECK_TERMINAL unknown → refused", raises(lambda: server._pick_terminal(GUI), contains="not a known terminal"))
+    check("FLEETDECK_TERMINAL unknown → refused", raises(lambda: terminals._pick_terminal(GUI), contains="not a known terminal"))
     os.environ["FLEETDECK_TERMINAL_CMD"] = "kitty -- {cmd}"
-    check("FLEETDECK_TERMINAL_CMD wins → custom", server._pick_terminal(GUI) == "custom")
+    check("FLEETDECK_TERMINAL_CMD wins → custom", terminals._pick_terminal(GUI) == "custom")
     del os.environ["FLEETDECK_TERMINAL"], os.environ["FLEETDECK_TERMINAL_CMD"]
-    server.shutil.which = real_which
+    terminals.shutil.which = real_which
 
-    check("tmux and foot hosts are recognized", server._HOST_NAMES.get("tmux: server") == "tmux" and server._HOST_NAMES.get("foot") == "foot")
+    check("tmux and foot hosts are recognized", claude._HOST_NAMES.get("tmux: server") == "tmux" and claude._HOST_NAMES.get("foot") == "foot")
 
 
 # --- Remote Control ----------------------------------------------------------------------------------------------------
 def test_remote_control():
     os.environ.pop("FLEETDECK_REMOTE_CONTROL", None)
-    check("remote control off by default", server._remote_control_wanted(None) is False)
+    check("remote control off by default", claude._remote_control_wanted(None) is False)
     os.environ["FLEETDECK_REMOTE_CONTROL"] = "1"
-    check("FLEETDECK_REMOTE_CONTROL=1 turns it on by default", server._remote_control_wanted(None) is True)
-    check("explicit remote_control=False wins over the env default", server._remote_control_wanted(False) is False)
+    check("FLEETDECK_REMOTE_CONTROL=1 turns it on by default", claude._remote_control_wanted(None) is True)
+    check("explicit remote_control=False wins over the env default", claude._remote_control_wanted(False) is False)
     os.environ["FLEETDECK_REMOTE_CONTROL"] = "yes"
-    check("only exactly 1 enables it", server._remote_control_wanted(None) is False)
-    check("explicit remote_control=True", server._remote_control_wanted(True) is True)
+    check("only exactly 1 enables it", claude._remote_control_wanted(None) is False)
+    check("explicit remote_control=True", claude._remote_control_wanted(True) is True)
     del os.environ["FLEETDECK_REMOTE_CONTROL"]
 
     # open_cli_window end to end with the launch stubbed: argv carries --remote-control=<name> before "--", result keys
     launched = []
-    stubs = {"_pick_terminal": lambda env: "ptyxis", "_proc_running": lambda p: False,
-             "_open_sessions_registry": lambda: {}, "_opened_save": lambda *a, **kw: None, "_start_watch": lambda *a: None,
-             "_native_env": lambda: {"WAYLAND_DISPLAY": "wayland-0"}}
-    saved = {k: getattr(server, k) for k in stubs}
-    real_popen = server.subprocess.Popen
-    for k, v in stubs.items():
-        setattr(server, k, v)
-    server.subprocess.Popen = lambda argv, **kw: launched.append(argv)
-    server._terminal_argv.__defaults__ = (stubs["_proc_running"], lambda: False)
+    # (module that defines the name, name) → stub; each is looked up through that module at call time
+    stubs = {(terminals, "_pick_terminal"): lambda env: "ptyxis", (terminals, "_proc_running"): lambda p: False,
+             (claude, "_open_sessions_registry"): lambda: {}, (state, "_opened_save"): lambda *a, **kw: None,
+             (notify, "_start_watch"): lambda *a: None, (policy, "_native_env"): lambda: {"WAYLAND_DISPLAY": "wayland-0"}}
+    saved = {k: getattr(*k) for k in stubs}
+    real_popen = tools.subprocess.Popen
+    for (mod, k), v in stubs.items():
+        setattr(mod, k, v)
+    tools.subprocess.Popen = lambda argv, **kw: launched.append(argv)
+    terminals._terminal_argv.__defaults__ = (stubs[(terminals, "_proc_running")], lambda: False)
     try:
-        r = server.open_cli_window("hi -- --remote-control=evil", cwd=str(TMP), name="rc win", wait_seconds=0,
+        r = tools.open_cli_window("hi -- --remote-control=evil", cwd=str(TMP), name="rc win", wait_seconds=0,
                                    wait_reply_seconds=0, notify=False, remote_control=True)
         argv = launched[-1]
         dd = argv.index("--", argv.index("--session-id"))
@@ -166,16 +169,16 @@ def test_remote_control():
               "--remote-control=rc win" in argv[:dd] and argv[dd + 1:] == ["hi -- --remote-control=evil"])
         check("result: remote_control true, note, terminal_adapter", r["remote_control"] is True and "remote_control_note" in r
               and r["terminal_adapter"] == "ptyxis")
-        r = server.open_cli_window("hi", cwd=str(TMP), name="plain win", wait_seconds=0, wait_reply_seconds=0, notify=False)
+        r = tools.open_cli_window("hi", cwd=str(TMP), name="plain win", wait_seconds=0, wait_reply_seconds=0, notify=False)
         check("default: no --remote-control, remote_control false",
               not any(a.startswith("--remote-control") for a in launched[-1]) and r["remote_control"] is False
               and "remote_control_note" not in r)
-        check("run_task has no remote_control argument", "remote_control" not in server.run_task.__code__.co_varnames)
+        check("run_task has no remote_control argument", "remote_control" not in tools.run_task.__code__.co_varnames)
     finally:
-        for k, v in saved.items():
-            setattr(server, k, v)
-        server.subprocess.Popen = real_popen
-        server._terminal_argv.__defaults__ = (server._proc_running, server._tmux_has_server)
+        for (mod, k), v in saved.items():
+            setattr(mod, k, v)
+        tools.subprocess.Popen = real_popen
+        terminals._terminal_argv.__defaults__ = (terminals._proc_running, terminals._tmux_has_server)
 
 
 if __name__ == "__main__":

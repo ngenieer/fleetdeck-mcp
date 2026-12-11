@@ -20,8 +20,9 @@ os.environ.update(HOME=str(TMP / "home"), SHELL="/bin/bash", FLEETDECK_PROJECTS_
                   FLEETDECK_REMOTE_CONTROL="1")
 os.environ["CLAUDE_" "CLI_MCP_DELIVERY"] = "helper"  # an old name, copied to FLEETDECK_DELIVERY at import
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-sys.modules.pop("fleetdeck_mcp", None)
-import fleetdeck_mcp as server  # noqa: E402
+for _m in [m for m in sys.modules if m in ("fleetdeck", "fleetdeck_mcp") or m.startswith("fleetdeck.")]:
+    del sys.modules[_m]  # each test file gets fresh server modules (paths are read at import)
+from fleetdeck import terminals, tools  # noqa: E402
 
 ENV = dict(os.environ)
 
@@ -32,7 +33,7 @@ SECRETS = {"FLEETDECK_NTFY_TOPIC": "topic-SECRET-1", "FLEETDECK_NTFY_TOKEN": "tk
 
 
 def test_sources_new_old_default():
-    c = server.self_check()["config"]
+    c = tools.self_check()["config"]
     assert c["remote_control_default"] == {"value": True, "from": "FLEETDECK_REMOTE_CONTROL"}
     assert c["delivery"] == {"value": "helper", "from": "CLAUDE_" "CLI_MCP_DELIVERY"}  # old name still reported as such
     assert c["send_model"] == {"value": "haiku", "from": "default"}
@@ -52,8 +53,8 @@ def test_explicit_settings(monkeypatch):
     monkeypatch.setenv("FLEETDECK_NOTIFY_MAX_WATCHES", "5")
     monkeypatch.setenv("FLEETDECK_SHELL", "none")
     monkeypatch.setenv("FLEETDECK_TERMINAL", "tmux")
-    monkeypatch.setattr(server.shutil, "which", lambda b: f"/usr/bin/{b}")
-    c = server._config_report()
+    monkeypatch.setattr(terminals.shutil, "which", lambda b: f"/usr/bin/{b}")
+    c = tools._config_report()
     assert c["remote_control_default"] == {"value": False, "from": "FLEETDECK_REMOTE_CONTROL"}
     assert c["allowed_roots"] == {"value": [str(TMP)], "from": "FLEETDECK_ALLOWED_ROOTS"}
     assert c["notify"]["timeout"] == {"value": 120, "from": "FLEETDECK_NOTIFY_TIMEOUT"}
@@ -66,7 +67,7 @@ def test_secrets_never_shown(monkeypatch):
     for k, v in SECRETS.items():
         monkeypatch.setenv(k, v)
     monkeypatch.setenv("FLEETDECK_NOTIFY", "ntfy,telegram,webhook")
-    sc = server.self_check()
+    sc = tools.self_check()
     c = sc["config"]
     assert c["notify"]["backends"]["value"] == ["ntfy", "telegram", "webhook"]
     assert c["notify"]["secrets"] == {k: "set" for k in SECRETS}
@@ -75,7 +76,7 @@ def test_secrets_never_shown(monkeypatch):
 
 
 def test_existing_keys_kept():
-    sc = server.self_check()
+    sc = tools.self_check()
     for k in ("cli_version", "known_good_version", "claude_binary", "registry", "transcripts", "socket_delivery",
               "default_cwd", "server_code", "status", "effects"):
         assert k in sc, k

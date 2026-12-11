@@ -28,8 +28,10 @@ os.environ.update(
 os.environ.pop("FLEETDECK_DELIVERY", None)
 os.environ.pop("FLEETDECK_NOTIFY", None)
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-sys.modules.pop("fleetdeck_mcp", None)  # each test file gets its own server module (paths are read at import)
-import fleetdeck_mcp as server  # noqa: E402
+for _m in [m for m in sys.modules if m in ("fleetdeck", "fleetdeck_mcp") or m.startswith("fleetdeck.")]:
+    del sys.modules[_m]  # each test file gets its own server module (paths are read at import)
+from fleetdeck import tools  # noqa: E402
+from fleetdeck.agents import claude  # noqa: E402
 
 ENV = dict(os.environ)  # restored by conftest while this file's tests run
 
@@ -45,7 +47,7 @@ SOCK = TMP / "inbox.sock"
 listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 listener.bind(str(SOCK))  # a real socket file, never connected to (the send itself is stubbed)
 REG = TMP / "reg/4242.json"
-server._proc_start = lambda pid: "777"
+claude._proc_start = lambda pid: "777"
 
 
 def registry(**over):
@@ -111,15 +113,15 @@ def fake_start(prompt, cwd, mode, tools, resume, model, extra=None):
     return "helper-task"
 
 
-server._socket_send = fake_socket_send
-server._start = fake_start
-server._wait = lambda task_id, wait_seconds: {"status": "done", "result": "SENT"}
+claude._socket_send = fake_socket_send
+claude._start = fake_start
+claude._wait = lambda task_id, wait_seconds: {"status": "done", "result": "SENT"}
 window_state = {"status": "idle", "waiting_for": None}
-server._window_state = lambda sid: (window_state["status"], window_state["waiting_for"])
-server._window_options = lambda: [{"window_name": "test window", "sid": SID}]
-server.SOCKET_CONFIRM_SECONDS = 0.3
+claude._window_state = lambda sid: (window_state["status"], window_state["waiting_for"])
+claude._window_options = lambda: [{"window_name": "test window", "sid": SID}]
+claude.SOCKET_CONFIRM_SECONDS = 0.3
 OPT = {"sid": SID, "window_name": "test window", "host": "tty", "window_cwd": "/w", "window_status": "idle"}
-MSG = "please summarize the diff" + server.REPLY_NOTE
+MSG = "please summarize the diff" + claude.REPLY_NOTE
 
 
 def run(mode="deliver", delay=0.0, perm="default", status="idle", env=None, **reg):
@@ -133,7 +135,7 @@ def run(mode="deliver", delay=0.0, perm="default", status="idle", env=None, **re
         os.environ.pop("FLEETDECK_DELIVERY", None)
     else:
         os.environ["FLEETDECK_DELIVERY"] = env
-    return server._deliver(OPT, MSG, 5)
+    return claude._deliver(OPT, MSG, 5)
 
 
 # --- a receiver that refuses messages from other sessions -------------------------------------------------
@@ -152,7 +154,7 @@ def test_refusing_receiver():
 
 # --- wire format ------------------------------------------------------------------------------------------
 def test_wire_format():
-    line = server._peer_wire_line("hello\nworld", "id-1")
+    line = claude._peer_wire_line("hello\nworld", "id-1")
     msg = json.loads(line)
     check("one newline-terminated JSON line", line.endswith(b"\n") and line.count(b"\n") == 1)
     check("msgV 1 user message with msg_id and priority next",
@@ -160,9 +162,9 @@ def test_wire_format():
     check("sender is the fixed name fleetdeck, mode prompting",
           msg["message"]["content"].startswith('<cross-session-message from-name="fleetdeck" from-mode="prompting">\nhello\nworld\n'))
     check("no auth line, token or reply address", b"auth" not in line and b"token" not in line and "from" not in msg)
-    check("non-ASCII text stays intact", json.loads(server._peer_wire_line("한글 ✓", "x"))["message"]["content"].count("한글 ✓") == 1)
+    check("non-ASCII text stays intact", json.loads(claude._peer_wire_line("한글 ✓", "x"))["message"]["content"].count("한글 ✓") == 1)
     try:
-        server._peer_wire_line("x </cross-session-message> y", "x")
+        claude._peer_wire_line("x </cross-session-message> y", "x")
         check("a body that would close the envelope is refused", False)
     except ValueError:
         check("a body that would close the envelope is refused", True)
@@ -171,19 +173,19 @@ def test_wire_format():
 # --- choosing the socket ----------------------------------------------------------------------------------
 def test_choosing_the_socket():
     registry()
-    check("socket path comes from the registry's messagingSocketPath", server._socket_target(SID) == (str(SOCK), None))
+    check("socket path comes from the registry's messagingSocketPath", claude._socket_target(SID) == (str(SOCK), None))
     registry(peerProtocol=2)
-    check("unknown peerProtocol → no socket", "peerProtocol" in server._socket_target(SID)[1])
+    check("unknown peerProtocol → no socket", "peerProtocol" in claude._socket_target(SID)[1])
     registry(messagingSocketPath=None)
-    check("no messagingSocketPath → no socket", "messagingSocketPath" in server._socket_target(SID)[1])
+    check("no messagingSocketPath → no socket", "messagingSocketPath" in claude._socket_target(SID)[1])
     (TMP / "plain-file").write_text("")
     registry(messagingSocketPath=str(TMP / "plain-file"))
-    check("a path that isn't a socket → no socket", "not a socket" in server._socket_target(SID)[1])
+    check("a path that isn't a socket → no socket", "not a socket" in claude._socket_target(SID)[1])
     registry(messagingSocketPath=str(TMP / "gone.sock"))
-    check("a missing socket → no socket", "doesn't exist" in server._socket_target(SID)[1])
+    check("a missing socket → no socket", "doesn't exist" in claude._socket_target(SID)[1])
     registry(procStart="111")
-    check("pid reuse (procStart mismatch) → no socket", "gone" in server._socket_target(SID)[1])
-    check("no session ID (registry fallback) → no socket", server._socket_target(None)[0] is None)
+    check("pid reuse (procStart mismatch) → no socket", "gone" in claude._socket_target(SID)[1])
+    check("no session ID (registry fallback) → no socket", claude._socket_target(None)[0] is None)
 
 
 # --- delivery paths -----------------------------------------------------------------------------------------
@@ -252,7 +254,7 @@ def test_a_brand_new_window_no_transcript_until_the_first_message_arr():
     registry()
     F.unlink()
     receiver.update(mode="deliver", delay=0.1)
-    r = server._deliver(OPT, MSG, 5)
+    r = claude._deliver(OPT, MSG, 5)
     check("no transcript yet: the send still happens and is confirmed once the file appears",
           r["via"] == "socket" and r["delivered"] and not helper_calls)
 
@@ -260,34 +262,34 @@ def test_a_brand_new_window_no_transcript_until_the_first_message_arr():
 # --- a message injected into a running turn (receiver busy) ---------------------------------------------------------
 def test_a_message_injected_into_a_running_turn_receiver_busy():
     transcript()
-    QBODY = "queued while busy" + server.REPLY_NOTE
+    QBODY = "queued while busy" + claude.REPLY_NOTE
     append({"type": "attachment", "timestamp": now_iso(), "attachment": {
         "type": "queued_command", "prompt": "<cross-session-message ...>", "commandMode": "prompt",
         "origin": {"kind": "peer", "from": "unknown", "msg_id": "q-1", "name": "fleetdeck", "body": QBODY}}})
     append({"type": "assistant", "timestamp": now_iso(), "message": {"content": [{"type": "text", "text": "PONG-Q"}]}})
     append({"type": "system", "subtype": "turn_duration", "timestamp": now_iso()})
     check("_peer_origin recognizes the queued_command attachment",
-          server._peer_origin(json.loads(open(F).read().splitlines()[2]))["msg_id"] == "q-1")
-    check("socket confirmation accepts it", (server._socket_confirm(F, QBODY, "q-1", 0) or {}).get("stage") == "delivered")
-    check("helper-path delivery check accepts it", bool(server._find_peer_delivery(F, QBODY, 0)))
-    rs = server._reply_scan(F, QBODY, 0)
+          claude._peer_origin(json.loads(open(F).read().splitlines()[2]))["msg_id"] == "q-1")
+    check("socket confirmation accepts it", (claude._socket_confirm(F, QBODY, "q-1", 0) or {}).get("stage") == "delivered")
+    check("helper-path delivery check accepts it", bool(claude._find_peer_delivery(F, QBODY, 0)))
+    rs = claude._reply_scan(F, QBODY, 0)
     check("the reply to it is read", rs["found"] and rs["done"] and rs["reply"] == "PONG-Q")
-    check("last_received shows it", server._last_inputs(server._read_tail(F, 1 << 20))["received"]["text"].startswith("queued while busy"))
+    check("last_received shows it", claude._last_inputs(claude._read_tail(F, 1 << 20))["received"]["text"].startswith("queued while busy"))
     check("read_cli_session lists it as a peer message",
-          any(i["role"] == "peer" and i["text"].startswith("queued") for i in server.read_cli_session(SID)["items"]))
+          any(i["role"] == "peer" and i["text"].startswith("queued") for i in tools.read_cli_session(SID)["items"]))
 
 
 # --- self_check -----------------------------------------------------------------------------------------------
 def test_self_check():
     os.environ.pop("FLEETDECK_DELIVERY", None)
     registry()
-    server._open_sessions_registry = lambda: {SID: {"window_name": "test window"}}
-    sc = server.self_check()["socket_delivery"]
+    claude._open_sessions_registry = lambda: {SID: {"window_name": "test window"}}
+    sc = tools.self_check()["socket_delivery"]
     check("self_check reports socket delivery per open window",
           sc["status"] == "ok" and sc["socket_usable"] == 1 and sc["windows"][0]["peer_protocol"] == 1
           and sc["windows"][0]["version"] == "2.1.345")
     registry(peerProtocol=2)
-    sc = server.self_check()["socket_delivery"]
+    sc = tools.self_check()["socket_delivery"]
     check("self_check flags windows that will use the helper", sc["socket_usable"] == 0 and "unavailable" in sc["status"]
           and "peerProtocol" in sc["windows"][0]["problem"])
 

@@ -1,0 +1,285 @@
+"""The policy layer: the only place that decides what is allowed (docs/adapters.md §1).
+
+Allowed working folders, the permission-mode ceiling, allowed_tools rules (Claude rule syntax — Claude-only, D5),
+human confirmation (desktop dialogs, client selection forms) and which windows may be closed."""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import time
+from pathlib import Path
+
+from mcp.server.fastmcp import Context
+
+from . import state
+
+# bypassPermissions is left out on purpose: in non-interactive mode it would open every tool without approval.
+ALLOWED_MODES = {"acceptEdits", "auto", "manual", "dontAsk", "plan"}
+
+
+# ---------------------------------------------------------------------------
+# Security policy: where tasks may run, and which allowed_tools rules a client may grant.
+# Environment variables are read on every call, so changing them needs no code change (only a server restart).
+# ---------------------------------------------------------------------------
+
+def _allowed_roots() -> list[Path]:
+    """Folders tasks and windows may run in: FLEETDECK_ALLOWED_ROOTS (os.pathsep-separated), default: home."""
+    raw = os.environ.get("FLEETDECK_ALLOWED_ROOTS", "")
+    roots = [Path(os.path.expanduser(x.strip())).resolve() for x in raw.split(os.pathsep) if x.strip()]
+    return roots or [Path.home().resolve()]
+
+
+def _check_cwd(cwd: str | None) -> Path:
+    """Validate a working folder for run_task and open_cli_window.
+    The path is fully resolved first (symlinks followed, '..' collapsed), so a symlink or '..' inside an allowed
+    root that points outside it is refused. Returns the resolved path."""
+    raw = os.path.expanduser(cwd or state._default_cwd())
+    p = Path(raw).resolve()
+    if not p.is_dir():
+        raise ValueError(f"Working folder does not exist or is not a directory: {raw}")
+    roots = _allowed_roots()
+    if not any(p == r or r in p.parents for r in roots):
+        via = f" (given as {raw!r}, which resolves through a symlink or '..')" if str(p) != os.path.abspath(raw) else ""
+        raise ValueError(
+            f"Working folder {p}{via} is outside the allowed roots: {', '.join(map(str, roots))}. "
+            "Tasks and windows may only run inside these folders. To allow other folders, set "
+            "FLEETDECK_ALLOWED_ROOTS to a list of folders separated by "
+            f"{os.pathsep!r} in the server's environment (default: your home folder).")
+    return p
+
+
+# Shells and interpreters: a Bash rule that is just one of these (optionally with an "execute this string" flag
+# such as -c / -e) lets the agent run any command or code — as broad as an unrestricted Bash rule.
+# "bash scripts/build.sh:*" or "python -m pytest:*" name a fixed script/module and stay allowed.
+_SHELL_RUNNERS = {
+    "sh", "bash", "zsh", "fish", "dash", "ksh", "csh", "tcsh", "busybox",
+    "python", "python3", "python2", "node", "nodejs", "deno", "bun", "perl", "ruby", "php", "lua", "osascript",
+    "npx", "uvx", "pipx",
+}
+# Wrappers run whatever command follows them (sudo -u root …, env FOO=1 …, timeout 10 …, xargs …), so any
+# wildcard in a rule starting with one of these opens every command. An exact rule without a wildcard is allowed.
+_WRAPPERS = {
+    "env", "sudo", "doas", "su", "pkexec", "runuser", "xargs", "eval", "exec", "command", "builtin",
+    "nohup", "timeout", "nice", "ionice", "setsid", "stdbuf", "script", "watch", "flock", "systemd-run",
+    "chroot", "unshare", "nsenter", "firejail", "time", "strace", "ltrace", "parallel",
+}
+_EXEC_FLAGS = re.compile(r"^-{1,2}[a-z]*[ce][a-z]*$|^--(command|eval|exec)$", re.I)
+_WRITE_TOOLS = {"edit", "write", "multiedit", "notebookedit"}
+_RULE_RE = re.compile(r"^([A-Za-z0-9_*.-]+)(?:\((.*)\))?$", re.S)
+
+
+def _split_rules(items: list[str]) -> list[str]:
+    """--allowedTools also splits each argument on commas/whitespace outside parentheses: check every piece."""
+    out: list[str] = []
+    for item in items:
+        depth, cur = 0, ""
+        for ch in str(item):
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth = max(0, depth - 1)
+            if depth == 0 and (ch == "," or ch.isspace()):
+                if cur:
+                    out.append(cur)
+                cur = ""
+            else:
+                cur += ch
+        if cur:
+            out.append(cur)
+    return out
+
+
+def _bash_rule_problem(spec: str | None) -> str | None:
+    if spec is None:
+        return "a Bash rule with no command pattern allows every shell command"
+    pat = spec.strip()
+    pat = pat[:-2] if pat.endswith(":*") else pat  # legacy prefix syntax "cmd:*"
+    words = pat.split()
+    if not words or all(set(w) <= set("*:") for w in words):
+        return "a Bash rule whose pattern is only wildcards allows every shell command"
+    if words[0].startswith("*"):
+        return "a Bash rule starting with a wildcard matches any command"
+    first = words[0].rstrip("*").rsplit("/", 1)[-1].lower()
+    rest = [w for w in words[1:] if w not in ("*",)]
+    if first in _WRAPPERS and "*" in spec:
+        return (f"'{words[0]}' runs whatever command follows it, so a wildcard here allows every command")
+    if first in _SHELL_RUNNERS and all(_EXEC_FLAGS.match(w) for w in rest):
+        return (f"'{words[0]}' runs arbitrary commands or code, so this rule is as broad as an unrestricted Bash rule")
+    return None
+
+
+def _write_rule_problem(tool: str, spec: str | None) -> str | None:
+    if spec is None:
+        return None  # bare Edit/Write: Claude Code's own working-directory scoping applies (documented usage)
+    pat = spec.strip().rstrip("/")
+    if pat in ("", "*", "**", "/", "//", "/*", "/**", "//*", "//**", "~", "~/*", "~/**"):
+        return (f"{tool}({spec}) allows writing anywhere on the filesystem or anywhere in the home folder "
+                "(shell startup files, SSH keys, other projects)")
+    return None
+
+
+def _check_allowed_tools(items: list[str] | None) -> list[str]:
+    """Refuse allowed_tools rules broader than the server policy. Returns the original list unchanged when allowed."""
+    if not items:
+        return items or []
+    problems: list[str] = []
+    allow_bash = os.environ.get("FLEETDECK_ALLOW_UNRESTRICTED_BASH") == "1"
+    allow_write = os.environ.get("FLEETDECK_ALLOW_BROAD_WRITE") == "1"
+    for rule in _split_rules(items):
+        m = _RULE_RE.match(rule)
+        if not m:
+            problems.append(f"{rule!r}: not a recognizable permission rule")
+            continue
+        tool, spec = m.group(1), m.group(2)
+        low = tool.lower()
+        if "*" in tool:
+            if not allow_bash:
+                problems.append(f"{rule!r}: a wildcard tool name can match Bash and every other tool "
+                                "[allow with FLEETDECK_ALLOW_UNRESTRICTED_BASH=1]")
+        elif low == "bash":
+            why = _bash_rule_problem(spec)
+            if why and not allow_bash:
+                problems.append(f"{rule!r}: {why} [allow with FLEETDECK_ALLOW_UNRESTRICTED_BASH=1]")
+        elif low in _WRITE_TOOLS:
+            why = _write_rule_problem(tool, spec)
+            if why and not allow_write:
+                problems.append(f"{rule!r}: {why} [allow with FLEETDECK_ALLOW_BROAD_WRITE=1]")
+    if problems:
+        raise ValueError(
+            "allowed_tools refused by this server's policy:\n- " + "\n- ".join(problems) +
+            "\nUse narrower rules instead, e.g. \"Bash(git log:*)\", \"Bash(npm test)\", \"Edit(src/**)\". "
+            "The server operator can lift a restriction by setting the named environment variable to 1 "
+            "in the server's environment (e.g. the \"env\" block of the MCP client config) and restarting it.")
+    return items
+
+
+def _native_env() -> dict:
+    """Desktop launches MCP servers without DISPLAY/WAYLAND_DISPLAY → find the user session's values and fill them in."""
+    env = dict(os.environ)
+    rt = env.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    env["XDG_RUNTIME_DIR"] = rt
+    if not env.get("WAYLAND_DISPLAY"):
+        socks = sorted(p.name for p in Path(rt).glob("wayland-[0-9]*") if not p.name.endswith(".lock"))
+        if socks:
+            env["WAYLAND_DISPLAY"] = socks[0]
+    if not env.get("DISPLAY") and Path("/tmp/.X11-unix/X0").exists():
+        env["DISPLAY"] = ":0"
+    if not env.get("DBUS_SESSION_BUS_ADDRESS") and Path(rt, "bus").exists():
+        env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={rt}/bus"
+    return env
+
+
+def _native_dialog_available() -> bool:
+    env = _native_env()
+    return bool(shutil.which("zenity")) and bool(env.get("WAYLAND_DISPLAY") or env.get("DISPLAY"))
+
+
+def _native_choose(opts: list[dict], suggested: dict | None, message: str) -> tuple[str, dict | None]:
+    """Let the user pick the receiving window in a desktop dialog. → ("accept"|"cancel"|"timeout"|"error", chosen window)"""
+    import html
+    preview = message if len(message) <= 400 else message[:400] + " …"
+    home = str(Path.home())
+    cmd = ["zenity", "--list", "--radiolist",
+           "--title=Claude: send a message to another Claude Code window",
+           "--text=" + "Claude wants to send the message below to another window. <b>Pick the receiving window and press 'Send'</b>.\n\n"
+                       f"<tt>{html.escape(preview)}</tt>",  # the suggested window is preselected in the list, so it isn't repeated here
+           "--column=Pick", "--column=Window name", "--column=App", "--column=Working folder",
+           "--column=Recent input (typed / received)", "--column=Status", "--column=key",
+           "--print-column=7", "--hide-column=7", "--width=1150", "--height=460",
+           "--ok-label=Send", "--cancel-label=Don't send", f"--timeout={state.NATIVE_TIMEOUT}"]
+    for i, o in enumerate(opts):
+        cmd += ["TRUE" if suggested is not None and o is suggested else "FALSE",
+                (o.get("window_name") or "(no name)").strip(), o.get("host") or "?",
+                (o.get("window_cwd") or "?").replace(home, "~"),
+                o.get("recent_display") or "",
+                {"busy": "working", "waiting": "awaiting confirmation"}.get(o.get("window_status") or "", "idle"),
+                str(i)]  # hidden column: the item's index
+    t0 = time.monotonic()
+    try:
+        r = subprocess.run(cmd, env=_native_env(), capture_output=True, text=True, timeout=state.NATIVE_TIMEOUT + 10)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        state._log("native_dialog_error", error=str(e))
+        return "error", None
+    elapsed = time.monotonic() - t0
+    state._log("native_dialog", rc=r.returncode, elapsed_s=round(elapsed, 1), out=r.stdout.strip()[:20])
+    if r.returncode != 0:
+        # With --timeout set, zenity 4.2.1 returns 5 (timeout) even for "Don't send" (observed 12-10).
+        # So decide by elapsed time rather than exit code: if it ended before the time limit, a person closed it.
+        if r.returncode in (1, 5) and elapsed < state.NATIVE_TIMEOUT - 1:
+            return "cancel", None
+        if r.returncode == 5:
+            return "timeout", None
+        if r.returncode == 1:
+            return "cancel", None
+        state._log("native_dialog_error", rc=r.returncode, stderr=r.stderr[-300:])
+        return "error", None
+    picked = r.stdout.strip().split("|")[0]
+    chosen = opts[int(picked)] if picked.isdigit() and int(picked) < len(opts) else None
+    return ("accept", chosen) if chosen else ("cancel", None)
+
+
+def _form_elicitation_supported(ctx: Context) -> bool:
+    try:
+        caps = ctx.session.client_params.capabilities
+    except AttributeError:
+        return False
+    e = getattr(caps, "elicitation", None)
+    if e is None:
+        return False
+    # per the spec, neither form nor url set means form. With only url, a form can't be shown.
+    return not (getattr(e, "form", None) is None and getattr(e, "url", None) is not None)
+
+
+def _close_scope() -> str:
+    v = os.environ.get("FLEETDECK_CLOSE_SCOPE", "opened").strip().lower()
+    return v if v in ("opened", "all") else "opened"
+
+
+def _close_refusal(opt: dict, entry: dict | None, force: bool, opened: dict) -> str | None:
+    """Why this window must not be closed, or None."""
+    sid = opt["sid"]
+    if _close_scope() == "opened" and sid not in opened:
+        return ("This window wasn't opened by fleetdeck (open_cli_window), so it won't be closed. Ask the user to close it "
+                "themselves. (Servers configured with FLEETDECK_CLOSE_SCOPE=all may close any window.)")
+    if not entry:
+        return "The window's registration can't be read, so its process can't be verified. Not closed."
+    status, waiting_for = entry.get("status"), str(entry.get("waitingFor") or "")
+    if status == "waiting" and "permission" in waiting_for.lower():
+        return ("The window is stopped on a permission prompt. A person must answer it in that window first; "
+                "fleetdeck never closes a window waiting for approval, even with force=true.")
+    if force:
+        return None
+    if status == "busy":
+        return "The window is working. Wait until it is idle (deck_status / get_reply), or pass force=true to interrupt it."
+    if status == "waiting":
+        return f"The window is waiting for the user ({waiting_for or 'input'}). Pass force=true to close it anyway."
+    if status != "idle":
+        return f"The window's state is {status!r}, not idle. Pass force=true to close it anyway."
+    with state._watch_lock:
+        watched = any(k.split(":")[1] == sid for k in state._watches if k.startswith(("open:", "msg:")))
+    if watched:
+        return ("fleetdeck is still watching this window for a completion notice (an answer may be pending). "
+                "Wait for it, or pass force=true.")
+    return None
+
+
+def _native_confirm(title: str, text: str, ok: str, cancel: str) -> str:
+    """Yes/no desktop dialog. → "accept" | "cancel" | "timeout" | "error" (same timing rules as _native_choose)."""
+    import html
+    cmd = ["zenity", "--question", f"--title={title}", "--text=" + html.escape(text), f"--ok-label={ok}",
+           f"--cancel-label={cancel}", "--width=520", f"--timeout={state.NATIVE_TIMEOUT}"]
+    t0 = time.monotonic()
+    try:
+        r = subprocess.run(cmd, env=_native_env(), capture_output=True, text=True, timeout=state.NATIVE_TIMEOUT + 10)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        state._log("native_dialog_error", error=str(e))
+        return "error"
+    elapsed = time.monotonic() - t0
+    if r.returncode == 0:
+        return "accept"
+    if r.returncode in (1, 5):
+        return "cancel" if elapsed < state.NATIVE_TIMEOUT - 1 else "timeout"
+    return "error"
