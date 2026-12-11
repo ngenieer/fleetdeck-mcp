@@ -1,0 +1,1579 @@
+{
+ "tools/list": [
+  {
+   "name": "run_task",
+   "description": "Hand a task to a Claude Code agent and return its final answer (result) when it finishes.\n    Runs in the background with no screen (claude -p) — if the user needs a window to watch and step into, use open_cli_window.\n\n    If it doesn't finish within wait_seconds (max 50), returns status=running and a task_id.\n    Then call get_task(task_id, wait_seconds=50) repeatedly to get the result.\n\n    - cwd: working directory (default ~/Projects, or FLEETDECK_CWD; the home folder if that doesn't exist — the result then has cwd_note). That directory's CLAUDE.md and settings apply.\n    - permission_mode: acceptEdits | auto | manual | dontAsk | plan. If omitted, the user's settings apply.\n      Non-interactive mode can't show approval prompts, so tools that aren't allowed are denied.\n    - allowed_tools: extra tool rules to allow, e.g. [\"Bash(git log:*)\", \"Edit\"]. Unscoped shells such as \"Bash\",\n      \"Bash(*)\" or \"Bash(python:*)\" and filesystem-wide writes such as \"Edit(//**)\" are refused by default.\n    - resume_session_id: pass a previous result's session_id to continue that conversation.\n    - notify: when the server has notifications configured, it pushes a notice when the task ends (default true;\n      false = no notice for this task). The result then has a \"notify\" key.\n    Server policy: cwd must be inside the allowed roots (default: home; symlinks/.. are resolved first), and\n    allowed_tools rules that open an unrestricted shell or write access to the whole filesystem/home are refused.\n    ",
+   "inputSchema": {
+    "properties": {
+     "prompt": {
+      "title": "Prompt",
+      "type": "string"
+     },
+     "cwd": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Cwd"
+     },
+     "permission_mode": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Permission Mode"
+     },
+     "allowed_tools": {
+      "anyOf": [
+       {
+        "items": {
+         "type": "string"
+        },
+        "type": "array"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Allowed Tools"
+     },
+     "resume_session_id": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Resume Session Id"
+     },
+     "model": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Model"
+     },
+     "wait_seconds": {
+      "default": 45,
+      "title": "Wait Seconds",
+      "type": "integer"
+     },
+     "notify": {
+      "default": true,
+      "title": "Notify",
+      "type": "boolean"
+     }
+    },
+    "required": [
+     "prompt"
+    ],
+    "title": "run_taskArguments",
+    "type": "object"
+   }
+  },
+  {
+   "name": "get_task",
+   "description": "Check a task's status and result. Can wait up to wait_seconds (max 50) for it to finish.\n\n    status: running | done | failed | cancelled | unknown\n    ",
+   "inputSchema": {
+    "properties": {
+     "task_id": {
+      "title": "Task Id",
+      "type": "string"
+     },
+     "wait_seconds": {
+      "default": 0,
+      "title": "Wait Seconds",
+      "type": "integer"
+     }
+    },
+    "required": [
+     "task_id"
+    ],
+    "title": "get_taskArguments",
+    "type": "object"
+   }
+  },
+  {
+   "name": "list_tasks",
+   "description": "Recent tasks, newest first. Status only, without result bodies.",
+   "inputSchema": {
+    "properties": {
+     "limit": {
+      "default": 10,
+      "title": "Limit",
+      "type": "integer"
+     }
+    },
+    "title": "list_tasksArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "items": {
+       "additionalProperties": true,
+       "type": "object"
+      },
+      "title": "Result",
+      "type": "array"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "list_tasksOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "cancel_task",
+   "description": "Stop a running task (SIGTERM to its process group).",
+   "inputSchema": {
+    "properties": {
+     "task_id": {
+      "title": "Task Id",
+      "type": "string"
+     }
+    },
+    "required": [
+     "task_id"
+    ],
+    "title": "cancel_taskArguments",
+    "type": "object"
+   }
+  },
+  {
+   "name": "list_cli_sessions",
+   "description": "List this machine's Claude Code CLI sessions (including terminal, IDE, run_task and Desktop Code tab sessions).\n    Windows open right now (open=true) come first, then by most recent activity.\n\n    Separate from Desktop's built-in list_sessions: this tool also sees sessions run in terminals.\n\n    - open_only: only Claude Code windows open right now. Use this when asked about \"the windows I have open\".\n    - cwd_contains: only sessions whose working directory path contains this string (e.g. \"my-project\").\n    - host: which app the window runs in (VS Code, Ptyxis terminal, Claude Desktop, etc.).\n    - open=true means the session's window (process) is alive. window_status is the status Claude Code\n      writes itself (idle, etc.); window_name is the window name.\n    - active_recently=true means the transcript grew within the last 2 minutes.\n    Pass the session_id as cli_session_id to read_cli_session or cli_session_tools, or continue it with run_task(resume_session_id=...).\n    Avoid continuing a session with open=true, though: its transcript would mix with the open window's.\n    ",
+   "inputSchema": {
+    "properties": {
+     "limit": {
+      "default": 10,
+      "title": "Limit",
+      "type": "integer"
+     },
+     "cwd_contains": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Cwd Contains"
+     },
+     "open_only": {
+      "default": false,
+      "title": "Open Only",
+      "type": "boolean"
+     }
+    },
+    "title": "list_cli_sessionsArguments",
+    "type": "object"
+   },
+   "outputSchema": {
+    "properties": {
+     "result": {
+      "items": {
+       "additionalProperties": true,
+       "type": "object"
+      },
+      "title": "Result",
+      "type": "array"
+     }
+    },
+    "required": [
+     "result"
+    ],
+    "title": "list_cli_sessionsOutput",
+    "type": "object"
+   }
+  },
+  {
+   "name": "read_cli_session",
+   "description": "Read the recent flow of a CLI session: user instructions, Claude's answers, tools used (summarized).\n\n    cli_session_id: a session_id from list_cli_sessions. Also accepts local_... IDs from Desktop's built-in tools.\n    (The argument is deliberately not named session_id: Desktop treats an argument with that name specially.)\n\n    - last_n: number of recent items (max 200).\n    - include_tool_output: also include tool output (command results, etc.). Off by default — output may\n      contain secrets such as tokens or .env values, so turn it on only when needed.\n    Subagent internals are left out.\n    ",
+   "inputSchema": {
+    "properties": {
+     "cli_session_id": {
+      "title": "Cli Session Id",
+      "type": "string"
+     },
+     "last_n": {
+      "default": 30,
+      "title": "Last N",
+      "type": "integer"
+     },
+     "include_tool_output": {
+      "default": false,
+      "title": "Include Tool Output",
+      "type": "boolean"
+     },
+     "max_chars_per_item": {
+      "default": 1500,
+      "title": "Max Chars Per Item",
+      "type": "integer"
+     }
+    },
+    "required": [
+     "cli_session_id"
+    ],
+    "title": "read_cli_sessionArguments",
+    "type": "object"
+   }
+  },
+  {
+   "name": "cli_session_tools",
+   "description": "MCP servers and tools connected to that Claude Code session (according to its transcript).\n\n    - mcp_servers: tool count per server (tool names too if include_tool_names=true).\n      Server names are the tool prefixes as-is: claude_ai_* = claude.ai connectors, plugin_* = plugins,\n      anything else = servers registered in ~/.claude.json or a project's .mcp.json.\n    - builtin_tools: Claude Code built-in tools such as Bash and Read.\n    - failed_mcp_servers / pending_mcp_servers: servers that failed to connect or were still connecting.\n    - recorded_at: when this information was last recorded. Connection state may have changed since.\n    cli_session_id: a session_id from list_cli_sessions (local_... is accepted too).\n    ",
+   "inputSchema": {
+    "properties": {
+     "cli_session_id": {
+      "title": "Cli Session Id",
+      "type": "string"
+     },
+     "include_tool_names": {
+      "default": false,
+      "title": "Include Tool Names",
+      "type": "boolean"
+     }
+    },
+    "required": [
+     "cli_session_id"
+    ],
+    "title": "cli_session_toolsArguments",
+    "type": "object"
+   }
+  },
+  {
+   "name": "send_to_session",
+   "description": "Send a message to a Claude Code window that is open right now (terminal, VS Code, Desktop Code tab).\nThe message appears on the receiving window's screen, and that window's Claude handles it within its own permissions\n(it is shown as \"a message sent by another session\", not as something the user typed).\n\n**The user picks the receiving window — you (the model) cannot pick it.**\nCalling this shows the user the list of open windows (window name, app, folder, last instruction typed in it) and the start\nof the message: either a dropdown in the chat (clients that support it) or a desktop confirmation dialog on the user's computer.\nIt is sent only after the user picks a window and presses 'Send'. If sent=false, look at outcome:\ndeclined_by_user (the user declined — don't send again) / no_response (no answer for about 55 seconds — ask the user first).\nchosen_by_user in the result is the window it was actually sent to — report it to the user by that window name.\n\n- message: the content to send (max 4000 characters).\n- target: (optional) session_id of the window to suggest (from list_cli_sessions, 8+ leading characters). It is only preselected.\n- target_label: (usually unnecessary) used only when the server is in client-approval mode. list_cli_sessions' target_label as-is\n  (e.g. \"Explain how Laravel works — VS Code · ~/laravel.io · last instruction “in artisan ...”\").\n  The user recognizes the window by this description (especially the last instruction typed in it).\n- expect_cwd: (optional) refuse before asking if the suggested window's working folder doesn't contain this string (e.g. \"my-project\").\n- Result: chosen_by_user (the window the user picked), changed_from_suggestion (whether they picked a different window than suggested);\n  delivered=true means the same body was confirmed to have actually arrived in the receiving window's transcript.\n- wait_reply_seconds: how long to wait for the receiving window to finish answering (default 40, 0 = don't wait). The receiving\n  window can't answer with SendMessage (the helper session ends after delivery), so the server reads the answer from that\n  window's transcript and returns it as reply.\n  If reply_status=still_working, fetch it later with get_reply(cli_session_id=target_session_id).\n- Delivery: written straight to the receiving window's inbox socket (about 0.2 s, no model involved), confirmed\n  against its transcript; if that isn't possible or isn't confirmed within 5 s, a short helper session\n  (claude -p, haiku by default, messaging tools only, about 4 s) sends it instead. The result's via says which\n  (\"socket\" | \"helper\" | \"socket→helper\") and fallback_reason why. The sender shows as \"fleetdeck\".\n- notify: when the server has notifications configured, it pushes a notice when that window finishes answering\n  (or stops for a confirmation). Default true; false = no notice for this message. The result then has a \"notify\" key.",
+   "inputSchema": {
+    "properties": {
+     "message": {
+      "title": "Message",
+      "type": "string"
+     },
+     "target": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Target"
+     },
+     "target_label": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Target Label"
+     },
+     "expect_cwd": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Expect Cwd"
+     },
+     "wait_seconds": {
+      "default": 45,
+      "title": "Wait Seconds",
+      "type": "integer"
+     },
+     "wait_reply_seconds": {
+      "default": 40,
+      "title": "Wait Reply Seconds",
+      "type": "integer"
+     },
+     "notify": {
+      "default": true,
+      "title": "Notify",
+      "type": "boolean"
+     }
+    },
+    "required": [
+     "message"
+    ],
+    "title": "send_to_sessionArguments",
+    "type": "object"
+   }
+  },
+  {
+   "name": "get_reply",
+   "description": "Get what a window wrote in answer to the last message sent to it with send_to_session.\n    If the window is still working, waits up to wait_seconds (≤55). reply_status: done / still_working / message_not_found.\n    For a window opened with open_cli_window that hasn't been sent a message yet, returns the answer to its first instruction.\n    - cli_session_id: target_session_id from send_to_session's result, or session_id from open_cli_window (8+ leading characters).",
+   "inputSchema": {
+    "properties": {
+     "cli_session_id": {
+      "title": "Cli Session Id",
+      "type": "string"
+     },
+     "wait_seconds": {
+      "default": 45,
+      "title": "Wait Seconds",
+      "type": "integer"
+     }
+    },
+    "required": [
+     "cli_session_id"
+    ],
+    "title": "get_replyArguments",
+    "type": "object"
+   }
+  },
+  {
+   "name": "close_cli_window",
+   "description": "Close an idle Claude Code window that fleetdeck opened with open_cli_window (a normal shutdown: the conversation is\n    saved and can be resumed with `claude --resume <session_id>`).\n    **Let the user pick the window**: show the windows (deck_status or list_cli_sessions(open_only=true)) and pass the\n    chosen one's session_id as target and its label as target_label, unchanged — the same rules as send_to_session. A\n    person confirms in a dialog before anything is closed.\n    Refused when: the window wasn't opened by fleetdeck (unless the server sets FLEETDECK_CLOSE_SCOPE=all); it is\n    working, waiting for the user, or a fleetdeck completion notice is pending (force=true overrides these); it is waiting\n    on a permission prompt (never closed, even with force).\n    - force: also close a working/waiting window, and if it doesn't end within 10 s of the normal shutdown, end it forcibly.\n    - Result: closed, method, exit_ms, transcript_kept, registry, terminal (+ tmux_window), resume (command).",
+   "inputSchema": {
+    "properties": {
+     "target": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Target"
+     },
+     "target_label": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Target Label"
+     },
+     "force": {
+      "default": false,
+      "title": "Force",
+      "type": "boolean"
+     }
+    },
+    "title": "close_cli_windowArguments",
+    "type": "object"
+   }
+  },
+  {
+   "name": "deck_status",
+   "description": "One overview of every open Claude Code window, plus run_task tasks still running. Read-only and fast; nothing is sent.\n    Windows needing attention come first: waiting_for_approval (stopped on a permission prompt) > waiting_for_user >\n    working (longest-running first) > idle > closed.\n    Per window: window_name, host (terminal app), cwd, state, last_instruction (first line) and who sent it\n    (instruction_from: user / fleetdeck / other_session, with from_session), since_instruction_s, reply_first_line\n    (first line of the latest answer, ≤120 chars; no tool output), remote_control, fleetdeck_watch (a completion notice is pending).\n    - cwd_contains: only windows whose folder contains this text.\n    - include_recent_closed: also list this many recently active sessions that are no longer open (max 20).\n    Follow up with read_cli_session / get_reply (session_id) or send_to_session.",
+   "inputSchema": {
+    "properties": {
+     "cwd_contains": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Cwd Contains"
+     },
+     "include_recent_closed": {
+      "default": 0,
+      "title": "Include Recent Closed",
+      "type": "integer"
+     }
+    },
+    "title": "deck_statusArguments",
+    "type": "object"
+   }
+  },
+  {
+   "name": "suggest_window_setup",
+   "description": "Call before opening a new window with open_cli_window: returns working-folder candidates and a suggested window name.\n    Then show them to the user through a selection UI (in-chat selection modal or multiple-choice question) and get confirmation of\n    the \"working folder\" (pick from folders or type one) and the \"window name\" (suggested_name, editable).\n    If the user already gave both the folder and the name, you may open the window directly without this tool.\n    - prompt: the first instruction for the new window (used to rank folder candidates).\n    - folders: folders named in the first instruction → folders used by recent sessions → git repos under ~/Projects, in that order.\n      Each item's label is the description to show people (folder · recent session name).",
+   "inputSchema": {
+    "properties": {
+     "prompt": {
+      "title": "Prompt",
+      "type": "string"
+     }
+    },
+    "required": [
+     "prompt"
+    ],
+    "title": "suggest_window_setupArguments",
+    "type": "object"
+   }
+  },
+  {
+   "name": "open_cli_window",
+   "description": "Open a new terminal tab (or window) on the user's screen and start interactive Claude Code with a first instruction.\n    Unlike run_task, which runs in the background with no screen and returns only the result, a window opened with this tool\n    stays on the user's screen so the user can watch and step in. Follow up with send_to_session(target=session_id, target_label=…)\n    and get answers with get_reply. The window just opened counts as \"the window you last contacted\", so no selection modal is needed for follow-ups.\n\n    **Before opening, always** call suggest_window_setup and ask the user its two ask_user questions (working folder, window name)\n    through a selection UI. Skip this only if the user already gave both the folder and the name. If they cancel, don't open.\n    - prompt: the first instruction (max 4000 characters). Passed as a single argument, never through a shell.\n    - cwd: working folder — required, the one the user picked (existing folders inside the allowed roots only,\n      default: home). Refused if empty.\n    - name: window name (derived from the first instruction if omitted). ' (2)' is appended if it clashes with an open window.\n    - permission_mode: one of acceptEdits, auto, manual, dontAsk, plan, or omit (the user's usual setting).\n      Modes that skip all permission checks are not accepted.\n    - model: (optional) e.g. sonnet, opus.\n    - placement: \"tab\" (default) = a new tab in the most recently used terminal window (observed 12-10: it attaches to the active\n      Ptyxis window; you can't choose which window). A new window if no terminal window exists. \"window\" = always a new window.\n      Terminals without tabs (kitty, alacritty, foot, xterm) always open a window. With tmux (no display needed — for\n      headless/SSH machines), \"tab\" = a new tmux window in the running server, otherwise a new detached tmux session;\n      the result's attach_command says how to view it.\n    - wait_reply_seconds: how long to wait for the answer to the first instruction after the window opens (default 40, max 50, 0 = don't wait).\n      reply_status is the same as send_to_session's (done / still_working / waiting_for_user). Later, use get_reply(session_id).\n    - notify: when the server has notifications configured, it pushes a notice when the first instruction is answered\n      (or the window stops for a confirmation). Default true; false = no notice. The result then has a \"notify\" key.\n    - remote_control: start the window with Claude Code's Remote Control on (claude --remote-control \"<window name>\"), so the\n      user can follow and drive it from the Claude mobile app's Code tab or claude.ai/code. Default: off, or on when the server\n      sets FLEETDECK_REMOTE_CONTROL=1. Needs a Pro/Max/Ultra/Team/Enterprise login (not an API key); if the account\n      can't use it, the window still opens, just without Remote Control.\n    - Result: session_id and target_label (pass as-is to send_to_session), opened (whether the window registration was confirmed), reply,\n      remote_control (whether it was requested).",
+   "inputSchema": {
+    "properties": {
+     "prompt": {
+      "title": "Prompt",
+      "type": "string"
+     },
+     "cwd": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Cwd"
+     },
+     "name": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Name"
+     },
+     "permission_mode": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Permission Mode"
+     },
+     "model": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Model"
+     },
+     "placement": {
+      "default": "tab",
+      "title": "Placement",
+      "type": "string"
+     },
+     "wait_seconds": {
+      "default": 20,
+      "title": "Wait Seconds",
+      "type": "integer"
+     },
+     "wait_reply_seconds": {
+      "default": 40,
+      "title": "Wait Reply Seconds",
+      "type": "integer"
+     },
+     "notify": {
+      "default": true,
+      "title": "Notify",
+      "type": "boolean"
+     },
+     "remote_control": {
+      "anyOf": [
+       {
+        "type": "boolean"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Remote Control"
+     }
+    },
+    "required": [
+     "prompt"
+    ],
+    "title": "open_cli_windowArguments",
+    "type": "object"
+   }
+  },
+  {
+   "name": "self_check",
+   "description": "Check that the Claude Code internal formats this server relies on still match.\n    status: ok | degraded (partly incomplete) | broken (don't trust that feature's results).\n    If tool results look wrong after a Claude Code update, call this first.",
+   "inputSchema": {
+    "properties": {},
+    "title": "self_checkArguments",
+    "type": "object"
+   }
+  }
+ ],
+ "run_task": {
+  "tool": "run_task",
+  "args": {
+   "prompt": "Say hello",
+   "cwd": "<HOME>/Projects/alpha",
+   "wait_seconds": 20
+  },
+  "isError": false,
+  "content": [
+   {
+    "task_id": "<task-1>",
+    "started_at": "<time>",
+    "cwd": "<HOME>/Projects/alpha",
+    "prompt": "Say hello",
+    "status": "done",
+    "result": "fake answer: Say hello",
+    "session_id": "<uuid-1>",
+    "num_turns": 1,
+    "duration_s": 1,
+    "cost_usd": 0.0012
+   }
+  ],
+  "structured": null
+ },
+ "run_task (slow)": {
+  "tool": "run_task",
+  "args": {
+   "prompt": "SLOW job",
+   "wait_seconds": 0
+  },
+  "isError": false,
+  "content": [
+   {
+    "task_id": "<task-2>",
+    "started_at": "<time>",
+    "cwd": "<HOME>/Projects",
+    "prompt": "SLOW job",
+    "status": "running",
+    "elapsed_s": "<volatile>"
+   }
+  ],
+  "structured": null
+ },
+ "deck_status (task running)": {
+  "tool": "deck_status",
+  "args": {},
+  "isError": false,
+  "content": [
+   {
+    "windows": [
+     {
+      "session_id": "<sid-background>",
+      "window_name": "background window",
+      "host": "xterm",
+      "cwd": "~/Projects/beta",
+      "state": "idle",
+      "waiting_for": null,
+      "last_instruction": "background job",
+      "instruction_from": "user",
+      "from_session": null,
+      "since_instruction_s": "<volatile>",
+      "reply_first_line": "fake reply to: background job",
+      "remote_control": false,
+      "fleetdeck_watch": false
+     }
+    ],
+    "counts": {
+     "idle": 1
+    },
+    "running_tasks": [
+     {
+      "task_id": "<task-2>",
+      "started_at": "<time>",
+      "cwd": "<HOME>/Projects",
+      "prompt": "SLOW job",
+      "fleetdeck_watch": false
+     }
+    ],
+    "needs_attention": [],
+    "elapsed_ms": "<volatile>"
+   }
+  ],
+  "structured": null
+ },
+ "cancel_task": {
+  "tool": "cancel_task",
+  "args": {
+   "task_id": "<task-2>"
+  },
+  "isError": false,
+  "content": [
+   {
+    "task_id": "<task-2>",
+    "started_at": "<time>",
+    "cwd": "<HOME>/Projects",
+    "prompt": "SLOW job",
+    "status": "cancelled"
+   }
+  ],
+  "structured": null
+ },
+ "get_task": {
+  "tool": "get_task",
+  "args": {
+   "task_id": "<task-2>"
+  },
+  "isError": false,
+  "content": [
+   {
+    "task_id": "<task-2>",
+    "started_at": "<time>",
+    "cwd": "<HOME>/Projects",
+    "prompt": "SLOW job",
+    "status": "cancelled"
+   }
+  ],
+  "structured": null
+ },
+ "list_tasks": {
+  "tool": "list_tasks",
+  "args": {},
+  "isError": false,
+  "content": [
+   {
+    "task_id": "<task-2>",
+    "started_at": "<time>",
+    "cwd": "<HOME>/Projects",
+    "prompt": "SLOW job",
+    "status": "cancelled"
+   },
+   {
+    "task_id": "<task-1>",
+    "started_at": "<time>",
+    "cwd": "<HOME>/Projects/alpha",
+    "prompt": "Say hello",
+    "status": "done",
+    "session_id": "<uuid-1>",
+    "num_turns": 1,
+    "duration_s": 1,
+    "cost_usd": 0.0012
+   }
+  ],
+  "structured": {
+   "result": [
+    {
+     "task_id": "<task-2>",
+     "started_at": "<time>",
+     "cwd": "<HOME>/Projects",
+     "prompt": "SLOW job",
+     "status": "cancelled"
+    },
+    {
+     "task_id": "<task-1>",
+     "started_at": "<time>",
+     "cwd": "<HOME>/Projects/alpha",
+     "prompt": "Say hello",
+     "status": "done",
+     "session_id": "<uuid-1>",
+     "num_turns": 1,
+     "duration_s": 1,
+     "cost_usd": 0.0012
+    }
+   ]
+  }
+ },
+ "run_task (refused cwd)": {
+  "tool": "run_task",
+  "args": {
+   "prompt": "x",
+   "cwd": "/"
+  },
+  "isError": true,
+  "content": [
+   "Error executing tool run_task: Working folder / is outside the allowed roots: <HOME>. Tasks and windows may only run inside these folders. To allow other folders, set FLEETDECK_ALLOWED_ROOTS to a list of folders separated by ':' in the server's environment (default: your home folder)."
+  ],
+  "structured": null
+ },
+ "run_task (refused rule)": {
+  "tool": "run_task",
+  "args": {
+   "prompt": "x",
+   "allowed_tools": [
+    "Bash"
+   ]
+  },
+  "isError": true,
+  "content": [
+   "Error executing tool run_task: allowed_tools refused by this server's policy:\n- 'Bash': a Bash rule with no command pattern allows every shell command [allow with FLEETDECK_ALLOW_UNRESTRICTED_BASH=1]\nUse narrower rules instead, e.g. \"Bash(git log:*)\", \"Bash(npm test)\", \"Edit(src/**)\". The server operator can lift a restriction by setting the named environment variable to 1 in the server's environment (e.g. the \"env\" block of the MCP client config) and restarting it."
+  ],
+  "structured": null
+ },
+ "list_cli_sessions": {
+  "tool": "list_cli_sessions",
+  "args": {},
+  "isError": false,
+  "content": [
+   {
+    "session_id": "<sid-background>",
+    "title": null,
+    "cwd": "<HOME>/Projects/beta",
+    "entrypoint": "cli",
+    "last_activity": "<time>",
+    "active_recently": true,
+    "first_prompt": "background job",
+    "last_prompt": "background job",
+    "last_prompt_at": "<time>",
+    "last_received": null,
+    "open": true,
+    "pid": "<volatile>",
+    "host": "xterm",
+    "window_name": "background window",
+    "window_status": "idle",
+    "window_waiting_for": null,
+    "kind": "interactive",
+    "window_cwd": "<HOME>/Projects/beta",
+    "target_label": "background window — xterm · ~/Projects/beta · last instruction “background job”"
+   },
+   {
+    "session_id": "<sid-A>",
+    "title": "Fix alpha test",
+    "cwd": "<HOME>/Projects/alpha",
+    "entrypoint": "cli",
+    "last_activity": "<time>",
+    "active_recently": false,
+    "first_prompt": "Fix the failing test in alpha",
+    "last_prompt": "Fix the failing test in alpha",
+    "last_prompt_at": "<time>",
+    "last_received": {
+     "text": "Status?",
+     "at": "<time>",
+     "from": "other"
+    },
+    "open": false
+   },
+   {
+    "session_id": "<sid-B>",
+    "title": null,
+    "cwd": "<HOME>/Projects/beta",
+    "entrypoint": "sdk-cli",
+    "last_activity": "<time>",
+    "active_recently": false,
+    "first_prompt": "Summarize beta's README",
+    "last_prompt": "Summarize beta's README",
+    "last_prompt_at": "<time>",
+    "last_received": null,
+    "open": false
+   }
+  ],
+  "structured": {
+   "result": [
+    {
+     "session_id": "<sid-background>",
+     "title": null,
+     "cwd": "<HOME>/Projects/beta",
+     "entrypoint": "cli",
+     "last_activity": "<time>",
+     "active_recently": true,
+     "first_prompt": "background job",
+     "last_prompt": "background job",
+     "last_prompt_at": "<time>",
+     "last_received": null,
+     "open": true,
+     "pid": "<volatile>",
+     "host": "xterm",
+     "window_name": "background window",
+     "window_status": "idle",
+     "window_waiting_for": null,
+     "kind": "interactive",
+     "window_cwd": "<HOME>/Projects/beta",
+     "target_label": "background window — xterm · ~/Projects/beta · last instruction “background job”"
+    },
+    {
+     "session_id": "<sid-A>",
+     "title": "Fix alpha test",
+     "cwd": "<HOME>/Projects/alpha",
+     "entrypoint": "cli",
+     "last_activity": "<time>",
+     "active_recently": false,
+     "first_prompt": "Fix the failing test in alpha",
+     "last_prompt": "Fix the failing test in alpha",
+     "last_prompt_at": "<time>",
+     "last_received": {
+      "text": "Status?",
+      "at": "<time>",
+      "from": "other"
+     },
+     "open": false
+    },
+    {
+     "session_id": "<sid-B>",
+     "title": null,
+     "cwd": "<HOME>/Projects/beta",
+     "entrypoint": "sdk-cli",
+     "last_activity": "<time>",
+     "active_recently": false,
+     "first_prompt": "Summarize beta's README",
+     "last_prompt": "Summarize beta's README",
+     "last_prompt_at": "<time>",
+     "last_received": null,
+     "open": false
+    }
+   ]
+  }
+ },
+ "read_cli_session": {
+  "tool": "read_cli_session",
+  "args": {
+   "cli_session_id": "<sid-A>",
+   "include_tool_output": true
+  },
+  "isError": false,
+  "content": [
+   {
+    "session_id": "<sid-A>",
+    "title": "Fix alpha test",
+    "cwd": "<HOME>/Projects/alpha",
+    "entrypoint": "cli",
+    "last_activity": "<time>",
+    "active_recently": false,
+    "first_prompt": "Fix the failing test in alpha",
+    "last_prompt": "Fix the failing test in alpha",
+    "last_prompt_at": "<time>",
+    "last_received": {
+     "text": "Status?",
+     "at": "<time>",
+     "from": "other"
+    },
+    "open": false,
+    "state_hint": "waiting_for_user",
+    "items": [
+     {
+      "t": "<time>",
+      "role": "user",
+      "text": "Fix the failing test in alpha"
+     },
+     {
+      "t": "<time>",
+      "role": "claude",
+      "text": "Looking at the test."
+     },
+     {
+      "t": "<time>",
+      "role": "tool",
+      "text": "Bash: Run tests"
+     },
+     {
+      "t": "<time>",
+      "role": "tool_output",
+      "text": "1 failed"
+     },
+     {
+      "t": "<time>",
+      "role": "claude",
+      "text": "Fixed: the fixture path was wrong."
+     },
+     {
+      "t": "<time>",
+      "role": "peer",
+      "from": "other",
+      "text": "Status?"
+     },
+     {
+      "t": "<time>",
+      "role": "claude",
+      "text": "All green now."
+     }
+    ],
+    "items_total_in_window": 7
+   }
+  ],
+  "structured": null
+ },
+ "read_cli_session (prefix)": {
+  "tool": "read_cli_session",
+  "args": {
+   "cli_session_id": "22222222",
+   "last_n": 1
+  },
+  "isError": false,
+  "content": [
+   {
+    "session_id": "<sid-B>",
+    "title": null,
+    "cwd": "<HOME>/Projects/beta",
+    "entrypoint": "sdk-cli",
+    "last_activity": "<time>",
+    "active_recently": false,
+    "first_prompt": "Summarize beta's README",
+    "last_prompt": "Summarize beta's README",
+    "last_prompt_at": "<time>",
+    "last_received": null,
+    "open": false,
+    "state_hint": "waiting_for_user",
+    "items": [
+     {
+      "t": "<time>",
+      "role": "claude",
+      "text": "Beta is a small CLI."
+     }
+    ],
+    "items_total_in_window": 2
+   }
+  ],
+  "structured": null
+ },
+ "read_cli_session (unknown)": {
+  "tool": "read_cli_session",
+  "args": {
+   "cli_session_id": "deadbeef"
+  },
+  "isError": true,
+  "content": [
+   "Error executing tool read_cli_session: No transcript for session 'deadbeef'. Check list_cli_sessions first."
+  ],
+  "structured": null
+ },
+ "cli_session_tools": {
+  "tool": "cli_session_tools",
+  "args": {
+   "cli_session_id": "<sid-A>",
+   "include_tool_names": true
+  },
+  "isError": false,
+  "content": [
+   {
+    "session_id": "<sid-A>",
+    "title": "Fix alpha test",
+    "cwd": "<HOME>/Projects/alpha",
+    "open": false,
+    "host": null,
+    "recorded_at": "<time>",
+    "mcp_server_count": 2,
+    "mcp_servers": {
+     "github": [
+      "get_issue"
+     ],
+     "slack": [
+      "post",
+      "read"
+     ]
+    },
+    "builtin_tools": [
+     "Bash",
+     "Read",
+     "WebSearch"
+    ],
+    "failed_mcp_servers": [
+     {
+      "name": "broken",
+      "error": "ENOENT"
+     }
+    ],
+    "pending_mcp_servers": [
+     "slow"
+    ]
+   }
+  ],
+  "structured": null
+ },
+ "suggest_window_setup": {
+  "tool": "suggest_window_setup",
+  "args": {
+   "prompt": "work on alpha tests"
+  },
+  "isError": false,
+  "content": [
+   {
+    "next_step": "Now ask the user both ask_user questions below at once through a selection UI (selection modal or multiple-choice question). Don't call open_cli_window before you have the answers. If the user cancels, don't open it.",
+    "ask_user": [
+     {
+      "question": "Pick the working folder for the new window",
+      "options": [
+       "~/Projects/alpha · recent session “Fix alpha test”",
+       "~/Projects/beta",
+       "~/Projects"
+      ],
+      "allow_custom": true,
+      "maps_to": "open_cli_window.cwd (folders[i].path of the chosen item)"
+     },
+     {
+      "question": "Name for the new window",
+      "suggested": "work on alpha tests",
+      "allow_custom": true,
+      "maps_to": "open_cli_window.name"
+     }
+    ],
+    "folders": [
+     {
+      "path": "<HOME>/Projects/alpha",
+      "mentioned": true,
+      "is_git_repo": true,
+      "last_used": "<time>",
+      "recent_session": "Fix alpha test",
+      "label": "~/Projects/alpha · recent session “Fix alpha test”"
+     },
+     {
+      "path": "<HOME>/Projects/beta",
+      "mentioned": false,
+      "is_git_repo": true,
+      "last_used": "<time>",
+      "recent_session": null,
+      "label": "~/Projects/beta"
+     },
+     {
+      "path": "<HOME>/Projects",
+      "mentioned": false,
+      "is_git_repo": false,
+      "label": "~/Projects"
+     }
+    ],
+    "suggested_name": "work on alpha tests",
+    "open_window_names": [
+     "background window"
+    ]
+   }
+  ],
+  "structured": null
+ },
+ "open_cli_window (no cwd)": {
+  "tool": "open_cli_window",
+  "args": {
+   "prompt": "hi"
+  },
+  "isError": true,
+  "content": [
+   "Error executing tool open_cli_window: cwd (working folder) is missing. Call suggest_window_setup, ask the user for the working folder and window name through a selection UI, then call again with the chosen folder as cwd."
+  ],
+  "structured": null
+ },
+ "open_cli_window": {
+  "tool": "open_cli_window",
+  "args": {
+   "prompt": "Check alpha lint\nthen report",
+   "cwd": "<HOME>/Projects/alpha",
+   "name": "snapshot window",
+   "wait_seconds": 20,
+   "wait_reply_seconds": 20
+  },
+  "isError": false,
+  "content": [
+   {
+    "session_id": "<uuid-2>",
+    "window_name": "snapshot window",
+    "cwd": "<HOME>/Projects/alpha",
+    "terminal": "<HOME>/bin/xterm",
+    "opened_as": "window",
+    "permission_mode": "(user's usual setting)",
+    "terminal_adapter": "custom",
+    "remote_control": false,
+    "opened": true,
+    "target_label": "snapshot window — xterm · ~/Projects/alpha · last instruction “Check alpha lint then report”",
+    "host": "xterm",
+    "reply_status": "done",
+    "reply": "fake reply to: Check alpha lint",
+    "message_at": "<time>"
+   }
+  ],
+  "structured": null
+ },
+ "list_cli_sessions (open_only)": {
+  "tool": "list_cli_sessions",
+  "args": {
+   "open_only": true
+  },
+  "isError": false,
+  "content": [
+   {
+    "session_id": "<uuid-2>",
+    "title": null,
+    "cwd": "<HOME>/Projects/alpha",
+    "entrypoint": "cli",
+    "last_activity": "<time>",
+    "active_recently": true,
+    "first_prompt": "Check alpha lint\nthen report",
+    "last_prompt": "Check alpha lint\nthen report",
+    "last_prompt_at": "<time>",
+    "last_received": null,
+    "open": true,
+    "pid": "<volatile>",
+    "host": "xterm",
+    "window_name": "snapshot window",
+    "window_status": "idle",
+    "window_waiting_for": null,
+    "kind": "interactive",
+    "window_cwd": "<HOME>/Projects/alpha",
+    "target_label": "snapshot window — xterm · ~/Projects/alpha · last instruction “Check alpha lint then report”"
+   },
+   {
+    "session_id": "<sid-background>",
+    "title": null,
+    "cwd": "<HOME>/Projects/beta",
+    "entrypoint": "cli",
+    "last_activity": "<time>",
+    "active_recently": true,
+    "first_prompt": "background job",
+    "last_prompt": "background job",
+    "last_prompt_at": "<time>",
+    "last_received": null,
+    "open": true,
+    "pid": "<volatile>",
+    "host": "xterm",
+    "window_name": "background window",
+    "window_status": "idle",
+    "window_waiting_for": null,
+    "kind": "interactive",
+    "window_cwd": "<HOME>/Projects/beta",
+    "target_label": "background window — xterm · ~/Projects/beta · last instruction “background job”"
+   }
+  ],
+  "structured": {
+   "result": [
+    {
+     "session_id": "<uuid-2>",
+     "title": null,
+     "cwd": "<HOME>/Projects/alpha",
+     "entrypoint": "cli",
+     "last_activity": "<time>",
+     "active_recently": true,
+     "first_prompt": "Check alpha lint\nthen report",
+     "last_prompt": "Check alpha lint\nthen report",
+     "last_prompt_at": "<time>",
+     "last_received": null,
+     "open": true,
+     "pid": "<volatile>",
+     "host": "xterm",
+     "window_name": "snapshot window",
+     "window_status": "idle",
+     "window_waiting_for": null,
+     "kind": "interactive",
+     "window_cwd": "<HOME>/Projects/alpha",
+     "target_label": "snapshot window — xterm · ~/Projects/alpha · last instruction “Check alpha lint then report”"
+    },
+    {
+     "session_id": "<sid-background>",
+     "title": null,
+     "cwd": "<HOME>/Projects/beta",
+     "entrypoint": "cli",
+     "last_activity": "<time>",
+     "active_recently": true,
+     "first_prompt": "background job",
+     "last_prompt": "background job",
+     "last_prompt_at": "<time>",
+     "last_received": null,
+     "open": true,
+     "pid": "<volatile>",
+     "host": "xterm",
+     "window_name": "background window",
+     "window_status": "idle",
+     "window_waiting_for": null,
+     "kind": "interactive",
+     "window_cwd": "<HOME>/Projects/beta",
+     "target_label": "background window — xterm · ~/Projects/beta · last instruction “background job”"
+    }
+   ]
+  }
+ },
+ "send_to_session": {
+  "tool": "send_to_session",
+  "args": {
+   "message": "Any lint errors left?",
+   "target": "<uuid-2>",
+   "wait_reply_seconds": 20
+  },
+  "isError": false,
+  "content": [
+   {
+    "target_session_id": "<uuid-2>",
+    "target_window": "snapshot window",
+    "target_host": "xterm",
+    "target_cwd": "<HOME>/Projects/alpha",
+    "target_status_before": "idle",
+    "delivered": true,
+    "helper_task_id": null,
+    "helper_status": "not_used",
+    "helper_result": null,
+    "delivered_at": "<time>",
+    "exact_match": true,
+    "via": "socket",
+    "fallback_reason": null,
+    "msg_id": "<uuid-3>",
+    "confirm_ms": "<volatile>",
+    "reply_status": "done",
+    "reply": "fake reply to peer: Any lint errors left?",
+    "message_at": "<time>",
+    "sent": true,
+    "confirmed": "picked by user",
+    "chosen_by_user": "snapshot window — xterm · ~/Projects/alpha · last instruction “Check alpha lint then report”",
+    "suggested": "snapshot window — xterm · ~/Projects/alpha · last instruction “Check alpha lint then report”",
+    "changed_from_suggestion": false
+   }
+  ],
+  "structured": null
+ },
+ "get_reply": {
+  "tool": "get_reply",
+  "args": {
+   "cli_session_id": "<uuid-2>",
+   "wait_seconds": 10
+  },
+  "isError": false,
+  "content": [
+   {
+    "cli_session_id": "<uuid-2>",
+    "reply_status": "done",
+    "reply": "fake reply to peer: Any lint errors left?",
+    "message_at": "<time>"
+   }
+  ],
+  "structured": null
+ },
+ "deck_status": {
+  "tool": "deck_status",
+  "args": {
+   "include_recent_closed": 2
+  },
+  "isError": false,
+  "content": [
+   {
+    "windows": [
+     {
+      "session_id": "<sid-background>",
+      "window_name": "background window",
+      "host": "xterm",
+      "cwd": "~/Projects/beta",
+      "state": "idle",
+      "waiting_for": null,
+      "last_instruction": "background job",
+      "instruction_from": "user",
+      "from_session": null,
+      "since_instruction_s": "<volatile>",
+      "reply_first_line": "fake reply to: background job",
+      "remote_control": false,
+      "fleetdeck_watch": false
+     },
+     {
+      "session_id": "<uuid-2>",
+      "window_name": "snapshot window",
+      "host": "xterm",
+      "cwd": "~/Projects/alpha",
+      "state": "idle",
+      "waiting_for": null,
+      "last_instruction": "Any lint errors left?",
+      "instruction_from": "fleetdeck",
+      "from_session": null,
+      "since_instruction_s": "<volatile>",
+      "reply_first_line": "fake reply to peer: Any lint errors left?",
+      "remote_control": false,
+      "fleetdeck_watch": false
+     },
+     {
+      "session_id": "<sid-A>",
+      "window_name": null,
+      "host": null,
+      "cwd": "~/Projects/alpha",
+      "state": "closed",
+      "waiting_for": null,
+      "last_instruction": "Status?",
+      "instruction_from": "other_session",
+      "from_session": "other",
+      "since_instruction_s": "<volatile>",
+      "reply_first_line": "All green now.",
+      "remote_control": false,
+      "fleetdeck_watch": false
+     },
+     {
+      "session_id": "<sid-B>",
+      "window_name": null,
+      "host": null,
+      "cwd": "~/Projects/beta",
+      "state": "closed",
+      "waiting_for": null,
+      "last_instruction": "Summarize beta's README",
+      "instruction_from": "user",
+      "from_session": null,
+      "since_instruction_s": "<volatile>",
+      "reply_first_line": "Beta is a small CLI.",
+      "remote_control": false,
+      "fleetdeck_watch": false
+     }
+    ],
+    "counts": {
+     "idle": 2,
+     "closed": 2
+    },
+    "running_tasks": [],
+    "needs_attention": [],
+    "elapsed_ms": "<volatile>"
+   }
+  ],
+  "structured": null
+ },
+ "close_cli_window (not opened by fleetdeck)": {
+  "tool": "close_cli_window",
+  "args": {
+   "target": "<sid-background>",
+   "target_label": "background window — xterm · ~/Projects/beta · last instruction “background job”"
+  },
+  "isError": false,
+  "content": [
+   {
+    "closed": false,
+    "session_id": "<sid-background>",
+    "window_name": "background window",
+    "reason": "This window wasn't opened by fleetdeck (open_cli_window), so it won't be closed. Ask the user to close it themselves. (Servers configured with FLEETDECK_CLOSE_SCOPE=all may close any window.)"
+   }
+  ],
+  "structured": null
+ },
+ "close_cli_window": {
+  "tool": "close_cli_window",
+  "args": {
+   "target": "<uuid-2>",
+   "target_label": "snapshot window — xterm · ~/Projects/alpha · last instruction “Check alpha lint then report”"
+  },
+  "isError": false,
+  "content": [
+   {
+    "closed": true,
+    "session_id": "<uuid-2>",
+    "window_name": "snapshot window",
+    "method": "SIGTERM",
+    "exit_ms": "<volatile>",
+    "transcript_kept": true,
+    "registry": "removed by Claude Code",
+    "terminal": "custom",
+    "terminal_note": "The custom tab/window ran claude directly, so it closes with it (unless the terminal is set to keep tabs open after the process exits).",
+    "resume": "cd <HOME>/Projects/alpha && claude --resume <uuid-2>",
+    "confirmed": "user confirmed in the selection form"
+   }
+  ],
+  "structured": null
+ },
+ "deck_status (after close)": {
+  "tool": "deck_status",
+  "args": {
+   "cwd_contains": "alpha",
+   "include_recent_closed": 1
+  },
+  "isError": false,
+  "content": [
+   {
+    "windows": [
+     {
+      "session_id": "<uuid-2>",
+      "window_name": null,
+      "host": null,
+      "cwd": "~/Projects/alpha",
+      "state": "closed",
+      "waiting_for": null,
+      "last_instruction": "Any lint errors left?",
+      "instruction_from": "fleetdeck",
+      "from_session": null,
+      "since_instruction_s": "<volatile>",
+      "reply_first_line": "fake reply to peer: Any lint errors left?",
+      "remote_control": false,
+      "fleetdeck_watch": false
+     }
+    ],
+    "counts": {
+     "closed": 1
+    },
+    "running_tasks": [],
+    "needs_attention": [],
+    "elapsed_ms": "<volatile>"
+   }
+  ],
+  "structured": null
+ },
+ "self_check": {
+  "tool": "self_check",
+  "args": {},
+  "isError": false,
+  "content": [
+   {
+    "cli_version": "2.1.345",
+    "known_good_version": "2.1.345",
+    "cli_version_changed": false,
+    "claude_binary": true,
+    "claude_binary_path": {
+     "path": "<HOME>/bin/claude",
+     "from": "FLEETDECK_CLAUDE_BIN"
+    },
+    "registry": {
+     "status": "ok",
+     "issues": [],
+     "registry_files": 1,
+     "valid": 1,
+     "interactive_claude_procs": "<volatile>"
+    },
+    "transcripts": {
+     "status": "ok",
+     "sampled": [
+      {
+       "session_id": "<uuid-2>",
+       "status": "ok",
+       "issues": [],
+       "checked": 6
+      },
+      {
+       "session_id": "<sid-background>",
+       "status": "ok",
+       "issues": [],
+       "checked": 3
+      },
+      {
+       "session_id": "<sid-A>",
+       "status": "ok",
+       "issues": [],
+       "checked": 11
+      }
+     ]
+    },
+    "desktop_sessions_dir": false,
+    "default_cwd": {
+     "configured": "<HOME>/Projects",
+     "used": "<HOME>/Projects",
+     "fallback": false
+    },
+    "server_code": {
+     "loaded_at": "<volatile>",
+     "loaded_commit": "<volatile>",
+     "current_commit": "<volatile>",
+     "loaded_file_sha256": "<volatile>",
+     "current_file_sha256": "<volatile>",
+     "up_to_date": true
+    },
+    "config": {
+     "remote_control_default": {
+      "value": false,
+      "from": "default"
+     },
+     "delivery": {
+      "value": "auto",
+      "from": "default"
+     },
+     "confirm": {
+      "value": "auto",
+      "from": "FLEETDECK_CONFIRM"
+     },
+     "allowed_roots": {
+      "value": [
+       "<HOME>"
+      ],
+      "from": "default"
+     },
+     "default_cwd": {
+      "value": "<HOME>/Projects",
+      "from": "default"
+     },
+     "terminal": {
+      "value": "custom",
+      "from": "FLEETDECK_TERMINAL_CMD"
+     },
+     "shell": {
+      "value": "none (claude started directly)",
+      "from": "FLEETDECK_SHELL"
+     },
+     "claude_bin": {
+      "value": "<HOME>/bin/claude",
+      "from": "FLEETDECK_CLAUDE_BIN"
+     },
+     "send_model": {
+      "value": "haiku",
+      "from": "default"
+     },
+     "allow_unrestricted_bash": {
+      "value": false,
+      "from": "default"
+     },
+     "allow_broad_write": {
+      "value": false,
+      "from": "default"
+     },
+     "state_dir": {
+      "value": "<HOME>/.local/state/fleetdeck",
+      "from": "FLEETDECK_STATE"
+     },
+     "notify": {
+      "backends": {
+       "value": [],
+       "from": "default"
+      },
+      "problems": [],
+      "timeout": {
+       "value": 3600,
+       "from": "default"
+      },
+      "max_watches": {
+       "value": 20,
+       "from": "default"
+      },
+      "include_text": {
+       "value": true,
+       "from": "default"
+      },
+      "secrets": {
+       "FLEETDECK_NTFY_TOPIC": "not set",
+       "FLEETDECK_NTFY_TOKEN": "not set",
+       "FLEETDECK_NTFY_URL": "not set",
+       "FLEETDECK_TELEGRAM_TOKEN": "not set",
+       "FLEETDECK_TELEGRAM_CHAT_ID": "not set",
+       "FLEETDECK_WEBHOOK_URL": "not set",
+       "FLEETDECK_WEBHOOK_TOKEN": "not set"
+      }
+     }
+    },
+    "socket_delivery": {
+     "mode": "auto",
+     "known_peer_protocol": 1,
+     "open_windows": 1,
+     "socket_usable": 1,
+     "windows": [
+      {
+       "window_name": "background window",
+       "version": "2.1.345",
+       "peer_protocol": 1,
+       "socket_ok": true
+      }
+     ],
+     "status": "ok"
+    },
+    "state_dir_writable": true,
+    "status": "ok",
+    "effects": {
+     "read_cli_session": "normal",
+     "open_windows": "registry files",
+     "send_to_session": "inbox socket, helper session as fallback"
+    }
+   }
+  ],
+  "structured": null
+ }
+}
