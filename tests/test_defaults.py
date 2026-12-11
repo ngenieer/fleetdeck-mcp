@@ -95,5 +95,17 @@ def test_claude_bin_default_without_env(monkeypatch):
     assert server._claude_bin_source() == (str(HOME / ".local/bin/claude"), "default")
 
 
+def test_server_code_up_to_date():
+    sc = server.self_check()["server_code"]
+    assert sc["up_to_date"] is True and sc["loaded_file_sha256"] == sc["current_file_sha256"] and "note" not in sc
+
+
+def test_server_code_stale(monkeypatch):
+    monkeypatch.setitem(server._LOADED_CODE, "file_sha256", "000000000000")
+    monkeypatch.setitem(server._LOADED_CODE, "commit", "abc1234")
+    sc = server.self_check()["server_code"]
+    assert sc["up_to_date"] is False and "Restart the MCP client" in sc["note"] and sc["loaded_commit"] == "abc1234"
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-q"]))

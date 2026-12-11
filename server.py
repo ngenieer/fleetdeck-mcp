@@ -2516,6 +2516,41 @@ def _start_watch(key: str, source: str, make_events, notify: bool) -> str | None
 KNOWN_GOOD_CLI_VERSION = "2.1.345"  # Claude Code version against which the transcript/registry formats were last verified
 
 
+def _code_fingerprint() -> dict:
+    """sha256 of this server.py as it is on disk now, and the git HEAD of its folder (None outside a git checkout)."""
+    me = Path(__file__).resolve()
+    try:
+        import hashlib
+        sha = hashlib.sha256(me.read_bytes()).hexdigest()[:12]
+    except OSError:
+        sha = None
+    commit = None
+    if (me.parent / ".git").exists():
+        try:
+            r = subprocess.run(["git", "-C", str(me.parent), "rev-parse", "--short", "HEAD"], capture_output=True, text=True,
+                               timeout=5, stdin=subprocess.DEVNULL)
+            commit = r.stdout.strip() or None
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return {"file_sha256": sha, "commit": commit}
+
+
+_LOADED_CODE = {**_code_fingerprint(), "loaded_at": datetime.now().isoformat(timespec="seconds")}
+
+
+def _code_freshness() -> dict:
+    """Whether the code this server process runs is still the code on disk (e.g. after a git pull or merge, the MCP
+    client must restart the server — observed 12-11: a Desktop server kept running pre-merge code for hours)."""
+    now = _code_fingerprint()
+    out = {"loaded_at": _LOADED_CODE["loaded_at"], "loaded_commit": _LOADED_CODE["commit"], "current_commit": now["commit"],
+           "loaded_file_sha256": _LOADED_CODE["file_sha256"], "current_file_sha256": now["file_sha256"],
+           "up_to_date": _LOADED_CODE["file_sha256"] == now["file_sha256"]}
+    if not out["up_to_date"]:
+        out["note"] = ("server.py changed on disk since this server started; it is still running the old code. "
+                       "Restart the MCP client (e.g. quit and reopen Claude Desktop) to load the new code.")
+    return out
+
+
 def _cli_version() -> str | None:
     try:
         name = Path(os.path.realpath(_claude_bin())).name  # native installer: ~/.local/share/claude/versions/<version>
@@ -2554,6 +2589,7 @@ def self_check() -> dict:
     out["transcripts"] = {"status": worst, "sampled": tchecks}
     out["desktop_sessions_dir"] = DESKTOP_SESSIONS_DIR.exists()
     out["default_cwd"] = _default_cwd_info()
+    out["server_code"] = _code_freshness()
     try:
         out["socket_delivery"] = _socket_delivery_check()
     except Exception as e:  # noqa: BLE001 — informational only
