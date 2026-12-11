@@ -19,17 +19,17 @@ for d in ("projects/p", "reg", "state", "home/Projects"):
     (TMP / d).mkdir(parents=True)
 os.environ.update(
     HOME=str(TMP / "home"),
-    CLAUDE_CLI_MCP_CWD=str(TMP / "home/Projects"),
-    CLAUDE_CLI_MCP_PROJECTS_DIR=str(TMP / "projects"),
-    CLAUDE_CLI_MCP_REGISTRY_DIR=str(TMP / "reg"),
-    CLAUDE_CLI_MCP_STATE=str(TMP / "state"),
-    CLAUDE_CLI_MCP_NO_FALLBACK="1",
+    FLEETDECK_CWD=str(TMP / "home/Projects"),
+    FLEETDECK_PROJECTS_DIR=str(TMP / "projects"),
+    FLEETDECK_REGISTRY_DIR=str(TMP / "reg"),
+    FLEETDECK_STATE=str(TMP / "state"),
+    FLEETDECK_NO_FALLBACK="1",
 )
-os.environ.pop("CLAUDE_CLI_MCP_DELIVERY", None)
-os.environ.pop("CLAUDE_CLI_MCP_NOTIFY", None)
+os.environ.pop("FLEETDECK_DELIVERY", None)
+os.environ.pop("FLEETDECK_NOTIFY", None)
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-sys.modules.pop("server", None)  # each test file gets its own server module (paths are read at import)
-import server  # noqa: E402
+sys.modules.pop("fleetdeck_mcp", None)  # each test file gets its own server module (paths are read at import)
+import fleetdeck_mcp as server  # noqa: E402
 
 ENV = dict(os.environ)  # restored by conftest while this file's tests run
 
@@ -72,7 +72,7 @@ def append(rec):
         f.write(json.dumps(rec) + "\n")
 
 
-def peer_record(body, msg_id=None, name="claude-cli-mcp"):
+def peer_record(body, msg_id=None, name="fleetdeck"):
     return {"type": "user", "isMeta": True, "timestamp": now_iso(), "message": {"content": "wrapped"},
             "origin": {"kind": "peer", "from": "unknown", "msg_id": msg_id, "name": name, "body": body}}
 
@@ -107,7 +107,7 @@ def fake_start(prompt, cwd, mode, tools, resume, model, extra=None):
     if helper_drops["on"]:
         return "helper-task"
     body = prompt.split("<body>\n", 1)[1].rsplit("\n</body>", 1)[0]
-    append(peer_record(body, name="claude-cli-mcp-helper"))
+    append(peer_record(body, name="fleetdeck-helper"))
     return "helper-task"
 
 
@@ -130,9 +130,9 @@ def run(mode="deliver", delay=0.0, perm="default", status="idle", env=None, **re
     registry(**reg)
     transcript(perm)
     if env is None:
-        os.environ.pop("CLAUDE_CLI_MCP_DELIVERY", None)
+        os.environ.pop("FLEETDECK_DELIVERY", None)
     else:
-        os.environ["CLAUDE_CLI_MCP_DELIVERY"] = env
+        os.environ["FLEETDECK_DELIVERY"] = env
     return server._deliver(OPT, MSG, 5)
 
 
@@ -157,8 +157,8 @@ def test_wire_format():
     check("one newline-terminated JSON line", line.endswith(b"\n") and line.count(b"\n") == 1)
     check("msgV 1 user message with msg_id and priority next",
           (msg["msgV"], msg["type"], msg["msg_id"], msg["priority"], msg["message"]["role"]) == (1, "user", "id-1", "next", "user"))
-    check("sender is the fixed name claude-cli-mcp, mode prompting",
-          msg["message"]["content"].startswith('<cross-session-message from-name="claude-cli-mcp" from-mode="prompting">\nhello\nworld\n'))
+    check("sender is the fixed name fleetdeck, mode prompting",
+          msg["message"]["content"].startswith('<cross-session-message from-name="fleetdeck" from-mode="prompting">\nhello\nworld\n'))
     check("no auth line, token or reply address", b"auth" not in line and b"token" not in line and "from" not in msg)
     check("non-ASCII text stays intact", json.loads(server._peer_wire_line("한글 ✓", "x"))["message"]["content"].count("한글 ✓") == 1)
     try:
@@ -228,27 +228,27 @@ def test_delivery_paths():
           r["via"] == "helper" and not sock_calls and len(helper_calls) == 1 and "peerProtocol" in r["fallback_reason"])
 
     r = run("deliver", env="helper")
-    check("CLAUDE_CLI_MCP_DELIVERY=helper → helper only", r["via"] == "helper" and not sock_calls and len(helper_calls) == 1
+    check("FLEETDECK_DELIVERY=helper → helper only", r["via"] == "helper" and not sock_calls and len(helper_calls) == 1
           and r["fallback_reason"] is None)
 
     r = run("drop", env="socket")
-    check("CLAUDE_CLI_MCP_DELIVERY=socket, not confirmed → no helper",
+    check("FLEETDECK_DELIVERY=socket, not confirmed → no helper",
           r["via"] == "socket" and not r["delivered"] and not helper_calls)
     try:
         run("deliver", env="socket", peerProtocol=2)
-        check("CLAUDE_CLI_MCP_DELIVERY=socket with no usable socket → refused with the reason", False)
+        check("FLEETDECK_DELIVERY=socket with no usable socket → refused with the reason", False)
     except ValueError as e:
-        check("CLAUDE_CLI_MCP_DELIVERY=socket with no usable socket → refused with the reason",
+        check("FLEETDECK_DELIVERY=socket with no usable socket → refused with the reason",
               "peerProtocol" in str(e) and not helper_calls)
     r = run("deliver", env="bogus")
-    check("an unknown CLAUDE_CLI_MCP_DELIVERY value acts as auto", r["via"] == "socket")
+    check("an unknown FLEETDECK_DELIVERY value acts as auto", r["via"] == "socket")
 
 
 # --- a brand-new window: no transcript until the first message arrives ------------------------------------------
 def test_a_brand_new_window_no_transcript_until_the_first_message_arr():
     sock_calls.clear()
     helper_calls.clear()
-    os.environ.pop("CLAUDE_CLI_MCP_DELIVERY", None)
+    os.environ.pop("FLEETDECK_DELIVERY", None)
     registry()
     F.unlink()
     receiver.update(mode="deliver", delay=0.1)
@@ -263,7 +263,7 @@ def test_a_message_injected_into_a_running_turn_receiver_busy():
     QBODY = "queued while busy" + server.REPLY_NOTE
     append({"type": "attachment", "timestamp": now_iso(), "attachment": {
         "type": "queued_command", "prompt": "<cross-session-message ...>", "commandMode": "prompt",
-        "origin": {"kind": "peer", "from": "unknown", "msg_id": "q-1", "name": "claude-cli-mcp", "body": QBODY}}})
+        "origin": {"kind": "peer", "from": "unknown", "msg_id": "q-1", "name": "fleetdeck", "body": QBODY}}})
     append({"type": "assistant", "timestamp": now_iso(), "message": {"content": [{"type": "text", "text": "PONG-Q"}]}})
     append({"type": "system", "subtype": "turn_duration", "timestamp": now_iso()})
     check("_peer_origin recognizes the queued_command attachment",
@@ -279,7 +279,7 @@ def test_a_message_injected_into_a_running_turn_receiver_busy():
 
 # --- self_check -----------------------------------------------------------------------------------------------
 def test_self_check():
-    os.environ.pop("CLAUDE_CLI_MCP_DELIVERY", None)
+    os.environ.pop("FLEETDECK_DELIVERY", None)
     registry()
     server._open_sessions_registry = lambda: {SID: {"window_name": "test window"}}
     sc = server.self_check()["socket_delivery"]

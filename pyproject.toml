@@ -1,7 +1,7 @@
 [project]
-name = "claude-cli-mcp"
+name = "fleetdeck-mcp"
 version = "0.1.0"
-description = "MCP server that hands tasks to the local Claude Code CLI, reads its sessions, and messages open Claude Code windows"
+description = "fleetdeck — session control for Claude Code (unofficial)"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -15,14 +15,14 @@ dependencies = [
 ]
 
 [project.scripts]
-claude-cli-mcp = "server:main"
+fleetdeck-mcp = "fleetdeck_mcp:main"
 
 [build-system]
 requires = ["hatchling>=1.27"]  # PEP 639 license / license-files
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-only-include = ["server.py"]
+only-include = ["fleetdeck_mcp.py"]
 
 [dependency-groups]
 dev = [
@@ -40,4 +40,4 @@ select = ["E4", "E7", "E9", "F", "W", "I", "B"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = ["live: needs a real Claude Code login and a terminal; opt in with CLAUDE_CLI_MCP_LIVE_TESTS=1 (never run in CI)"]
+markers = ["live: needs a real Claude Code login and a terminal; opt in with FLEETDECK_LIVE_TESTS=1 (never run in CI)"]

@@ -2,7 +2,7 @@
 
     .venv/bin/python tests/test_format_guard.py
 
-Does not start a helper session (claude -p) (the fallback path is disabled with CLAUDE_CLI_MCP_NO_FALLBACK).
+Does not start a helper session (claude -p) (the fallback path is disabled with FLEETDECK_NO_FALLBACK).
 """
 import json
 import os
@@ -15,14 +15,14 @@ TMP = Path(tempfile.mkdtemp(prefix="ccm-test-"))
 (TMP / "reg_bad").mkdir()
 (TMP / "state").mkdir()
 os.environ.update(
-    CLAUDE_CLI_MCP_PROJECTS_DIR=str(TMP / "projects"),
-    CLAUDE_CLI_MCP_REGISTRY_DIR=str(TMP / "reg_bad"),
-    CLAUDE_CLI_MCP_STATE=str(TMP / "state"),
-    CLAUDE_CLI_MCP_NO_FALLBACK="1",
+    FLEETDECK_PROJECTS_DIR=str(TMP / "projects"),
+    FLEETDECK_REGISTRY_DIR=str(TMP / "reg_bad"),
+    FLEETDECK_STATE=str(TMP / "state"),
+    FLEETDECK_NO_FALLBACK="1",
 )
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-sys.modules.pop("server", None)  # each test file gets its own server module (paths are read at import)
-import server  # noqa: E402
+sys.modules.pop("fleetdeck_mcp", None)  # each test file gets its own server module (paths are read at import)
+import fleetdeck_mcp as server  # noqa: E402
 
 ENV = dict(os.environ)  # restored by conftest while this file's tests run
 

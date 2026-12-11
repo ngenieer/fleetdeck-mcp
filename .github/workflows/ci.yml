@@ -21,5 +21,5 @@ jobs:
       - name: Lint
         run: uv run ruff check .
       - name: Test
-        # live tests need a Claude Code login and a terminal; they are skipped unless CLAUDE_CLI_MCP_LIVE_TESTS=1
+        # live tests need a Claude Code login and a terminal; they are skipped unless FLEETDECK_LIVE_TESTS=1
         run: uv run pytest -m "not live"

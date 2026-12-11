@@ -1,4 +1,4 @@
-"""Default working folder (falls back to home when ~/Projects / CLAUDE_CLI_MCP_CWD is missing).
+"""Default working folder (falls back to home when ~/Projects / FLEETDECK_CWD is missing).
 
     uv run pytest tests/test_defaults.py
 """
@@ -12,14 +12,14 @@ import pytest
 TMP = Path(tempfile.mkdtemp(prefix="ccm-defaults-")).resolve()
 for d in ("projects/p", "reg", "state", "home"):
     (TMP / d).mkdir(parents=True)
-os.environ.update(HOME=str(TMP / "home"), CLAUDE_CLI_MCP_PROJECTS_DIR=str(TMP / "projects"),
-                  CLAUDE_CLI_MCP_REGISTRY_DIR=str(TMP / "reg"), CLAUDE_CLI_MCP_STATE=str(TMP / "state"),
-                  CLAUDE_CLI_MCP_NO_FALLBACK="1")
-for k in ("CLAUDE_CLI_MCP_CWD", "CLAUDE_CLI_MCP_ALLOWED_ROOTS", "CLAUDE_CLI_MCP_CLAUDE_BIN", "CLAUDE_CLI_MCP_NOTIFY"):
+os.environ.update(HOME=str(TMP / "home"), FLEETDECK_PROJECTS_DIR=str(TMP / "projects"),
+                  FLEETDECK_REGISTRY_DIR=str(TMP / "reg"), FLEETDECK_STATE=str(TMP / "state"),
+                  FLEETDECK_NO_FALLBACK="1")
+for k in ("FLEETDECK_CWD", "FLEETDECK_ALLOWED_ROOTS", "FLEETDECK_CLAUDE_BIN", "FLEETDECK_NOTIFY"):
     os.environ.pop(k, None)
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-sys.modules.pop("server", None)
-import server  # noqa: E402
+sys.modules.pop("fleetdeck_mcp", None)
+import fleetdeck_mcp as server  # noqa: E402
 
 ENV = dict(os.environ)
 HOME = TMP / "home"
@@ -70,11 +70,11 @@ def test_claude_bin_env(monkeypatch, tmp_path):
     fake = tmp_path / "my-claude"
     fake.write_text("#!/bin/sh\necho '9.8.7 (Claude Code)'\n")
     fake.chmod(0o755)
-    monkeypatch.setenv("CLAUDE_CLI_MCP_CLAUDE_BIN", str(fake))
+    monkeypatch.setenv("FLEETDECK_CLAUDE_BIN", str(fake))
     assert server._claude_bin() == str(fake)
     assert server._cli_version() == "9.8.7"  # not a versions/<x.y.z> path → asks the binary
     sc = server.self_check()
-    assert sc["claude_binary"] is True and sc["claude_binary_path"] == {"path": str(fake), "from": "CLAUDE_CLI_MCP_CLAUDE_BIN"}
+    assert sc["claude_binary"] is True and sc["claude_binary_path"] == {"path": str(fake), "from": "FLEETDECK_CLAUDE_BIN"}
     argv = []
     monkeypatch.setattr(server.subprocess, "Popen", lambda a, **kw: argv.append(a) or (_ for _ in ()).throw(OSError("stop")))
     with pytest.raises(OSError):
@@ -83,14 +83,14 @@ def test_claude_bin_env(monkeypatch, tmp_path):
 
 
 def test_claude_bin_env_missing_file(monkeypatch):
-    monkeypatch.setenv("CLAUDE_CLI_MCP_CLAUDE_BIN", "~/nope/claude")
+    monkeypatch.setenv("FLEETDECK_CLAUDE_BIN", "~/nope/claude")
     assert server._claude_bin() == str(HOME / "nope/claude")
     sc = server.self_check()
     assert sc["claude_binary"] is False and sc["status"] != "ok"
 
 
 def test_claude_bin_default_without_env(monkeypatch):
-    monkeypatch.delenv("CLAUDE_CLI_MCP_CLAUDE_BIN", raising=False)
+    monkeypatch.delenv("FLEETDECK_CLAUDE_BIN", raising=False)
     monkeypatch.setattr(server.shutil, "which", lambda b: None)
     assert server._claude_bin_source() == (str(HOME / ".local/bin/claude"), "default")
 
@@ -105,6 +105,42 @@ def test_server_code_stale(monkeypatch):
     monkeypatch.setitem(server._LOADED_CODE, "commit", "abc1234")
     sc = server.self_check()["server_code"]
     assert sc["up_to_date"] is False and "Restart the MCP client" in sc["note"] and sc["loaded_commit"] == "abc1234"
+
+
+def test_legacy_env_names():
+    old = "CLAUDE_" "CLI_MCP_"
+    env = {old + "CWD": "/a", old + "CONFIRM": "auto", "FLEETDECK_CONFIRM": "client-approval", "OTHER": "x"}
+    r = server._apply_legacy_env(env)
+    assert env["FLEETDECK_CWD"] == "/a"  # copied to the new name
+    assert env["FLEETDECK_CONFIRM"] == "client-approval"  # the new name wins
+    assert r == {"used": [old + "CWD"], "ignored": [old + "CONFIRM"]}
+
+
+def test_legacy_env_warning_in_self_check(monkeypatch):
+    monkeypatch.setattr(server, "_LEGACY_ENV", {"used": ["CLAUDE_" "CLI_MCP_CONFIRM"], "ignored": []})
+    w = server.self_check()["legacy_env_warning"]
+    assert w["used"] == ["CLAUDE_" "CLI_MCP_CONFIRM"] and "FLEETDECK_" in w["note"]
+    monkeypatch.setattr(server, "_LEGACY_ENV", {"used": [], "ignored": []})
+    assert "legacy_env_warning" not in server.self_check()
+
+
+def test_state_dir_keeps_pre_rename_folder():
+    state = HOME / ".local/state"
+    assert server._default_state_root() == state / "fleetdeck"
+    (state / "claude-cli-mcp").mkdir(parents=True)
+    assert server._default_state_root() == state / "claude-cli-mcp"  # only the old one exists → keep using it
+    (state / "fleetdeck").mkdir()
+    assert server._default_state_root() == state / "fleetdeck"
+    (state / "fleetdeck").rmdir()
+    (state / "claude-cli-mcp").rmdir()
+
+
+def test_compat_shim_exports_main():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("shim", Path(__file__).resolve().parents[1] / "server.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert mod.main.__module__ == "fleetdeck_mcp" and mod.main.__code__.co_filename == server.main.__code__.co_filename
 
 
 if __name__ == "__main__":

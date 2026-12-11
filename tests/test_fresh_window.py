@@ -18,15 +18,15 @@ import pytest
 TMP = Path(tempfile.mkdtemp(prefix="ccm-fresh-")).resolve()
 for d in ("projects/p", "reg", "state", "home/Projects"):
     (TMP / d).mkdir(parents=True)
-os.environ.update(HOME=str(TMP / "home"), CLAUDE_CLI_MCP_CWD=str(TMP / "home/Projects"),
-                  CLAUDE_CLI_MCP_ALLOWED_ROOTS=str(TMP), CLAUDE_CLI_MCP_PROJECTS_DIR=str(TMP / "projects"),
-                  CLAUDE_CLI_MCP_REGISTRY_DIR=str(TMP / "reg"), CLAUDE_CLI_MCP_STATE=str(TMP / "state"),
-                  CLAUDE_CLI_MCP_NO_FALLBACK="1")
-for k in ("CLAUDE_CLI_MCP_TERMINAL", "CLAUDE_CLI_MCP_TERMINAL_CMD", "CLAUDE_CLI_MCP_REMOTE_CONTROL", "CLAUDE_CLI_MCP_NOTIFY"):
+os.environ.update(HOME=str(TMP / "home"), FLEETDECK_CWD=str(TMP / "home/Projects"),
+                  FLEETDECK_ALLOWED_ROOTS=str(TMP), FLEETDECK_PROJECTS_DIR=str(TMP / "projects"),
+                  FLEETDECK_REGISTRY_DIR=str(TMP / "reg"), FLEETDECK_STATE=str(TMP / "state"),
+                  FLEETDECK_NO_FALLBACK="1")
+for k in ("FLEETDECK_TERMINAL", "FLEETDECK_TERMINAL_CMD", "FLEETDECK_REMOTE_CONTROL", "FLEETDECK_NOTIFY"):
     os.environ.pop(k, None)
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-sys.modules.pop("server", None)
-import server  # noqa: E402
+sys.modules.pop("fleetdeck_mcp", None)
+import fleetdeck_mcp as server  # noqa: E402
 
 ENV = dict(os.environ)
 OPEN: set[str] = set()  # session IDs the fake registry reports as open

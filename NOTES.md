@@ -74,6 +74,10 @@ Re-examined against the official cross-session messaging page (code.claude.com/d
 - `bypassPermissions` receiver: not tested. Starting such a session shows the "Bypass Permissions mode" acceptance dialog, and accepting it would be remembered in the user's Claude Code config — left for the owner to decide. The hold behavior is still from the docs only.
 - A new window registers before it writes its transcript; waiting for the first answer must wait for the file (fixed in `_wait_reply`).
 
+## 12-11 — Renamed to fleetdeck
+
+A name starting with `claude-` could be mistaken for an official Anthropic tool or the Claude app's Code tab / Remote Control. Checked before choosing: `switchboard-mcp`, `mcp-switchboard` and `switchboard` are taken on PyPI and a near-identical GitHub project exists; `fleetdeck-mcp` was free on PyPI with no related project. Package and command `fleetdeck-mcp`, module `fleetdeck_mcp.py` (a top-level module named `server` would clash with other packages once installed), MCP server name and message sender `fleetdeck`, environment variables `FLEETDECK_*`. Kept for now: a `server.py` shim, `CLAUDE_CLI_MCP_*` names, the old state folder. The notes above keep the old names as they were written.
+
 ## Translation note
 
 The repo was translated from Korean to English. The delivery note appended to messages changed language; the old Korean note is kept in `server.py` as `_LEGACY_REPLY_NOTES` only so it is still stripped from `last_received` for messages already in existing transcripts.

@@ -1,8 +1,8 @@
 """Live tests: open a real window with the real Claude Code and terminal, then message it through the inbox socket.
-Skipped unless CLAUDE_CLI_MCP_LIVE_TESTS=1 (never in CI). They cost a few haiku turns and open a window on your screen
+Skipped unless FLEETDECK_LIVE_TESTS=1 (never in CI). They cost a few haiku turns and open a window on your screen
 (or a tmux window), which is closed at the end. Messages go only to the window these tests opened.
 
-    CLAUDE_CLI_MCP_LIVE_TESTS=1 uv run pytest -m live
+    FLEETDECK_LIVE_TESTS=1 uv run pytest -m live
 """
 import os
 import shutil
@@ -14,14 +14,14 @@ import pytest
 
 pytestmark = [
     pytest.mark.live,
-    pytest.mark.skipif(os.environ.get("CLAUDE_CLI_MCP_LIVE_TESTS") != "1", reason="set CLAUDE_CLI_MCP_LIVE_TESTS=1 to run live tests"),
+    pytest.mark.skipif(os.environ.get("FLEETDECK_LIVE_TESTS") != "1", reason="set FLEETDECK_LIVE_TESTS=1 to run live tests"),
     pytest.mark.skipif(not shutil.which("claude"), reason="claude is not installed"),
 ]
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-sys.modules.pop("server", None)
-import server  # noqa: E402
+sys.modules.pop("fleetdeck_mcp", None)
+import fleetdeck_mcp as server  # noqa: E402
 
 ENV = dict(os.environ)
 
@@ -50,7 +50,7 @@ def test_open_window_answers(window):
 
 def test_socket_delivery_to_own_window(window):
     if server._delivery_mode() == "helper":
-        pytest.skip("CLAUDE_CLI_MCP_DELIVERY=helper")
+        pytest.skip("FLEETDECK_DELIVERY=helper")
     opt = next(o for o in server._window_options() if o["sid"] == window["session_id"])
     msg = "Reply with exactly one word: PONG-2"
     t0 = time.time()

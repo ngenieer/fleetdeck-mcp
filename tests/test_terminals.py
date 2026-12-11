@@ -9,13 +9,13 @@ import tempfile
 from pathlib import Path
 
 TMP = Path(tempfile.mkdtemp(prefix="ccm-term-")).resolve()
-os.environ.update(CLAUDE_CLI_MCP_ALLOWED_ROOTS=str(TMP), CLAUDE_CLI_MCP_STATE=str(TMP / "state"), CLAUDE_CLI_MCP_PROJECTS_DIR=str(TMP / "p"),
-                  CLAUDE_CLI_MCP_REGISTRY_DIR=str(TMP / "r"), CLAUDE_CLI_MCP_NO_FALLBACK="1")
-for k in ("CLAUDE_CLI_MCP_TERMINAL", "CLAUDE_CLI_MCP_TERMINAL_CMD", "CLAUDE_CLI_MCP_SHELL"):
+os.environ.update(FLEETDECK_ALLOWED_ROOTS=str(TMP), FLEETDECK_STATE=str(TMP / "state"), FLEETDECK_PROJECTS_DIR=str(TMP / "p"),
+                  FLEETDECK_REGISTRY_DIR=str(TMP / "r"), FLEETDECK_NO_FALLBACK="1")
+for k in ("FLEETDECK_TERMINAL", "FLEETDECK_TERMINAL_CMD", "FLEETDECK_SHELL"):
     os.environ.pop(k, None)
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-sys.modules.pop("server", None)  # each test file gets its own server module (paths are read at import)
-import server  # noqa: E402
+sys.modules.pop("fleetdeck_mcp", None)  # each test file gets its own server module (paths are read at import)
+import fleetdeck_mcp as server  # noqa: E402
 
 ENV = dict(os.environ)  # restored by conftest while this file's tests run
 
@@ -41,14 +41,14 @@ WD, TITLE = "/home/u/my project", "my window; $(x)"
 def test_login_shell_wrapper():
     w = server._shell_wrap(CMD, {"SHELL": "/bin/bash"})
     check("bash: -lic with \"$@\", command kept as separate arguments",
-          w[:4] == ["/bin/bash", "-lic", 'exec "$@"', "claude-cli-mcp"] and w[4:] == CMD)
+          w[:4] == ["/bin/bash", "-lic", 'exec "$@"', "fleetdeck"] and w[4:] == CMD)
     check("zsh works the same way", server._shell_wrap(CMD, {"SHELL": "/usr/bin/zsh"})[:3] == ["/usr/bin/zsh", "-lic", 'exec "$@"'])
     check("fish passes arguments through $argv", server._shell_wrap(CMD, {"SHELL": "/usr/bin/fish"})[:4] == ["/usr/bin/fish", "-l", "-c", "exec $argv"])
     check("sh/dash: login, no -i", server._shell_wrap(CMD, {"SHELL": "/bin/dash"})[:3] == ["/bin/dash", "-lc", 'exec "$@"'])
     check("csh/tcsh/nu fall back to bash", Path(server._shell_wrap(CMD, {"SHELL": "/bin/tcsh"})[0]).name == "bash")
-    check("CLAUDE_CLI_MCP_SHELL overrides $SHELL",
-          server._shell_wrap(CMD, {"SHELL": "/bin/bash", "CLAUDE_CLI_MCP_SHELL": "/usr/bin/zsh"})[0] == "/usr/bin/zsh")
-    check("CLAUDE_CLI_MCP_SHELL=none runs the command directly", server._shell_wrap(CMD, {"CLAUDE_CLI_MCP_SHELL": "none"}) == CMD)
+    check("FLEETDECK_SHELL overrides $SHELL",
+          server._shell_wrap(CMD, {"SHELL": "/bin/bash", "FLEETDECK_SHELL": "/usr/bin/zsh"})[0] == "/usr/bin/zsh")
+    check("FLEETDECK_SHELL=none runs the command directly", server._shell_wrap(CMD, {"FLEETDECK_SHELL": "none"}) == CMD)
     check("no $SHELL → bash", server._shell_wrap(CMD, {})[0] == "bash")
 
 
@@ -120,15 +120,15 @@ def test_choosing_the_adapter():
     installed.clear()
     check("nothing installed, headless → refused, mentions tmux", raises(lambda: server._pick_terminal(HEADLESS), contains="tmux"))
     installed.add("kitty")
-    os.environ["CLAUDE_CLI_MCP_TERMINAL"] = "kitty"
-    check("CLAUDE_CLI_MCP_TERMINAL picks an adapter", server._pick_terminal(GUI) == "kitty")
-    os.environ["CLAUDE_CLI_MCP_TERMINAL"] = "konsole"
-    check("CLAUDE_CLI_MCP_TERMINAL not installed → refused", raises(lambda: server._pick_terminal(GUI), contains="not installed"))
-    os.environ["CLAUDE_CLI_MCP_TERMINAL"] = "cmd.exe"
-    check("CLAUDE_CLI_MCP_TERMINAL unknown → refused", raises(lambda: server._pick_terminal(GUI), contains="not a known terminal"))
-    os.environ["CLAUDE_CLI_MCP_TERMINAL_CMD"] = "kitty -- {cmd}"
-    check("CLAUDE_CLI_MCP_TERMINAL_CMD wins → custom", server._pick_terminal(GUI) == "custom")
-    del os.environ["CLAUDE_CLI_MCP_TERMINAL"], os.environ["CLAUDE_CLI_MCP_TERMINAL_CMD"]
+    os.environ["FLEETDECK_TERMINAL"] = "kitty"
+    check("FLEETDECK_TERMINAL picks an adapter", server._pick_terminal(GUI) == "kitty")
+    os.environ["FLEETDECK_TERMINAL"] = "konsole"
+    check("FLEETDECK_TERMINAL not installed → refused", raises(lambda: server._pick_terminal(GUI), contains="not installed"))
+    os.environ["FLEETDECK_TERMINAL"] = "cmd.exe"
+    check("FLEETDECK_TERMINAL unknown → refused", raises(lambda: server._pick_terminal(GUI), contains="not a known terminal"))
+    os.environ["FLEETDECK_TERMINAL_CMD"] = "kitty -- {cmd}"
+    check("FLEETDECK_TERMINAL_CMD wins → custom", server._pick_terminal(GUI) == "custom")
+    del os.environ["FLEETDECK_TERMINAL"], os.environ["FLEETDECK_TERMINAL_CMD"]
     server.shutil.which = real_which
 
     check("tmux and foot hosts are recognized", server._HOST_NAMES.get("tmux: server") == "tmux" and server._HOST_NAMES.get("foot") == "foot")
@@ -136,15 +136,15 @@ def test_choosing_the_adapter():
 
 # --- Remote Control ----------------------------------------------------------------------------------------------------
 def test_remote_control():
-    os.environ.pop("CLAUDE_CLI_MCP_REMOTE_CONTROL", None)
+    os.environ.pop("FLEETDECK_REMOTE_CONTROL", None)
     check("remote control off by default", server._remote_control_wanted(None) is False)
-    os.environ["CLAUDE_CLI_MCP_REMOTE_CONTROL"] = "1"
-    check("CLAUDE_CLI_MCP_REMOTE_CONTROL=1 turns it on by default", server._remote_control_wanted(None) is True)
+    os.environ["FLEETDECK_REMOTE_CONTROL"] = "1"
+    check("FLEETDECK_REMOTE_CONTROL=1 turns it on by default", server._remote_control_wanted(None) is True)
     check("explicit remote_control=False wins over the env default", server._remote_control_wanted(False) is False)
-    os.environ["CLAUDE_CLI_MCP_REMOTE_CONTROL"] = "yes"
+    os.environ["FLEETDECK_REMOTE_CONTROL"] = "yes"
     check("only exactly 1 enables it", server._remote_control_wanted(None) is False)
     check("explicit remote_control=True", server._remote_control_wanted(True) is True)
-    del os.environ["CLAUDE_CLI_MCP_REMOTE_CONTROL"]
+    del os.environ["FLEETDECK_REMOTE_CONTROL"]
 
     # open_cli_window end to end with the launch stubbed: argv carries --remote-control=<name> before "--", result keys
     launched = []

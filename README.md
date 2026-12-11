@@ -1,4 +1,6 @@
-# claude-cli-mcp
+# fleetdeck
+
+**fleetdeck — session control for Claude Code (unofficial).** Formerly `claude-cli-mcp`.
 
 An MCP server that lets an MCP client such as Claude Desktop hand work to Claude Code on the same machine and **get the final answer back**.
 Under the hood it runs `claude -p <prompt> --output-format json` (it uses your Claude Code CLI login, e.g. a Max subscription — no API key).
@@ -7,6 +9,21 @@ It can also read Claude Code session transcripts, send messages to Claude Code w
 
 > **Unofficial.** This is an independent community tool, not made, endorsed or supported by Anthropic. It relies on Claude Code's **private, undocumented internals** — session files, the transcript format and the inbox socket message format — so a Claude Code update can break it at any time.
 > "Claude" and "Claude Code" are trademarks of Anthropic, PBC.
+
+**What it is.** fleetdeck is not a hub where agents talk among themselves. It lets *one* conversation outside Claude Code — a regular chat in Claude Desktop, or any other MCP client — direct several local Claude Code sessions. Nothing is installed in the receiving sessions: messages go through the session-to-session inbox socket that Claude Code already has built in.
+
+### How this differs from the Code tab and Remote Control
+
+The Claude app's Code tab and Remote Control let you step *into* one Claude Code session and drive it directly, from your phone or the web. fleetdeck works from the other side: from a single conversation it looks across your local sessions, hands out work and collects the results. The two work well together — e.g. open a window with fleetdeck using `remote_control=true`, then follow that window on your phone.
+
+| | Code tab / Remote Control (official) | fleetdeck |
+|---|---|---|
+| Where you work | Inside one session, from the app or web | In one conversation (regular chat or another MCP client) that calls tools |
+| Sessions at a time | The one you opened | Many: list open windows, read any transcript, message any window |
+| Starting work | You type in the session | `open_cli_window` (a new visible terminal window), `run_task` (headless, in the background) |
+| Results | You read them in the session | Collected back into the calling conversation (`get_reply`, `get_task`), plus optional completion notifications |
+| Install in sessions | — | Nothing (uses Claude Code's built-in inbox socket) |
+| Support | Anthropic | Community, unofficial; relies on private formats |
 
 > **Heads-up:** several features read Claude Code's *internal*, undocumented files (session transcripts and the window registry). A Claude Code update can change them. The server detects this and degrades loudly instead of returning wrong results — see [When the formats break](#when-the-formats-break).
 
@@ -31,32 +48,32 @@ Design history and field observations are in [NOTES.md](NOTES.md).
 
 ## How it behaves
 
-- **Tasks survive restarts.** Tasks run as detached processes and results are written to `~/.local/state/claude-cli-mcp/tasks/<id>/`, so `get_task` still works after a client timeout or server restart.
+- **Tasks survive restarts.** Tasks run as detached processes and results are written to `~/.local/state/fleetdeck/tasks/<id>/`, so `get_task` still works after a client timeout or server restart.
 - **Permissions.** `run_task` is non-interactive, so there are no approval prompts: tools that aren't allowed are denied. Open them up with `permission_mode` and `allowed_tools`, within the server's [security policy](#security-policy). `bypassPermissions` is deliberately blocked (also in `open_cli_window`).
 - **Cost.** `cost_usd` is the CLI's API-equivalent figure. On a Max subscription it counts against usage limits rather than being billed.
 - **Session IDs.** Tool arguments are named `cli_session_id` (not `session_id`) because Claude Desktop treats an argument named `session_id` specially. `read_cli_session` also accepts Desktop's `local_<uuid>` IDs and UUID prefixes of 8+ characters.
 - **Read-only access to Claude Code data.** Sessions are read from `~/.claude/projects/*/<session_id>.jsonl`; nothing is written there. Subagent internals are skipped. Tool output is excluded by default because it may contain secrets.
 - **Open-window detection** reads `~/.claude/sessions/<pid>.json` (written by running Claude Code) and treats a window as open only if `/proc/<pid>/stat`'s start time matches `procStart` (filters out stale entries and pid reuse). This is Linux-specific.
 - **Continuing a terminal session from Desktop:** `run_task(resume_session_id=<id>)`. If that session is still open in a terminal, both would append to the same transcript — only do this after the terminal side has stopped.
-- **Logging.** Every tool call (name, raw arguments, errors) is logged to stderr before argument validation, as well as the client's name and capabilities on the first call. Claude Desktop keeps this in `~/.config/Claude/logs/mcp-server-claude-cli.log`.
-- **Default working directory** is `~/Projects` (change with `CLAUDE_CLI_MCP_CWD`).
+- **Logging.** Every tool call (name, raw arguments, errors) is logged to stderr before argument validation, as well as the client's name and capabilities on the first call. Claude Desktop keeps this in `~/.config/Claude/logs/mcp-server-fleetdeck.log` (named after the server's key in the Desktop config).
+- **Default working directory** is `~/Projects` (change with `FLEETDECK_CWD`).
 
 ## Security policy
 
 Whoever can call this server's tools can make Claude Code act on this machine, so the server limits what a client may ask for. These checks run before anything is started; a refusal explains what was blocked, why, and which environment variable lifts it.
 
-**Working folders** (`run_task`'s `cwd`, including the default, and `open_cli_window`'s `cwd`) must be inside the allowed roots: your home folder by default, or the folders listed in `CLAUDE_CLI_MCP_ALLOWED_ROOTS`. The path is fully resolved first, so a symlink or `..` inside an allowed root that leads outside it is refused, while one that stays inside is allowed.
+**Working folders** (`run_task`'s `cwd`, including the default, and `open_cli_window`'s `cwd`) must be inside the allowed roots: your home folder by default, or the folders listed in `FLEETDECK_ALLOWED_ROOTS`. The path is fully resolved first, so a symlink or `..` inside an allowed root that leads outside it is refused, while one that stays inside is allowed.
 
 **`allowed_tools` rules** that would amount to an unrestricted shell or filesystem-wide writes are refused by default. Each item is also split on commas/whitespace outside parentheses (as `--allowedTools` does), so a broad rule can't hide inside an item like `"Read,Bash"`.
 
 | Refused by default | Examples | Lifted by |
 |---|---|---|
-| Bash with no pattern, or a pattern that is only wildcards | `Bash`, `Bash(*)`, `Bash(:*)`, `Bash()` | `CLAUDE_CLI_MCP_ALLOW_UNRESTRICTED_BASH=1` |
+| Bash with no pattern, or a pattern that is only wildcards | `Bash`, `Bash(*)`, `Bash(:*)`, `Bash()` | `FLEETDECK_ALLOW_UNRESTRICTED_BASH=1` |
 | Bash pattern starting with a wildcard | `Bash(* --help)` | same |
 | A shell or interpreter on its own or with an execute-string flag (`-c`, `-e`, …): sh, bash, zsh, fish, dash, ksh, csh, tcsh, busybox, python/python3/python2, node, deno, bun, perl, ruby, php, lua, osascript, npx, uvx, pipx | `Bash(bash -c:*)`, `Bash(python:*)`, `Bash(node -e *)` | same |
 | A command wrapper with any wildcard: env, sudo, doas, su, pkexec, runuser, xargs, eval, exec, command, builtin, nohup, timeout, nice, ionice, setsid, stdbuf, script, watch, flock, systemd-run, chroot, unshare, nsenter, firejail, time, strace, ltrace, parallel | `Bash(sudo:*)`, `Bash(env FOO=1:*)`, `Bash(timeout 10 *)` | same |
 | A wildcard tool name (could match Bash and everything else) | `*`, `B*` | same |
-| Edit / Write / MultiEdit / NotebookEdit over the whole filesystem or home | `Edit(//**)`, `Edit(/**)`, `Edit(**)`, `Write(~/**)` | `CLAUDE_CLI_MCP_ALLOW_BROAD_WRITE=1` |
+| Edit / Write / MultiEdit / NotebookEdit over the whole filesystem or home | `Edit(//**)`, `Edit(/**)`, `Edit(**)`, `Write(~/**)` | `FLEETDECK_ALLOW_BROAD_WRITE=1` |
 
 Still allowed: scoped rules such as `Bash(git log:*)`, `Bash(npm test)`, `Bash(python -m pytest:*)`, `Bash(bash scripts/build.sh)`, exact wrapper commands without wildcards (`Bash(sudo apt list)`), path-scoped writes like `Edit(src/**)`, and bare `Edit`/`Write` (Claude Code applies its own working-directory scoping to those). Read-only and MCP tool rules are not restricted. Note that some allowed rules still run project-defined code (e.g. `Bash(npm run *)` runs any script in `package.json`).
 
@@ -66,19 +83,19 @@ The lift variables must be exactly `1`, and are read from the server's environme
 
 `send_to_session` delivers in one of two ways (the result's `via` says which):
 
-- **Inbox socket (default).** Every running Claude Code session listens on an inbox socket, whose path it publishes as `messagingSocketPath` in its registry entry `~/.claude/sessions/<pid>.json`. The server writes the message straight to that socket — about 0.2 s, no model involved, no cost. The path is always read from the registry (never built by hand), after the same session ID / pid / start-time check used everywhere else. No auth line is sent and no other session's token is read; the sender shows up in the receiving window as **`claude-cli-mcp`** (fixed — the server never borrows a real session's name), in the *prompting* permission class.
-- **Helper session (fallback).** One short `claude -p` session (haiku by default, `CLAUDE_CLI_MCP_SEND_MODEL`) with `dontAsk`, `--tools ListAgents SendMessage`, `--strict-mcp-config` and `--no-session-persistence` sends it with the official `SendMessage` tool — about 4 seconds and roughly $0.001–0.005 API-equivalent per message. If two open windows share the same name, this path refuses to send.
+- **Inbox socket (default).** Every running Claude Code session listens on an inbox socket, whose path it publishes as `messagingSocketPath` in its registry entry `~/.claude/sessions/<pid>.json`. The server writes the message straight to that socket — about 0.2 s, no model involved, no cost. The path is always read from the registry (never built by hand), after the same session ID / pid / start-time check used everywhere else. No auth line is sent and no other session's token is read; the sender shows up in the receiving window as **`fleetdeck`** (fixed — the server never borrows a real session's name), in the *prompting* permission class.
+- **Helper session (fallback).** One short `claude -p` session (haiku by default, `FLEETDECK_SEND_MODEL`) with `dontAsk`, `--tools ListAgents SendMessage`, `--strict-mcp-config` and `--no-session-persistence` sends it with the official `SendMessage` tool — about 4 seconds and roughly $0.001–0.005 API-equivalent per message. If two open windows share the same name, this path refuses to send.
 
-Every delivery is confirmed against the receiving window's transcript (`delivered`, `exact_match`): a message record with the same body, or — when the receiver is busy — the queue record written as the message arrives (the result then notes that it's queued). With the default `CLAUDE_CLI_MCP_DELIVERY=auto`:
+Every delivery is confirmed against the receiving window's transcript (`delivered`, `exact_match`): a message record with the same body, or — when the receiver is busy — the queue record written as the message arrives (the result then notes that it's queued). With the default `FLEETDECK_DELIVERY=auto`:
 
 1. If the window has no usable socket (no `messagingSocketPath`, a `peerProtocol` other than 1, the socket file is gone) → helper from the start (`via: "helper"`, `fallback_reason` says why).
 2. Otherwise write to the socket and wait up to 5 s for confirmation (`via: "socket"`, `confirm_ms`).
 3. Not confirmed → look once more (so a late arrival isn't sent twice), then resend through the helper (`via: "socket→helper"`, `fallback_reason`).
 4. Except when the receiver will hold it for approval — its transcript says it's in `bypassPermissions` (or `plan`) mode, or it's stopped on a confirmation. A bypassing receiver holds messages from prompting senders, and the helper is one too, so a resend would only queue a duplicate: the result says `held_for_approval: true` and nothing is resent.
 
-`CLAUDE_CLI_MCP_DELIVERY=socket` never uses the helper (refuses if there's no usable socket); `helper` always uses it (the previous behavior). Results keep all earlier keys; on the socket path `helper_task_id`/`helper_result` are `null` and `helper_status` is `"not_used"`. New keys: `via`, `fallback_reason`, `msg_id`, and depending on the case `confirm_ms`, `socket_problem`, `held_for_approval`.
+`FLEETDECK_DELIVERY=socket` never uses the helper (refuses if there's no usable socket); `helper` always uses it (the previous behavior). Results keep all earlier keys; on the socket path `helper_task_id`/`helper_result` are `null` and `helper_status` is `"not_used"`. New keys: `via`, `fallback_reason`, `msg_id`, and depending on the case `confirm_ms`, `socket_problem`, `held_for_approval`.
 
-> **Private-format warning.** Claude Code documents that scripts may post into a session's inbox, but not the message line itself. The format used here (`{"msgV":1,"msg_id",…,"type":"user","priority":"next","message":{…<cross-session-message from-name=… from-mode=…>…}}`) was observed from a real `SendMessage` on Claude Code 2.1.345 (`peerProtocol` 1) and may change without notice. A changed format shows up as "not confirmed", which falls back to the helper session automatically; `self_check` reports each open window's `peerProtocol` and whether its socket is usable. To opt out entirely, set `CLAUDE_CLI_MCP_DELIVERY=helper`.
+> **Private-format warning.** Claude Code documents that scripts may post into a session's inbox, but not the message line itself. The format used here (`{"msgV":1,"msg_id",…,"type":"user","priority":"next","message":{…<cross-session-message from-name=… from-mode=…>…}}`) was observed from a real `SendMessage` on Claude Code 2.1.345 (`peerProtocol` 1) and may change without notice. A changed format shows up as "not confirmed", which falls back to the helper session automatically; `self_check` reports each open window's `peerProtocol` and whether its socket is usable. To opt out entirely, set `FLEETDECK_DELIVERY=helper`.
 
 Either way, Claude Code adds a notice on the receiving side telling it to refuse privilege escalation, and the receiving window's own `crossSessionInbound` setting applies. A window set to `refuse` drops both the socket message and the helper's `SendMessage` without a trace — and `SendMessage` still reports success — so the result is `delivered: false` with an `undelivered_note` explaining the likely cause; it is not sent a third time.
 
@@ -86,15 +103,15 @@ A message that arrives while the receiver is busy is injected into its running t
 
 ### Choosing the receiving window
 
-By default (`CLAUDE_CLI_MCP_CONFIRM=auto`) a person confirms the receiving window, and the model cannot do it for them:
+By default (`FLEETDECK_CONFIRM=auto`) a person confirms the receiving window, and the model cannot do it for them:
 
 1. If the client supports MCP elicitation forms, a dropdown appears in the chat.
 2. Otherwise the server shows a **desktop dialog** (zenity) listing open windows by name, app, folder and the last instruction typed in each, with the suggested window preselected. Session IDs are never shown to people — they are kept in a hidden column.
 3. If neither is possible, nothing is sent.
 
-The message is sent only when the user presses **Send**. Otherwise `outcome` says why: `declined_by_user` (don't resend), `no_response` (no answer within `CLAUDE_CLI_MCP_CONFIRM_TIMEOUT`, default 55 s — ask the user first) or `dialog_failed`.
+The message is sent only when the user presses **Send**. Otherwise `outcome` says why: `declined_by_user` (don't resend), `no_response` (no answer within `FLEETDECK_CONFIRM_TIMEOUT`, default 55 s — ask the user first) or `dialog_failed`.
 
-With `CLAUDE_CLI_MCP_CONFIRM=client-approval` no desktop dialog is shown. Instead, the tool description and the server instructions tell the client model to let the user pick the window through the client's own selection UI whenever the target is unclear (no window contacted yet, the user says "another window", several windows match, or the user wants to choose), and otherwise to send to the window it last contacted. The server then only checks that `target` and `target_label` refer to the same open window; it cannot verify that a picker was actually shown.
+With `FLEETDECK_CONFIRM=client-approval` no desktop dialog is shown. Instead, the tool description and the server instructions tell the client model to let the user pick the window through the client's own selection UI whenever the target is unclear (no window contacted yet, the user says "another window", several windows match, or the user wants to choose), and otherwise to send to the window it last contacted. The server then only checks that `target` and `target_label` refer to the same open window; it cannot verify that a picker was actually shown.
 
 Window descriptions (`target_label`) contain only things a person can recognize: window name · app · working folder · the most recent instruction typed in that window or message received from another session, plus "· working" / "· awaiting confirmation" when relevant. Matching only compares the stable leading part (name, app, folder), so a changed last instruction or status doesn't cause a refusal.
 
@@ -110,7 +127,7 @@ The helper session exits after delivering, so a `SendMessage` reply from the rec
 
 ## Opening new windows
 
-**Which terminal.** With `CLAUDE_CLI_MCP_TERMINAL=auto` (default) the first installed of these is used when there is a graphical display: Ptyxis, GNOME Terminal, Konsole, kitty, WezTerm, Alacritty, foot, xterm. Without a display (SSH, servers) — or if none of those is installed — **tmux** is used. Set `CLAUDE_CLI_MCP_TERMINAL` to one of `ptyxis`, `gnome-terminal`, `konsole`, `kitty`, `wezterm`, `alacritty`, `foot`, `xterm`, `tmux` to force one.
+**Which terminal.** With `FLEETDECK_TERMINAL=auto` (default) the first installed of these is used when there is a graphical display: Ptyxis, GNOME Terminal, Konsole, kitty, WezTerm, Alacritty, foot, xterm. Without a display (SSH, servers) — or if none of those is installed — **tmux** is used. Set `FLEETDECK_TERMINAL` to one of `ptyxis`, `gnome-terminal`, `konsole`, `kitty`, `wezterm`, `alacritty`, `foot`, `xterm`, `tmux` to force one.
 
 | Terminal | `placement="tab"` | Notes |
 |---|---|---|
@@ -119,11 +136,11 @@ The helper session exits after delivering, so a `SendMessage` reply from the rec
 | kitty, Alacritty, foot, xterm | always a new window | |
 | tmux | new tmux window (named after the window) in the running server's current session; without a server, a new **detached** session | needs no display; the result's `attach_command` (e.g. `tmux attach -t <name>`) shows how to look at it |
 
-Any other terminal: set a template in `CLAUDE_CLI_MCP_TERMINAL_CMD`, e.g. `ghostty --working-directory={cwd} --title={title} -e {cmd}` or `kitty --directory {cwd} --title {title} -- {cmd}`. The template is split into words like a shell command line but **never run by a shell**: `{cmd}` must be a word on its own and becomes the command's separate arguments; `{cwd}` and `{title}` are plain-text substitutions, so a window name or prompt can't inject arguments or shell syntax. The result's `terminal_adapter` says which adapter was used (`custom` for a template).
+Any other terminal: set a template in `FLEETDECK_TERMINAL_CMD`, e.g. `ghostty --working-directory={cwd} --title={title} -e {cmd}` or `kitty --directory {cwd} --title {title} -- {cmd}`. The template is split into words like a shell command line but **never run by a shell**: `{cmd}` must be a word on its own and becomes the command's separate arguments; `{cwd}` and `{title}` are plain-text substitutions, so a window name or prompt can't inject arguments or shell syntax. The result's `terminal_adapter` says which adapter was used (`custom` for a template).
 
-**Shell.** The command runs through your login shell so the environment matches opening a terminal and typing `claude` (PATH from your shell config, e.g. node from fnm, which SessionStart hooks may need): `$SHELL` by default, or `CLAUDE_CLI_MCP_SHELL`. bash, zsh, ksh run it as `<shell> -lic 'exec "$@"' …`; sh/dash as `-lc`; fish as `fish -l -c 'exec $argv' …`; shells without a safe argument form (csh, tcsh, nu, …) fall back to bash. `CLAUDE_CLI_MCP_SHELL=none` starts `claude` directly. Either way the first instruction is passed as a separate argument, never spliced into a shell string.
+**Shell.** The command runs through your login shell so the environment matches opening a terminal and typing `claude` (PATH from your shell config, e.g. node from fnm, which SessionStart hooks may need): `$SHELL` by default, or `FLEETDECK_SHELL`. bash, zsh, ksh run it as `<shell> -lic 'exec "$@"' …`; sh/dash as `-lc`; fish as `fish -l -c 'exec $argv' …`; shells without a safe argument form (csh, tcsh, nu, …) fall back to bash. `FLEETDECK_SHELL=none` starts `claude` directly. Either way the first instruction is passed as a separate argument, never spliced into a shell string.
 
-**Remote Control (follow it from your phone).** `open_cli_window(…, remote_control=true)` — or `CLAUDE_CLI_MCP_REMOTE_CONTROL=1` to make that the default — starts the window as `claude --remote-control="<window name>"`. The session keeps running on this machine; you can watch it, type into it and answer its questions from the **Claude mobile app → Code tab** (or [claude.ai/code](https://claude.ai/code)), where it is listed under the window name with a computer icon and a green dot while online. The terminal shows `/rc active` once connected.
+**Remote Control (follow it from your phone).** `open_cli_window(…, remote_control=true)` — or `FLEETDECK_REMOTE_CONTROL=1` to make that the default — starts the window as `claude --remote-control="<window name>"`. The session keeps running on this machine; you can watch it, type into it and answer its questions from the **Claude mobile app → Code tab** (or [claude.ai/code](https://claude.ai/code)), where it is listed under the window name with a computer icon and a green dot while online. The terminal shows `/rc active` once connected.
 
 - Needs a claude.ai login on a **Pro, Max, Ultra, Team or Enterprise** plan — not API keys, Bedrock/Vertex/Foundry or a custom `ANTHROPIC_BASE_URL`. On Team/Enterprise an owner must enable Remote Control in the Claude Code admin settings. If the account can't use it, the window still opens, just without Remote Control.
 - While connected, the conversation is also stored on Anthropic's servers. Anyone with access to your claude.ai account can drive the window.
@@ -135,9 +152,11 @@ Any other terminal: set a template in `CLAUDE_CLI_MCP_TERMINAL_CMD`, e.g. `ghost
 
 The working folder must be an existing folder inside the allowed roots (see [Security policy](#security-policy)).
 
-The session ID is fixed up front with `--session-id`, and the tool waits for the window to register before returning. The first instruction is recorded as typed input, so the reply is anchored on it. Opened windows and their first instructions are remembered in `~/.local/state/claude-cli-mcp/opened_windows.json` (latest 200), so `get_reply` on a window that hasn't been sent a message returns the answer to its first instruction.
+The session ID is fixed up front with `--session-id`, and the tool waits for the window to register before returning. The first instruction is recorded as typed input, so the reply is anchored on it. Opened windows and their first instructions are remembered in `~/.local/state/fleetdeck/opened_windows.json` (latest 200), so `get_reply` on a window that hasn't been sent a message returns the answer to its first instruction.
 
 ## Installation
+
+> **Renamed from `claude-cli-mcp`.** The command is now `fleetdeck-mcp`, the module `fleetdeck_mcp.py`, environment variables `FLEETDECK_*`. For now the old pieces still work: `uv run --directory <repo> server.py` (a small shim), `CLAUDE_CLI_MCP_*` variables (the new name wins if both are set; `self_check.legacy_env_warning` lists them), and the pre-rename state folder `~/.local/state/claude-cli-mcp`. Messages sent to other windows now show the sender as `fleetdeck`.
 
 ### Requirements
 
@@ -146,9 +165,9 @@ The session ID is fixed up front with `--session-id`, and the tool waits for the
 | **Linux** | everything | Open-window detection, task liveness checks and host detection read `/proc`. macOS and Windows are not supported yet. |
 | **Claude Code CLI**, logged in | everything | `claude` must be on `PATH` (or at `~/.local/bin/claude`). Run `claude` once and log in; tasks use that login. |
 | **[uv](https://docs.astral.sh/uv/)** | running the server | Python ≥ 3.12 is fetched by uv if needed. |
-| **zenity** + a graphical session (Wayland or X11) | `send_to_session` with the default `CLAUDE_CLI_MCP_CONFIRM=auto` | Shows the desktop dialog for choosing the receiving window. Not needed with `client-approval`, or if your client supports elicitation forms. |
-| **notify-send** (libnotify) | optional: `desktop` completion notifications | Only if `CLAUDE_CLI_MCP_NOTIFY` includes `desktop`. |
-| A terminal: **Ptyxis**, **GNOME Terminal**, **Konsole**, **kitty**, **WezTerm**, **Alacritty**, **foot**, **xterm** — or **tmux** without a display | `open_cli_window` | Any other terminal via `CLAUDE_CLI_MCP_TERMINAL_CMD`. New windows run through your login shell (`$SHELL`). |
+| **zenity** + a graphical session (Wayland or X11) | `send_to_session` with the default `FLEETDECK_CONFIRM=auto` | Shows the desktop dialog for choosing the receiving window. Not needed with `client-approval`, or if your client supports elicitation forms. |
+| **notify-send** (libnotify) | optional: `desktop` completion notifications | Only if `FLEETDECK_NOTIFY` includes `desktop`. |
+| A terminal: **Ptyxis**, **GNOME Terminal**, **Konsole**, **kitty**, **WezTerm**, **Alacritty**, **foot**, **xterm** — or **tmux** without a display | `open_cli_window` | Any other terminal via `FLEETDECK_TERMINAL_CMD`. New windows run through your login shell (`$SHELL`). |
 
 The other tools (`run_task`, `get_task`, `list_cli_sessions`, `read_cli_session`, `cli_session_tools`, `self_check`, …) only need Linux, the Claude Code CLI and uv.
 
@@ -157,14 +176,14 @@ The other tools (`run_task`, `get_task`, `list_cli_sessions`, `read_cli_session`
 Run straight from GitHub with `uvx` (nothing to clone):
 
 ```sh
-uvx --from git+https://github.com/ngenieer/claude-cli-mcp claude-cli-mcp
+uvx --from git+https://github.com/ngenieer/fleetdeck-mcp fleetdeck-mcp
 ```
 
 Or clone it and run from the checkout:
 
 ```sh
-git clone https://github.com/ngenieer/claude-cli-mcp <path-to-repo>
-uv run --directory <path-to-repo> claude-cli-mcp
+git clone https://github.com/ngenieer/fleetdeck-mcp <path-to-repo>
+uv run --directory <path-to-repo> fleetdeck-mcp
 ```
 
 The server speaks MCP over stdio, so normally your MCP client starts it — see below. Started by hand, it just waits for input.
@@ -176,11 +195,11 @@ Edit `~/.config/Claude/claude_desktop_config.json`:
 ```json
 {
   "mcpServers": {
-    "claude-cli": {
+    "fleetdeck": {
       "command": "<path-to-uvx>",
-      "args": ["--from", "git+https://github.com/ngenieer/claude-cli-mcp", "claude-cli-mcp"],
+      "args": ["--from", "git+https://github.com/ngenieer/fleetdeck-mcp", "fleetdeck-mcp"],
       "env": {
-        "CLAUDE_CLI_MCP_CWD": "<your-projects-folder>"
+        "FLEETDECK_CWD": "<your-projects-folder>"
       }
     }
   }
@@ -192,22 +211,22 @@ Or, from a local checkout:
 ```json
 {
   "mcpServers": {
-    "claude-cli": {
+    "fleetdeck": {
       "command": "<path-to-uv>",
-      "args": ["run", "--directory", "<path-to-repo>", "claude-cli-mcp"]
+      "args": ["run", "--directory", "<path-to-repo>", "fleetdeck-mcp"]
     }
   }
 }
 ```
 
-Use absolute paths for `command` (find them with `which uv` / `which uvx`, e.g. `~/.local/bin/uv` written out in full): Desktop starts servers with a short `PATH`. Restart Claude Desktop afterwards. Server logs go to `~/.config/Claude/logs/mcp-server-claude-cli.log`.
+Use absolute paths for `command` (find them with `which uv` / `which uvx`, e.g. `~/.local/bin/uv` written out in full): Desktop starts servers with a short `PATH`. Restart Claude Desktop afterwards. Server logs go to `~/.config/Claude/logs/mcp-server-fleetdeck.log` (named after the server's key in the Desktop config).
 
 ### Register with Claude Code
 
 ```sh
-claude mcp add claude-cli -- uvx --from git+https://github.com/ngenieer/claude-cli-mcp claude-cli-mcp
+claude mcp add fleetdeck -- uvx --from git+https://github.com/ngenieer/fleetdeck-mcp fleetdeck-mcp
 # or from a local checkout:
-claude mcp add claude-cli -- uv run --directory <path-to-repo> claude-cli-mcp
+claude mcp add fleetdeck -- uv run --directory <path-to-repo> fleetdeck-mcp
 ```
 
 Add `--scope user` to make it available in every project, and `-e NAME=value` to set environment variables.
@@ -216,34 +235,34 @@ Add `--scope user` to make it available in every project, and `-e NAME=value` to
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `CLAUDE_CLI_MCP_TERMINAL` | `auto` | Terminal for `open_cli_window`: `auto`, or one of `ptyxis`, `gnome-terminal`, `konsole`, `kitty`, `wezterm`, `alacritty`, `foot`, `xterm`, `tmux`. |
-| `CLAUDE_CLI_MCP_TERMINAL_CMD` | unset | Custom terminal template with `{cmd}` (required, a word of its own), `{cwd}`, `{title}`; overrides `CLAUDE_CLI_MCP_TERMINAL`. Never run through a shell. |
-| `CLAUDE_CLI_MCP_REMOTE_CONTROL` | unset | `1` = `open_cli_window` starts windows with Remote Control unless the call passes `remote_control=false`. |
-| `CLAUDE_CLI_MCP_SHELL` | `$SHELL` | Login shell new windows run through (bash, zsh, ksh, sh, dash, fish; others fall back to bash). `none` = start `claude` directly. |
-| `CLAUDE_CLI_MCP_CWD` | `~/Projects` | Default working directory for `run_task`, and the base folder `suggest_window_setup` scans for git repos. Must be inside the allowed roots. If it doesn't exist, the home folder is used instead (`run_task` adds `cwd_note`, `suggest_window_setup` adds `default_cwd_note`, `self_check` shows `default_cwd`). |
-| `CLAUDE_CLI_MCP_ALLOWED_ROOTS` | your home folder | Folders that `run_task` and `open_cli_window` may run in, separated by `:` (`os.pathsep`). Symlinks and `..` are resolved before checking. |
-| `CLAUDE_CLI_MCP_ALLOW_UNRESTRICTED_BASH` | unset | Set to `1` to allow `allowed_tools` rules that open an unrestricted shell (`Bash`, `Bash(*)`, `Bash(python:*)`, `Bash(sudo:*)`, …). |
-| `CLAUDE_CLI_MCP_ALLOW_BROAD_WRITE` | unset | Set to `1` to allow write rules over the whole filesystem or home (`Edit(//**)`, `Write(~/**)`, …). |
-| `CLAUDE_CLI_MCP_STATE` | `~/.local/state/claude-cli-mcp` | Where task results (`tasks/<id>/`) and `opened_windows.json` are stored. |
-| `CLAUDE_CLI_MCP_CONFIRM` | `auto` | How the receiving window for `send_to_session` is confirmed. `auto`: client elicitation form if supported, otherwise the desktop dialog. `native`: same as `auto`. `client-approval`: no desktop dialog; rely on the client's own selection UI (the server only checks that `target` and `target_label` match). Any other value: send only via an elicitation form, otherwise refuse. |
-| `CLAUDE_CLI_MCP_CONFIRM_TIMEOUT` | `55` | Seconds the desktop dialog waits before counting as `no_response`. Keep it below your client's tool-call timeout. |
-| `CLAUDE_CLI_MCP_DELIVERY` | `auto` | How `send_to_session` delivers: `auto` = inbox socket, helper session as fallback; `socket` = socket only; `helper` = helper session only (the pre-socket behavior). See [Sending messages to open windows](#sending-messages-to-open-windows). |
-| `CLAUDE_CLI_MCP_CLAUDE_BIN` | `claude` on `PATH`, else `~/.local/bin/claude` | Path of the Claude Code executable used for `run_task`, helper sessions and new windows (e.g. an npm install or a wrapper). `self_check` shows which one is used (`claude_binary_path`). |
-| `CLAUDE_CLI_MCP_SEND_MODEL` | `haiku` | Model for the short helper session that relays messages when the socket can't be used (and the `ListAgents` fallback). |
-| `CLAUDE_CLI_MCP_PROJECTS_DIR` | `~/.claude/projects` | Where Claude Code session transcripts are read from. |
-| `CLAUDE_CLI_MCP_REGISTRY_DIR` | `~/.claude/sessions` | Where Claude Code's running-window registry is read from. |
-| `CLAUDE_CLI_MCP_NOTIFY` | unset (off) | Completion-notification backends, comma-separated: `desktop`, `ntfy`, `telegram`, `webhook`. See [Completion notifications](#completion-notifications). |
-| `CLAUDE_CLI_MCP_NOTIFY_TIMEOUT` | `3600` | Seconds to watch one piece of work before giving up with a `still running` notice (10 s – 7 days). |
-| `CLAUDE_CLI_MCP_NOTIFY_MAX_WATCHES` | `20` | Maximum number of watches running at once (1–500). |
-| `CLAUDE_CLI_MCP_NOTIFY_INCLUDE_TEXT` | `1` | `0` = send only state, window name and duration — no instruction or answer text. |
-| `CLAUDE_CLI_MCP_NTFY_URL` | `https://ntfy.sh` | ntfy server. |
-| `CLAUDE_CLI_MCP_NTFY_TOPIC` | — | ntfy topic (required for `ntfy`). |
-| `CLAUDE_CLI_MCP_NTFY_TOKEN` | — | ntfy access token (optional). |
-| `CLAUDE_CLI_MCP_TELEGRAM_TOKEN` | — | Telegram bot token (required for `telegram`). |
-| `CLAUDE_CLI_MCP_TELEGRAM_CHAT_ID` | — | Chat to send to (required for `telegram`). |
-| `CLAUDE_CLI_MCP_WEBHOOK_URL` | — | Webhook URL (required for `webhook`). |
-| `CLAUDE_CLI_MCP_WEBHOOK_TOKEN` | — | Sent as `Authorization: Bearer <token>` (optional). |
-| `CLAUDE_CLI_MCP_NO_FALLBACK` | unset | If set, never use the `ListAgents` fallback when the registry format is broken (used by the tests). |
+| `FLEETDECK_TERMINAL` | `auto` | Terminal for `open_cli_window`: `auto`, or one of `ptyxis`, `gnome-terminal`, `konsole`, `kitty`, `wezterm`, `alacritty`, `foot`, `xterm`, `tmux`. |
+| `FLEETDECK_TERMINAL_CMD` | unset | Custom terminal template with `{cmd}` (required, a word of its own), `{cwd}`, `{title}`; overrides `FLEETDECK_TERMINAL`. Never run through a shell. |
+| `FLEETDECK_REMOTE_CONTROL` | unset | `1` = `open_cli_window` starts windows with Remote Control unless the call passes `remote_control=false`. |
+| `FLEETDECK_SHELL` | `$SHELL` | Login shell new windows run through (bash, zsh, ksh, sh, dash, fish; others fall back to bash). `none` = start `claude` directly. |
+| `FLEETDECK_CWD` | `~/Projects` | Default working directory for `run_task`, and the base folder `suggest_window_setup` scans for git repos. Must be inside the allowed roots. If it doesn't exist, the home folder is used instead (`run_task` adds `cwd_note`, `suggest_window_setup` adds `default_cwd_note`, `self_check` shows `default_cwd`). |
+| `FLEETDECK_ALLOWED_ROOTS` | your home folder | Folders that `run_task` and `open_cli_window` may run in, separated by `:` (`os.pathsep`). Symlinks and `..` are resolved before checking. |
+| `FLEETDECK_ALLOW_UNRESTRICTED_BASH` | unset | Set to `1` to allow `allowed_tools` rules that open an unrestricted shell (`Bash`, `Bash(*)`, `Bash(python:*)`, `Bash(sudo:*)`, …). |
+| `FLEETDECK_ALLOW_BROAD_WRITE` | unset | Set to `1` to allow write rules over the whole filesystem or home (`Edit(//**)`, `Write(~/**)`, …). |
+| `FLEETDECK_STATE` | `~/.local/state/fleetdeck` (or the pre-rename `~/.local/state/claude-cli-mcp` if only that exists) | Where task results (`tasks/<id>/`) and `opened_windows.json` are stored. |
+| `FLEETDECK_CONFIRM` | `auto` | How the receiving window for `send_to_session` is confirmed. `auto`: client elicitation form if supported, otherwise the desktop dialog. `native`: same as `auto`. `client-approval`: no desktop dialog; rely on the client's own selection UI (the server only checks that `target` and `target_label` match). Any other value: send only via an elicitation form, otherwise refuse. |
+| `FLEETDECK_CONFIRM_TIMEOUT` | `55` | Seconds the desktop dialog waits before counting as `no_response`. Keep it below your client's tool-call timeout. |
+| `FLEETDECK_DELIVERY` | `auto` | How `send_to_session` delivers: `auto` = inbox socket, helper session as fallback; `socket` = socket only; `helper` = helper session only (the pre-socket behavior). See [Sending messages to open windows](#sending-messages-to-open-windows). |
+| `FLEETDECK_CLAUDE_BIN` | `claude` on `PATH`, else `~/.local/bin/claude` | Path of the Claude Code executable used for `run_task`, helper sessions and new windows (e.g. an npm install or a wrapper). `self_check` shows which one is used (`claude_binary_path`). |
+| `FLEETDECK_SEND_MODEL` | `haiku` | Model for the short helper session that relays messages when the socket can't be used (and the `ListAgents` fallback). |
+| `FLEETDECK_PROJECTS_DIR` | `~/.claude/projects` | Where Claude Code session transcripts are read from. |
+| `FLEETDECK_REGISTRY_DIR` | `~/.claude/sessions` | Where Claude Code's running-window registry is read from. |
+| `FLEETDECK_NOTIFY` | unset (off) | Completion-notification backends, comma-separated: `desktop`, `ntfy`, `telegram`, `webhook`. See [Completion notifications](#completion-notifications). |
+| `FLEETDECK_NOTIFY_TIMEOUT` | `3600` | Seconds to watch one piece of work before giving up with a `still running` notice (10 s – 7 days). |
+| `FLEETDECK_NOTIFY_MAX_WATCHES` | `20` | Maximum number of watches running at once (1–500). |
+| `FLEETDECK_NOTIFY_INCLUDE_TEXT` | `1` | `0` = send only state, window name and duration — no instruction or answer text. |
+| `FLEETDECK_NTFY_URL` | `https://ntfy.sh` | ntfy server. |
+| `FLEETDECK_NTFY_TOPIC` | — | ntfy topic (required for `ntfy`). |
+| `FLEETDECK_NTFY_TOKEN` | — | ntfy access token (optional). |
+| `FLEETDECK_TELEGRAM_TOKEN` | — | Telegram bot token (required for `telegram`). |
+| `FLEETDECK_TELEGRAM_CHAT_ID` | — | Chat to send to (required for `telegram`). |
+| `FLEETDECK_WEBHOOK_URL` | — | Webhook URL (required for `webhook`). |
+| `FLEETDECK_WEBHOOK_TOKEN` | — | Sent as `Authorization: Bearer <token>` (optional). |
+| `FLEETDECK_NO_FALLBACK` | unset | If set, never use the `ListAgents` fallback when the registry format is broken (used by the tests). |
 
 Dependencies are pinned to `mcp==1.30.0` (`uv.lock`).
 
@@ -261,26 +280,26 @@ The server can push a short notice when work handed over through it finishes, so
 
 Instructions you type yourself in a terminal are never watched. Each notice has the window name (for `run_task`: `run_task in <folder>`), the start of the instruction, the first line of the answer (or error) and how long it took. Notices are also sent when a window **stops for a permission prompt** (`needs your confirmation` — once each time it starts waiting), when the user **types a new instruction** before the answer finished (`was interrupted`), when the **window closes** first, and when the watch **times out** (`still running`).
 
-The feature is off until `CLAUDE_CLI_MCP_NOTIFY` names at least one backend. Several can be combined, e.g. `CLAUDE_CLI_MCP_NOTIFY=desktop,ntfy`:
+The feature is off until `FLEETDECK_NOTIFY` names at least one backend. Several can be combined, e.g. `FLEETDECK_NOTIFY=desktop,ntfy`:
 
 | Backend | Settings | What is sent |
 |---|---|---|
 | `desktop` | — (needs `notify-send` and a graphical session) | A desktop notification; critical urgency for failures, confirmations and closed windows. |
-| `ntfy` | `CLAUDE_CLI_MCP_NTFY_TOPIC` (required), `CLAUDE_CLI_MCP_NTFY_URL` (default `https://ntfy.sh`), `CLAUDE_CLI_MCP_NTFY_TOKEN` (optional, sent as `Authorization: Bearer`) | A JSON publish (`topic`, `title`, `message`, `priority`, `tags`) to the server root. |
-| `telegram` | `CLAUDE_CLI_MCP_TELEGRAM_TOKEN`, `CLAUDE_CLI_MCP_TELEGRAM_CHAT_ID` | `sendMessage` from your bot to that chat. |
-| `webhook` | `CLAUDE_CLI_MCP_WEBHOOK_URL`, `CLAUDE_CLI_MCP_WEBHOOK_TOKEN` (optional, `Authorization: Bearer`) | A JSON POST: `event`, `state`, `source`, `id`, `window`, `elapsed_s`, `title`, `message`, and (unless text is off) `instruction`, `answer_first_line`. |
+| `ntfy` | `FLEETDECK_NTFY_TOPIC` (required), `FLEETDECK_NTFY_URL` (default `https://ntfy.sh`), `FLEETDECK_NTFY_TOKEN` (optional, sent as `Authorization: Bearer`) | A JSON publish (`topic`, `title`, `message`, `priority`, `tags`) to the server root. |
+| `telegram` | `FLEETDECK_TELEGRAM_TOKEN`, `FLEETDECK_TELEGRAM_CHAT_ID` | `sendMessage` from your bot to that chat. |
+| `webhook` | `FLEETDECK_WEBHOOK_URL`, `FLEETDECK_WEBHOOK_TOKEN` (optional, `Authorization: Bearer`) | A JSON POST: `event`, `state`, `source`, `id`, `window`, `elapsed_s`, `title`, `message`, and (unless text is off) `instruction`, `answer_first_line`. |
 
 A backend with missing settings is skipped (and logged as `notify_config`); one failing backend doesn't stop the others. Tokens, chat IDs, topics and URLs are never written to the log — only the backend name and an outcome such as `ok`, `http 200` or `error URLError`.
 
 Per call, pass `notify=false` to `run_task`, `send_to_session` or `open_cli_window` to skip the notice. When notifications are configured, those tools' results gain a `notify` key (`watching; will notify via …`, `off (notify=false)` or `not watching: … watches already active`); nothing else in the results changes, and with the feature off the results are exactly as before.
 
-**Privacy:** with text included, the instruction and the first line of the answer leave the machine through ntfy, Telegram or your webhook. On the public `ntfy.sh`, anyone who knows the topic name can read it — use a long random topic, an access token, or your own ntfy server, or set `CLAUDE_CLI_MCP_NOTIFY_INCLUDE_TEXT=0` to send only the state, window name and duration.
+**Privacy:** with text included, the instruction and the first line of the answer leave the machine through ntfy, Telegram or your webhook. On the public `ntfy.sh`, anyone who knows the topic name can read it — use a long random topic, an access token, or your own ntfy server, or set `FLEETDECK_NOTIFY_INCLUDE_TEXT=0` to send only the state, window name and duration.
 
 **Limits:**
 
 - Watches live in the server process only. If the server stops or restarts (e.g. the client is closed), running watches end silently and no notice is sent for them; nothing is persisted or resumed.
-- Each watch gives up after `CLAUDE_CLI_MCP_NOTIFY_TIMEOUT` seconds (default 3600) with a `still running` notice.
-- At most `CLAUDE_CLI_MCP_NOTIFY_MAX_WATCHES` watches run at once (default 20); beyond that, new work is not watched (the result's `notify` key says so).
+- Each watch gives up after `FLEETDECK_NOTIFY_TIMEOUT` seconds (default 3600) with a `still running` notice.
+- At most `FLEETDECK_NOTIFY_MAX_WATCHES` watches run at once (default 20); beyond that, new work is not watched (the result's `notify` key says so).
 - Completion is read from the window's transcript and window registry every 5 seconds, so notices can lag by a few seconds, and they depend on the same internal formats as the rest of the server.
 - A notice is sent even if the answer already came back within the tool call.
 
@@ -297,7 +316,7 @@ The server does not fix itself; it **notices, never fails silently, and uses a f
 | Message delivery | Body matched against the receiving window's transcript | `delivered=false` |
 | Inbox message format / `peerProtocol` (direct socket delivery) | Socket write not confirmed in the transcript within 5 s; `peerProtocol` ≠ 1 | Resent through the helper session (`via: "socket→helper"`); `self_check.socket_delivery` lists affected windows |
 
-On startup the server runs `self_check` once and logs it (`startup_self_check`). `self_check.server_code` shows whether the running server still matches `server.py` on disk (`up_to_date`, plus the commit it was started from): after a `git pull` or merge, the MCP client has to restart the server before the new code runs. `KNOWN_GOOD_CLI_VERSION` is the Claude Code version the formats were last verified against.
+On startup the server runs `self_check` once and logs it (`startup_self_check`). `self_check.server_code` shows whether the running server still matches `fleetdeck_mcp.py` on disk (`up_to_date`, plus the commit it was started from): after a `git pull` or merge, the MCP client has to restart the server before the new code runs. `KNOWN_GOOD_CLI_VERSION` is the Claude Code version the formats were last verified against.
 
 ## Tests
 
@@ -319,7 +338,7 @@ These never touch the real `~/.claude`, open a window, or start Claude Code — 
 **Live tests** (`tests/test_live.py`, marker `live`) open a real window with the real `claude` (haiku) in your terminal, check the first answer, message that window through its inbox socket, then close it. They message only the window they opened. Opt in with:
 
 ```sh
-CLAUDE_CLI_MCP_LIVE_TESTS=1 uv run pytest -m live
+FLEETDECK_LIVE_TESTS=1 uv run pytest -m live
 ```
 
 CI (`.github/workflows/ci.yml`, Ubuntu) runs `ruff check` and `pytest -m "not live"`.

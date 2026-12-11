@@ -20,19 +20,19 @@ for d in ("projects/p", "reg", "state/tasks", "home/Projects"):
     (TMP / d).mkdir(parents=True)
 os.environ.update(
     HOME=str(TMP / "home"),
-    CLAUDE_CLI_MCP_CWD=str(TMP / "home/Projects"),
-    CLAUDE_CLI_MCP_PROJECTS_DIR=str(TMP / "projects"),
-    CLAUDE_CLI_MCP_REGISTRY_DIR=str(TMP / "reg"),
-    CLAUDE_CLI_MCP_STATE=str(TMP / "state"),
-    CLAUDE_CLI_MCP_NO_FALLBACK="1",
+    FLEETDECK_CWD=str(TMP / "home/Projects"),
+    FLEETDECK_PROJECTS_DIR=str(TMP / "projects"),
+    FLEETDECK_REGISTRY_DIR=str(TMP / "reg"),
+    FLEETDECK_STATE=str(TMP / "state"),
+    FLEETDECK_NO_FALLBACK="1",
 )
-NOTIFY_VARS = [k for k in os.environ if k.startswith("CLAUDE_CLI_MCP_NOTIFY") or k.startswith(
-    ("CLAUDE_CLI_MCP_NTFY", "CLAUDE_CLI_MCP_TELEGRAM", "CLAUDE_CLI_MCP_WEBHOOK"))]
+NOTIFY_VARS = [k for k in os.environ if k.startswith("FLEETDECK_NOTIFY") or k.startswith(
+    ("FLEETDECK_NTFY", "FLEETDECK_TELEGRAM", "FLEETDECK_WEBHOOK"))]
 for k in NOTIFY_VARS:
     del os.environ[k]
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-sys.modules.pop("server", None)  # each test file gets its own server module (paths are read at import)
-import server  # noqa: E402
+sys.modules.pop("fleetdeck_mcp", None)  # each test file gets its own server module (paths are read at import)
+import fleetdeck_mcp as server  # noqa: E402
 
 ENV = dict(os.environ)  # restored by conftest while this file's tests run
 
@@ -43,10 +43,10 @@ def check(label, cond):
 
 
 def set_env(**kw):
-    for k in [k for k in os.environ if k.startswith(("CLAUDE_CLI_MCP_NOTIFY", "CLAUDE_CLI_MCP_NTFY",
-                                                    "CLAUDE_CLI_MCP_TELEGRAM", "CLAUDE_CLI_MCP_WEBHOOK"))]:
+    for k in [k for k in os.environ if k.startswith(("FLEETDECK_NOTIFY", "FLEETDECK_NTFY",
+                                                    "FLEETDECK_TELEGRAM", "FLEETDECK_WEBHOOK"))]:
         del os.environ[k]
-    os.environ.update({f"CLAUDE_CLI_MCP_{k}": v for k, v in kw.items()})
+    os.environ.update({f"FLEETDECK_{k}": v for k, v in kw.items()})
 
 
 TS0 = time.time()
@@ -138,34 +138,34 @@ def test_request_builders():
           and "--urgency=normal" in argv)
     check("desktop: waiting/failed are critical", "--urgency=critical" in server._build_desktop("T", "B", "waiting_for_user"))
 
-    env = {"CLAUDE_CLI_MCP_NTFY_TOPIC": "my-topic"}
+    env = {"FLEETDECK_NTFY_TOPIC": "my-topic"}
     r = server._build_ntfy("Tïtle", "Bödy", "done", env)
     p = json.loads(r["body"])
     check("ntfy: JSON publish to https://ntfy.sh by default", r["url"] == "https://ntfy.sh"
           and p["topic"] == "my-topic" and p["title"] == "Tïtle" and p["message"] == "Bödy" and p["priority"] == 3)
     check("ntfy: no Authorization without a token", "Authorization" not in r["headers"])
-    r = server._build_ntfy("T", "B", "failed", {**env, "CLAUDE_CLI_MCP_NTFY_URL": "https://ntfy.example.com/",
-                                                "CLAUDE_CLI_MCP_NTFY_TOKEN": "tk_secret"})
+    r = server._build_ntfy("T", "B", "failed", {**env, "FLEETDECK_NTFY_URL": "https://ntfy.example.com/",
+                                                "FLEETDECK_NTFY_TOKEN": "tk_secret"})
     check("ntfy: custom server, bearer token, higher priority for failures",
           r["url"] == "https://ntfy.example.com" and r["headers"]["Authorization"] == "Bearer tk_secret"
           and json.loads(r["body"])["priority"] == 4)
     check("ntfy: headers are plain ASCII (non-ASCII stays in the JSON body)",
           all(v.isascii() for v in server._build_ntfy("한글", "x", "done", env)["headers"].values()))
 
-    r = server._build_telegram("T", "B", "done", {"CLAUDE_CLI_MCP_TELEGRAM_TOKEN": "123:ABC",
-                                                   "CLAUDE_CLI_MCP_TELEGRAM_CHAT_ID": "-10042"})
+    r = server._build_telegram("T", "B", "done", {"FLEETDECK_TELEGRAM_TOKEN": "123:ABC",
+                                                   "FLEETDECK_TELEGRAM_CHAT_ID": "-10042"})
     check("telegram: sendMessage URL with the bot token, chat_id and text",
           r["url"] == "https://api.telegram.org/bot123:ABC/sendMessage"
           and json.loads(r["body"]) == {"chat_id": "-10042", "text": "T\nB", "disable_web_page_preview": True})
 
-    wenv = {"CLAUDE_CLI_MCP_WEBHOOK_URL": "https://hooks.example.com/x", "CLAUDE_CLI_MCP_WEBHOOK_TOKEN": "wh_secret"}
+    wenv = {"FLEETDECK_WEBHOOK_URL": "https://hooks.example.com/x", "FLEETDECK_WEBHOOK_TOKEN": "wh_secret"}
     r = server._build_webhook("T", "B", ev, True, wenv)
     p = json.loads(r["body"])
     check("webhook: JSON with state/source/id/window/elapsed and bearer token",
-          r["url"] == wenv["CLAUDE_CLI_MCP_WEBHOOK_URL"] and r["headers"]["Authorization"] == "Bearer wh_secret"
+          r["url"] == wenv["FLEETDECK_WEBHOOK_URL"] and r["headers"]["Authorization"] == "Bearer wh_secret"
           and p["state"] == "done" and p["source"] == "send_to_session" and p["id"] == SID
           and p["elapsed_s"] == 125 and p["answer_first_line"] == "All 42 tests passed.")
-    p = json.loads(server._build_webhook("T", "B", ev, False, {"CLAUDE_CLI_MCP_WEBHOOK_URL": "u"})["body"])
+    p = json.loads(server._build_webhook("T", "B", ev, False, {"FLEETDECK_WEBHOOK_URL": "u"})["body"])
     check("webhook: include_text=0 leaves out instruction/answer", "instruction" not in p and "answer_first_line" not in p)
 
 

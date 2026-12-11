@@ -19,17 +19,17 @@ for d in (HOME / "Projects/app/src", OUTSIDE / "secret", TMP / "state", TMP / "p
 
 os.environ.update(
     HOME=str(HOME),
-    CLAUDE_CLI_MCP_CWD=str(HOME / "Projects"),
-    CLAUDE_CLI_MCP_STATE=str(TMP / "state"),
-    CLAUDE_CLI_MCP_PROJECTS_DIR=str(TMP / "projects"),
-    CLAUDE_CLI_MCP_REGISTRY_DIR=str(TMP / "reg"),
-    CLAUDE_CLI_MCP_NO_FALLBACK="1",
+    FLEETDECK_CWD=str(HOME / "Projects"),
+    FLEETDECK_STATE=str(TMP / "state"),
+    FLEETDECK_PROJECTS_DIR=str(TMP / "projects"),
+    FLEETDECK_REGISTRY_DIR=str(TMP / "reg"),
+    FLEETDECK_NO_FALLBACK="1",
 )
-for k in ("CLAUDE_CLI_MCP_ALLOWED_ROOTS", "CLAUDE_CLI_MCP_ALLOW_UNRESTRICTED_BASH", "CLAUDE_CLI_MCP_ALLOW_BROAD_WRITE"):
+for k in ("FLEETDECK_ALLOWED_ROOTS", "FLEETDECK_ALLOW_UNRESTRICTED_BASH", "FLEETDECK_ALLOW_BROAD_WRITE"):
     os.environ.pop(k, None)
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-sys.modules.pop("server", None)  # each test file gets its own server module (paths are read at import)
-import server  # noqa: E402
+sys.modules.pop("fleetdeck_mcp", None)  # each test file gets its own server module (paths are read at import)
+import fleetdeck_mcp as server  # noqa: E402
 
 ENV = dict(os.environ)  # restored by conftest while this file's tests run
 
@@ -66,10 +66,10 @@ def test_working_folder_default_root_home():
     check("default roots are the home folder", server._allowed_roots() == [HOME])
     check("a folder under ~/Projects is allowed", allowed(server._check_cwd, str(HOME / "Projects/app")))
     check("'~' paths are expanded", server._check_cwd("~/Projects/app") == HOME / "Projects/app")
-    check("no cwd falls back to CLAUDE_CLI_MCP_CWD", server._check_cwd(None) == HOME / "Projects")
+    check("no cwd falls back to FLEETDECK_CWD", server._check_cwd(None) == HOME / "Projects")
     check("home itself is allowed", allowed(server._check_cwd, str(HOME)))
     check("a folder outside home is refused, naming the env var",
-          refused(server._check_cwd, str(OUTSIDE), must_contain=("outside the allowed roots", "CLAUDE_CLI_MCP_ALLOWED_ROOTS")))
+          refused(server._check_cwd, str(OUTSIDE), must_contain=("outside the allowed roots", "FLEETDECK_ALLOWED_ROOTS")))
     check("'/' is refused", refused(server._check_cwd, "/"))
     check("a symlink escaping home is refused",
           refused(server._check_cwd, str(HOME / "Projects/escape"), must_contain=("symlink",)))
@@ -83,16 +83,16 @@ def test_working_folder_default_root_home():
           (TMP / "home-evil").mkdir() or refused(server._check_cwd, str(TMP / "home-evil")))
 
 
-# --- working folder: CLAUDE_CLI_MCP_ALLOWED_ROOTS ---------------------------------------------------
+# --- working folder: FLEETDECK_ALLOWED_ROOTS ---------------------------------------------------
 def test_working_folder_claude_cli_mcp_allowed_roots():
-    os.environ["CLAUDE_CLI_MCP_ALLOWED_ROOTS"] = os.pathsep.join([str(HOME / "Projects/app"), str(OUTSIDE)])
+    os.environ["FLEETDECK_ALLOWED_ROOTS"] = os.pathsep.join([str(HOME / "Projects/app"), str(OUTSIDE)])
     check("configured roots are used", server._allowed_roots() == [HOME / "Projects/app", OUTSIDE])
     check("a folder in the second root is allowed", allowed(server._check_cwd, str(OUTSIDE / "secret")))
     check("home is no longer allowed once roots are set", refused(server._check_cwd, str(HOME)))
     check("the symlink into an allowed root is now allowed", allowed(server._check_cwd, str(HOME / "Projects/escape")))
-    os.environ["CLAUDE_CLI_MCP_ALLOWED_ROOTS"] = f" {os.pathsep} "
+    os.environ["FLEETDECK_ALLOWED_ROOTS"] = f" {os.pathsep} "
     check("an empty roots setting falls back to home", server._allowed_roots() == [HOME])
-    del os.environ["CLAUDE_CLI_MCP_ALLOWED_ROOTS"]
+    del os.environ["FLEETDECK_ALLOWED_ROOTS"]
 
 
 # --- run_task and open_cli_window use the same check -------------------------------------------------
@@ -127,9 +127,9 @@ def test_allowed_tools():
     for r in OK_RULES:
         check(f"allowed: {r}", allowed(server._check_allowed_tools, r))
     for r in BASH_BAD:
-        check(f"refused: {r}", refused(server._check_allowed_tools, [r], must_contain=("CLAUDE_CLI_MCP_ALLOW_UNRESTRICTED_BASH=1",)))
+        check(f"refused: {r}", refused(server._check_allowed_tools, [r], must_contain=("FLEETDECK_ALLOW_UNRESTRICTED_BASH=1",)))
     for r in WRITE_BAD:
-        check(f"refused: {r}", refused(server._check_allowed_tools, [r], must_contain=("CLAUDE_CLI_MCP_ALLOW_BROAD_WRITE=1",)))
+        check(f"refused: {r}", refused(server._check_allowed_tools, [r], must_contain=("FLEETDECK_ALLOW_BROAD_WRITE=1",)))
     check("rules hidden in a comma/space-separated item are found",
           refused(server._check_allowed_tools, ["Read,Bash"]) and refused(server._check_allowed_tools, ["Read Bash(*)"]))
     check("parentheses with spaces are not split", allowed(server._check_allowed_tools, ["Bash(git log --oneline:*)"]))
@@ -139,18 +139,18 @@ def test_allowed_tools():
     check("run_task refuses unrestricted Bash before starting anything",
           (n := len(started)) is not None and refused(server.run_task, "hi", allowed_tools=["Bash"]) and len(started) == n)
 
-    os.environ["CLAUDE_CLI_MCP_ALLOW_UNRESTRICTED_BASH"] = "1"
-    check("CLAUDE_CLI_MCP_ALLOW_UNRESTRICTED_BASH=1 allows unrestricted Bash",
+    os.environ["FLEETDECK_ALLOW_UNRESTRICTED_BASH"] = "1"
+    check("FLEETDECK_ALLOW_UNRESTRICTED_BASH=1 allows unrestricted Bash",
           all(allowed(server._check_allowed_tools, [r]) for r in BASH_BAD))
     check("... but not broad writes", refused(server._check_allowed_tools, ["Edit(//**)"]))
-    os.environ["CLAUDE_CLI_MCP_ALLOW_UNRESTRICTED_BASH"] = "true"
+    os.environ["FLEETDECK_ALLOW_UNRESTRICTED_BASH"] = "true"
     check("only the value 1 lifts the restriction", refused(server._check_allowed_tools, ["Bash"]))
-    del os.environ["CLAUDE_CLI_MCP_ALLOW_UNRESTRICTED_BASH"]
-    os.environ["CLAUDE_CLI_MCP_ALLOW_BROAD_WRITE"] = "1"
-    check("CLAUDE_CLI_MCP_ALLOW_BROAD_WRITE=1 allows broad writes",
+    del os.environ["FLEETDECK_ALLOW_UNRESTRICTED_BASH"]
+    os.environ["FLEETDECK_ALLOW_BROAD_WRITE"] = "1"
+    check("FLEETDECK_ALLOW_BROAD_WRITE=1 allows broad writes",
           all(allowed(server._check_allowed_tools, [r]) for r in WRITE_BAD))
     check("... but not unrestricted Bash", refused(server._check_allowed_tools, ["Bash"]))
-    del os.environ["CLAUDE_CLI_MCP_ALLOW_BROAD_WRITE"]
+    del os.environ["FLEETDECK_ALLOW_BROAD_WRITE"]
 
 
 if __name__ == "__main__":
