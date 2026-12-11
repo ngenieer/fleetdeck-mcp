@@ -27,7 +27,7 @@ The Claude app's Code tab and Remote Control let you step *into* one Claude Code
 
 > **Heads-up:** several features read Claude Code's *internal*, undocumented files (session transcripts and the window registry). A Claude Code update can change them. The server detects this and degrades loudly instead of returning wrong results — see [When the formats break](#when-the-formats-break).
 
-Design history and field observations are in [NOTES.md](NOTES.md).
+Design history and field observations are in [NOTES.md](NOTES.md); the plan for supporting other coding agents is in [docs/adapters.md](docs/adapters.md).
 
 ## Tools
 
