@@ -30,7 +30,7 @@ Dates are month-day (all 2026). "Owner" is the maintainer of this repo.
 - `target_label` is built only from clues a person can recognize: window name · app · folder · the last instruction typed in that window. Session IDs aren't visible in a window, so they're not shown in descriptions or the dialog (duplicates are numbered instead).
 - Matching compares only the stable leading part (name, app, folder), so a changed last instruction doesn't cause a refusal. The idle/busy status was dropped from that stable part.
 
-## 12-10 — Direct socket delivery rejected
+## 12-10 — Direct socket delivery rejected (superseded 12-11, see below)
 
 Decided not to write to `cc-socks/<pid>.sock` directly. The receiver verifies the sending process (pid and start time) and each session publishes its own auth key (`~/.claude/sessions/<pid>.<hash>.key`, mode 0600), so sending directly would require impersonating a Claude Code session. The format is also private, and the logic inside the executable can't easily be read.
 
@@ -55,6 +55,18 @@ Decided not to write to `cc-socks/<pid>.sock` directly. The receiver verifies th
 - `open_cli_window` also waits for the answer to the first instruction (`wait_reply_seconds`, default 40, max 50). The first instruction goes in as a command-line argument and is recorded as typed input, so the reply is anchored on that input rather than a peer message.
 - Launching `claude` directly from the terminal made the SessionStart hook fail with `node: not found`. Windows are now launched via `bash -lic 'exec "$@"' … claude …` so PATH matches an interactive shell (e.g. fnm's node).
 - `placement="tab"` (observed 12-10): the new tab attaches to the active Ptyxis window; which window can't be chosen.
+
+## 12-11 — Direct inbox-socket delivery adopted
+
+Re-examined against the official cross-session messaging page (code.claude.com/docs/en/cross-session-messaging) and tested on disposable sessions only (hidden pty sessions, never the user's windows). This supersedes the 12-10 decision: on Linux no impersonation and no token are needed.
+
+- Socket path: each registry entry `~/.claude/sessions/<pid>.json` has `messagingSocketPath` (plus `peerProtocol: 1`, `peerFeatures`). It is `/run/user/<uid>/cc-socks/<pid>.sock` here, but sessions started without `XDG_RUNTIME_DIR` (e.g. from Desktop) used `/tmp/cc-socks/<pid>.sock`, so the path must be read, not built.
+- Wire format (undocumented; observed once by tracing a helper `claude -p` that sent with `SendMessage`, 2.1.345): optional `{"type":"auth","token":…}` line, then `{"msgV":1,"msg_id":<uuid>,"type":"user","priority":"next","from":"uds:…","message":{"role":"user","content":"<cross-session-message from=… from-name=… from-mode=\"prompting\">\n<body>\n</cross-session-message>"}}`. No acknowledgement on the socket; malformed lines are dropped silently.
+- The receiver reads `from-name`/`from-mode` from the content as given (so any same-user process can claim any name — the server uses the fixed name `claude-cli-mcp`), and records the writer's real pid/start time from the socket (`verifiedPeerPid`, `verifiedPeerProcStart`). Without `from`, the reply address shows as `unknown`.
+- A receiver in default mode with default settings delivered immediately (no approval). Holding by bypassing receivers is from the docs only — not tested (no bypass-mode session was started on purpose).
+- Measured (2.1.345, haiku receiver): socket write < 1 ms, confirmed in the transcript ≈ 0.25 s (idle and busy receivers alike); helper fallback ≈ 5.6 s on top of the 5 s confirmation wait (≈ 10.7 s total). The helper alone: ≈ 3.9 s, $0.0011.
+- Busy receivers: an `enqueue` queue-operation record with the content is written on arrival. The message is then **injected into the running turn** as an `attachment` of type `queued_command` carrying the same `origin` — no peer `user` record is written, and the answer may share a text block with the earlier work. Before 12-11 the reply reader only looked at peer `user` records, so such replies were missed for helper-sent messages too; `_peer_origin` now recognizes both shapes.
+- A brand-new window has no transcript file until its first message; delivery confirmation now waits for it to appear.
 
 ## Translation note
 

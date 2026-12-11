@@ -768,14 +768,29 @@ def _open_sessions_registry() -> dict[str, dict]:
 _LAST_SCAN = 4 * 1024 * 1024  # a window with large tool output may have no human input within the last 256KB (observed on a P0 window, 12-10)
 
 
+def _peer_origin(r: dict) -> dict | None:
+    """The origin of a message from another session, or None. Two shapes (observed on 2.1.345):
+    - a user record with origin.kind == "peer" — the message started a turn (receiver was idle);
+    - an attachment of type "queued_command" carrying that origin — the message arrived while the receiver was
+      busy and was injected into the running turn (no user record is written for it)."""
+    if r.get("type") == "user":
+        org = r.get("origin")
+    elif r.get("type") == "attachment" and isinstance(r.get("attachment"), dict) \
+            and r["attachment"].get("type") == "queued_command":
+        org = r["attachment"].get("origin")
+    else:
+        return None
+    return org if isinstance(org, dict) and org.get("kind") == "peer" else None
+
+
 def _last_inputs(tail: list[dict]) -> dict:
     """The last instruction a person typed and the last message received from another session. Both as (text, time)."""
     typed = received = None
     for r in reversed(tail):
         if typed is None and (t := _user_text(r)):
             typed = {"text": t, "at": _local_ts(r.get("timestamp", ""))}
-        org = r.get("origin") if isinstance(r.get("origin"), dict) else {}
-        if received is None and r.get("type") == "user" and org.get("kind") == "peer":
+        org = _peer_origin(r) or {}
+        if received is None and org:
             body = str(org.get("body") or "")
             for note in (globals().get("REPLY_NOTE", ""), *globals().get("_LEGACY_REPLY_NOTES", ())):
                 if note and body.endswith(note):
@@ -901,8 +916,8 @@ def read_cli_session(
             continue
         ts = _local_ts(r.get("timestamp"))
         t = r.get("type")
-        org = r.get("origin") if isinstance(r.get("origin"), dict) else {}
-        if t == "user" and org.get("kind") == "peer":  # message sent by another session (SendMessage)
+        org = _peer_origin(r) or {}
+        if org:  # message sent by another session (SendMessage / inbox socket), incl. ones injected mid-turn
             items.append({"t": ts, "role": "peer", "from": org.get("name"),
                           "text": str(org.get("body") or "")[:cap]})
         elif (u := _user_text(r)) is not None:
@@ -1046,8 +1061,8 @@ def _find_peer_delivery(f: Path, body: str, since_ts: float) -> dict | None:
     """Find, in the receiving window's transcript, a peer message with the same body that arrived after since_ts."""
     want = _norm(body)
     for r in reversed(_read_tail(f, 2 * 1024 * 1024)):
-        org = r.get("origin") if isinstance(r.get("origin"), dict) else {}
-        if r.get("type") != "user" or org.get("kind") != "peer":
+        org = _peer_origin(r)
+        if not org:
             continue
         try:
             ts = datetime.fromisoformat(r["timestamp"].replace("Z", "+00:00")).timestamp()
@@ -1096,8 +1111,8 @@ def _reply_scan(f: Path, body: str | None = None, since_ts: float = 0.0, typed: 
                 idx = i
                 break
             continue
-        org = r.get("origin") if isinstance(r.get("origin"), dict) else {}
-        if r.get("type") != "user" or org.get("kind") != "peer":
+        org = _peer_origin(r)
+        if not org:
             continue
         ts = _ts(r)
         if ts is not None and ts < since_ts - 5:
@@ -1108,7 +1123,7 @@ def _reply_scan(f: Path, body: str | None = None, since_ts: float = 0.0, typed: 
     if idx is None:
         return {"found": False}
     peer = recs[idx]
-    anchor_text = (_user_text(peer) if typed is not None else str((peer.get("origin") or {}).get("body") or ""))
+    anchor_text = (_user_text(peer) if typed is not None else str((_peer_origin(peer) or {}).get("body") or ""))
     texts, done, ended_by = [], False, None
     for r in recs[idx + 1:]:
         if r.get("isSidechain"):
@@ -1314,8 +1329,211 @@ def _form_elicitation_supported(ctx: Context) -> bool:
     return not (getattr(e, "form", None) is None and getattr(e, "url", None) is not None)
 
 
+# ---------------------------------------------------------------------------
+# Direct delivery to the receiving session's inbox socket.
+# PRIVATE-FORMAT DEPENDENCY: the message line below is not documented by Claude Code. It was observed from a real
+# SendMessage on Claude Code 2.1.345 (peerProtocol 1, "msgV": 1). Everything that knows the wire format is in
+# _peer_wire_line, so a format change only needs to be fixed there. Delivery is always confirmed against the
+# receiver's transcript, and anything unconfirmed falls back to the helper session (SendMessage).
+# ---------------------------------------------------------------------------
+
+SOCKET_FROM_NAME = "claude-cli-mcp"  # fixed and honest: never borrow a real session's name
+SOCKET_PEER_PROTOCOL = 1             # the only peerProtocol whose format we know
+SOCKET_CONFIRM_SECONDS = 5.0
+_CSM_TAG = re.compile(r"</?\s*cross-session-message\b", re.I)
+
+
+def _delivery_mode() -> str:
+    m = os.environ.get("CLAUDE_CLI_MCP_DELIVERY", "auto").strip().lower()
+    return m if m in ("auto", "socket", "helper") else "auto"
+
+
+def _peer_wire_line(body: str, msg_id: str) -> bytes:
+    """The one place that knows the inbox wire format (msgV 1). No auth line: it is optional on Linux, and this
+    server never reads other sessions' tokens. No reply address: replies are read from the transcript instead."""
+    if _CSM_TAG.search(body):
+        raise ValueError("message can't contain <cross-session-message> tags")
+    content = (f'<cross-session-message from-name="{SOCKET_FROM_NAME}" from-mode="prompting">\n'
+               f"{body}\n</cross-session-message>")
+    msg = {"msgV": 1, "msg_id": msg_id, "type": "user", "priority": "next",
+           "message": {"role": "user", "content": content}}
+    return (json.dumps(msg, ensure_ascii=False) + "\n").encode()
+
+
+def _registry_entry(sid: str) -> dict | None:
+    """Raw registry entry of an open window, with the same pid/procStart check as _open_sessions_registry."""
+    for j in CLI_REGISTRY_DIR.glob("*.json"):
+        try:
+            d = json.loads(j.read_text())
+            pid = int(d["pid"])
+        except (OSError, json.JSONDecodeError, KeyError, ValueError):
+            continue
+        if str(d.get("sessionId", "")).lower() == sid and _proc_start(pid) == str(d.get("procStart")):
+            return d
+    return None
+
+
+def _socket_target(sid: str | None) -> tuple[str | None, str | None]:
+    """→ (socket path, None) if direct delivery is possible, else (None, reason)."""
+    if not sid:
+        return None, "the window isn't paired with a session ID (registry fallback)"
+    d = _registry_entry(sid)
+    if d is None:
+        return None, "the window's registry entry is gone"
+    if d.get("peerProtocol") != SOCKET_PEER_PROTOCOL:
+        return None, f"unknown peerProtocol {d.get('peerProtocol')!r} (known: {SOCKET_PEER_PROTOCOL})"
+    path = d.get("messagingSocketPath")
+    if not path:
+        return None, "the registry entry has no messagingSocketPath"
+    try:
+        import stat as _stat
+        if not _stat.S_ISSOCK(os.stat(path).st_mode):
+            return None, "messagingSocketPath is not a socket"
+    except OSError:
+        return None, "messagingSocketPath doesn't exist"
+    return path, None
+
+
+def _socket_send(path: str, line: bytes) -> None:
+    import socket
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(5)
+        s.connect(path)
+        s.sendall(line)
+
+
+def _receiver_permission_mode(f: Path) -> str | None:
+    return next((r.get("permissionMode") for r in reversed(_read_tail(f, 1024 * 1024))
+                 if r.get("type") == "permission-mode"), None)
+
+
+def _socket_confirm(f: Path, body: str, msg_id: str, since_ts: float) -> dict | None:
+    """Did our message arrive? A peer record with our msg_id (or body), or — while the receiver is busy — an
+    'enqueue' queue record carrying our body (written on arrival, before the message is handed to Claude)."""
+    want = _norm(body)
+    for r in reversed(_read_tail(f, 2 * 1024 * 1024)):
+        ts = _ts(r)
+        if ts is not None and ts < since_ts - 5:
+            break
+        org = _peer_origin(r)
+        if org:
+            got = _norm(str(org.get("body") or ""))
+            if org.get("msg_id") == msg_id or got == want:
+                out = {"exact": got == want, "at": _local_ts(r.get("timestamp")), "stage": "delivered"}
+                if not out["exact"]:
+                    out["received"] = got[:300]
+                return out
+        if r.get("type") == "queue-operation" and r.get("operation") == "enqueue" and want and want in _norm(str(r.get("content") or "")):
+            return {"exact": True, "at": _local_ts(r.get("timestamp")), "stage": "queued"}
+    return None
+
+
+def _deliver_socket(sid: str, path: str, message: str) -> dict:
+    """Write one message to the inbox socket and confirm it. Returns
+    {"ok": True, hit, msg_id} | {"ok": False, "reason", "held": bool, "retry_safe": bool, msg_id}."""
+    def transcript() -> Path | None:  # a window that hasn't received anything yet may have no transcript file
+        try:
+            return _resolve_session(sid)
+        except ValueError:
+            return None
+
+    f = transcript()
+    msg_id = str(uuid.uuid4())
+    mode = _receiver_permission_mode(f) if f else None
+    since = time.time()
+    try:
+        _socket_send(path, _peer_wire_line(message, msg_id))
+    except OSError as e:
+        # nothing was written (or the write failed outright), so the helper can't duplicate it
+        return {"ok": False, "reason": f"socket write failed ({type(e).__name__})", "held": False,
+                "retry_safe": True, "msg_id": msg_id}
+    t0 = time.time()
+    deadline = t0 + SOCKET_CONFIRM_SECONDS
+    while True:
+        f = f or transcript()
+        hit = _socket_confirm(f, message, msg_id, since) if f else None
+        if hit:
+            _log("socket_delivered", sid=sid, stage=hit["stage"], ms=round((time.time() - t0) * 1000))
+            return {"ok": True, "hit": hit, "msg_id": msg_id, "confirm_ms": round((time.time() - t0) * 1000)}
+        status, waiting_for = _window_state(sid)
+        if mode in ("bypassPermissions", "plan") or status == "waiting":
+            # A bypassing receiver holds messages from senders that don't claim to bypass; the helper is a
+            # prompting sender too, so resending would only queue a second copy behind the same approval.
+            why = (f"the receiving window is in {mode} mode, so it holds incoming messages for approval"
+                   if mode in ("bypassPermissions", "plan") else
+                   f"the receiving window is waiting for a confirmation ({waiting_for or 'unknown'})")
+            if time.time() >= deadline:
+                return {"ok": False, "reason": f"not confirmed: {why}", "held": True, "retry_safe": False,
+                        "msg_id": msg_id}
+        elif time.time() >= deadline:
+            break
+        time.sleep(0.25)
+    # last look right before handing over to the helper, so a late arrival isn't sent twice
+    time.sleep(0.5)
+    f = f or transcript()
+    hit = _socket_confirm(f, message, msg_id, since) if f else None
+    if hit:
+        return {"ok": True, "hit": hit, "msg_id": msg_id, "confirm_ms": round((time.time() - t0) * 1000)}
+    return {"ok": False, "reason": f"not seen in the receiving transcript within {SOCKET_CONFIRM_SECONDS:g}s",
+            "held": False, "retry_safe": True, "msg_id": msg_id}
+
+
+def _socket_delivery_check() -> dict:
+    """For self_check: can direct socket delivery be used right now?"""
+    wins = []
+    for sid, v in _open_sessions_registry().items():
+        d = _registry_entry(sid) or {}
+        path, why = _socket_target(sid)
+        wins.append({"window_name": v.get("window_name"), "version": d.get("version"),
+                     "peer_protocol": d.get("peerProtocol"), "socket_ok": path is not None,
+                     **({"problem": why} if why else {})})
+    usable = sum(w["socket_ok"] for w in wins)
+    mode = _delivery_mode()
+    return {
+        "mode": mode, "known_peer_protocol": SOCKET_PEER_PROTOCOL,
+        "open_windows": len(wins), "socket_usable": usable, "windows": wins,
+        "status": ("off (CLAUDE_CLI_MCP_DELIVERY=helper)" if mode == "helper"
+                   else "ok" if wins and usable == len(wins)
+                   else "partial: some windows will use the helper" if usable
+                   else "no open windows" if not wins
+                   else "unavailable: every window will use the helper"),
+    }
+
+
 def _deliver(opt: dict, message: str, wait_seconds: int) -> dict:
+    """Deliver a message: directly to the inbox socket when possible (CLAUDE_CLI_MCP_DELIVERY=auto|socket|helper),
+    otherwise — or when the socket delivery isn't confirmed — through the helper session (SendMessage)."""
+    sid = opt["sid"]
     name = (opt.get("window_name") or "").strip()
+    mode = _delivery_mode()
+    via, fallback_reason, sock = None, None, None
+    if mode != "helper":
+        path, why = _socket_target(sid)
+        if path:
+            sock = _deliver_socket(sid, path, message)
+            if sock["ok"] or not sock["retry_safe"] or mode == "socket":
+                via = "socket"
+            else:
+                fallback_reason = sock["reason"]
+        elif mode == "socket":
+            raise ValueError(f"Direct socket delivery isn't possible for this window: {why}. "
+                             "Unset CLAUDE_CLI_MCP_DELIVERY (or set it to auto) to fall back to the helper session.")
+        else:
+            fallback_reason = why
+    if via == "socket":
+        hit = sock.get("hit")
+        out = _deliver_result(opt, sid, name, hit, None, None)
+        out.update({"via": "socket", "fallback_reason": None, "msg_id": sock["msg_id"]})
+        if hit:
+            out["confirm_ms"] = sock["confirm_ms"]
+            if hit["stage"] == "queued":
+                out["note"] = "Queued in the receiving window; it will be handed to Claude when its current work finishes."
+        else:
+            out["socket_problem"] = sock["reason"]
+            out["note"] = ("Written to the receiving window's inbox but not confirmed. Not resent, to avoid a duplicate"
+                           + (" — the user must approve the held message in that window." if sock["held"] else "."))
+            out["held_for_approval"] = sock["held"]
+        return out
     if not name:
         raise ValueError("The receiving window has no name, so the message can't be sent")
     same = [o for o in _window_options() if (o.get("window_name") or "").strip() == name]
@@ -1327,8 +1545,18 @@ def _deliver(opt: dict, message: str, wait_seconds: int) -> dict:
         "dontAsk", ["ListAgents", "SendMessage"], None, SEND_MODEL, _SEND_ARGS,
     )
     st = _wait(task_id, wait_seconds)
-    sid = opt["sid"]
-    hit = _find_peer_delivery(_resolve_session(sid), message, since) if sid else None
+    try:
+        hit = _find_peer_delivery(_resolve_session(sid), message, since) if sid else None
+    except ValueError:  # still no transcript for that window
+        hit = None
+    out = _deliver_result(opt, sid, name, hit, task_id, st)
+    out.update({"via": "socket→helper" if sock else "helper", "fallback_reason": fallback_reason})
+    if sock:
+        out["msg_id"] = sock["msg_id"]
+    return out
+
+
+def _deliver_result(opt: dict, sid: str | None, name: str, hit: dict | None, task_id: str | None, st: dict | None) -> dict:
     out = {
         "target_session_id": sid,
         "target_window": name,
@@ -1343,8 +1571,8 @@ def _deliver(opt: dict, message: str, wait_seconds: int) -> dict:
            if opt.get("window_status") == "waiting" else {}),
         "delivered": bool(hit),
         "helper_task_id": task_id,
-        "helper_status": st["status"],
-        "helper_result": st.get("result") or st.get("error"),
+        "helper_status": st["status"] if st else "not_used",
+        "helper_result": (st.get("result") or st.get("error")) if st else None,
     }
     if not sid:
         out["delivered"] = None
@@ -1354,7 +1582,7 @@ def _deliver(opt: dict, message: str, wait_seconds: int) -> dict:
         out["exact_match"] = hit["exact"]
         if not hit["exact"]:
             out["received_text"] = hit.get("received")
-    elif st["status"] == "running":
+    elif st and st["status"] == "running":
         out["note"] = "The helper session is still running. Check delivery with get_task(helper_task_id), then read_cli_session."
     return out
 
@@ -1382,7 +1610,10 @@ _SEND_DOC_DIALOG = """Send a message to a Claude Code window that is open right 
       window can't answer with SendMessage (the helper session ends after delivery), so the server reads the answer from that
       window's transcript and returns it as reply.
       If reply_status=still_working, fetch it later with get_reply(cli_session_id=target_session_id).
-    - Internally runs one short helper session (claude -p, haiku by default, messaging tools only) (about 4 seconds).
+    - Delivery: written straight to the receiving window's inbox socket (about 0.2 s, no model involved), confirmed
+      against its transcript; if that isn't possible or isn't confirmed within 5 s, a short helper session
+      (claude -p, haiku by default, messaging tools only, about 4 s) sends it instead. The result's via says which
+      ("socket" | "helper" | "socket→helper") and fallback_reason why. The sender shows as "claude-cli-mcp".
     - notify: when the server has notifications configured, it pushes a notice when that window finishes answering
       (or stops for a confirmation). Default true; false = no notice for this message. The result then has a "notify" key.
     """
@@ -1412,7 +1643,10 @@ _SEND_DOC_PICKER = """Send a message to a Claude Code window that is open right 
       window can't answer with SendMessage (the helper session ends after delivery), so the server reads the answer from that
       window's transcript and returns it as reply.
       If reply_status=still_working, fetch it later with get_reply(cli_session_id=target_session_id).
-    - Internally runs one short helper session (claude -p, haiku by default, messaging tools only) (about 4 seconds).
+    - Delivery: written straight to the receiving window's inbox socket (about 0.2 s, no model involved), confirmed
+      against its transcript; if that isn't possible or isn't confirmed within 5 s, a short helper session
+      (claude -p, haiku by default, messaging tools only, about 4 s) sends it instead. The result's via says which
+      ("socket" | "helper" | "socket→helper") and fallback_reason why. The sender shows as "claude-cli-mcp".
     - notify: when the server has notifications configured, it pushes a notice when that window finishes answering
       (or stops for a confirmation). Default true; false = no notice for this message. The result then has a "notify" key.
     """
@@ -1434,6 +1668,8 @@ async def send_to_session(
         raise ValueError("message is empty")
     if len(message) > 4000:
         raise ValueError("message is limited to 4000 characters")
+    if _CSM_TAG.search(message):
+        raise ValueError("message can't contain <cross-session-message> tags (they clash with the message envelope)")
     if re.search(r"</?\s*(body|target)\s*>", message, re.I):
         raise ValueError("message can't contain <body> or <target> tags (they clash with the relay template)")
 
@@ -1524,6 +1760,11 @@ async def send_to_session(
     if out.get("delivered") and wait_reply_seconds > 0:
         out.update(await anyio.to_thread.run_sync(
             lambda: _wait_reply(chosen["sid"], full, sent_at, min(wait_reply_seconds, 120))))
+        if out.get("reply_status") == "message_not_found" and out.get("via") == "socket":
+            # queued behind the receiver's current work: it reaches the transcript as a message only when dequeued
+            out["reply_status"] = "still_working"
+            out["reply_note"] = ("The message is queued in that window behind its current work. "
+                                 "Fetch the answer later with get_reply(cli_session_id=...).")
     out["sent"] = True
     out["confirmed"] = confirmed
     out["chosen_by_user"] = chosen["label"]
@@ -2065,6 +2306,10 @@ def self_check() -> dict:
     out["transcripts"] = {"status": worst, "sampled": tchecks}
     out["desktop_sessions_dir"] = DESKTOP_SESSIONS_DIR.exists()
     try:
+        out["socket_delivery"] = _socket_delivery_check()
+    except Exception as e:  # noqa: BLE001 — informational only
+        out["socket_delivery"] = {"status": f"check failed ({type(e).__name__})"}
+    try:
         STATE_DIR.mkdir(parents=True, exist_ok=True)
         (STATE_DIR / ".w").write_text("x"); (STATE_DIR / ".w").unlink()
         out["state_dir_writable"] = True
@@ -2077,6 +2322,8 @@ def self_check() -> dict:
     out["effects"] = {
         "read_cli_session": {"ok": "normal", "degraded": "format_warning in results", "broken": "refused with an error"}[worst],
         "open_windows": "registry files" if out["registry"]["status"] != "broken" else "ListAgents fallback (about $0.005 per lookup, 30s cache)",
+        "send_to_session": ("helper session only" if out["socket_delivery"].get("mode") == "helper"
+                            else "inbox socket, helper session as fallback"),
     }
     return out
 

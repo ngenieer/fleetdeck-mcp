@@ -61,11 +61,25 @@ The lift variables must be exactly `1`, and are read from the server's environme
 
 ## Sending messages to open windows
 
-`send_to_session` uses Claude Code's inter-session messaging (`SendMessage`). It runs one short helper `claude -p` session (haiku by default, `CLAUDE_CLI_MCP_SEND_MODEL`) with `dontAsk`, `--tools ListAgents SendMessage`, `--strict-mcp-config` and `--no-session-persistence` — about 4 seconds and roughly $0.005 API-equivalent per message. Claude Code adds a notice on the receiving side telling it to refuse privilege escalation. If two open windows share the same name, sending is refused.
+`send_to_session` delivers in one of two ways (the result's `via` says which):
 
-Delivery is verified by matching the body against the receiving window's transcript (`delivered`).
+- **Inbox socket (default).** Every running Claude Code session listens on an inbox socket, whose path it publishes as `messagingSocketPath` in its registry entry `~/.claude/sessions/<pid>.json`. The server writes the message straight to that socket — about 0.2 s, no model involved, no cost. The path is always read from the registry (never built by hand), after the same session ID / pid / start-time check used everywhere else. No auth line is sent and no other session's token is read; the sender shows up in the receiving window as **`claude-cli-mcp`** (fixed — the server never borrows a real session's name), in the *prompting* permission class.
+- **Helper session (fallback).** One short `claude -p` session (haiku by default, `CLAUDE_CLI_MCP_SEND_MODEL`) with `dontAsk`, `--tools ListAgents SendMessage`, `--strict-mcp-config` and `--no-session-persistence` sends it with the official `SendMessage` tool — about 4 seconds and roughly $0.001–0.005 API-equivalent per message. If two open windows share the same name, this path refuses to send.
 
-The server does **not** write to Claude Code's peer sockets (`cc-socks/<pid>.sock`) directly: the receiver verifies the sending process and each session publishes its own auth key, so sending directly would mean impersonating a Claude Code session, and the format is private.
+Every delivery is confirmed against the receiving window's transcript (`delivered`, `exact_match`): a message record with the same body, or — when the receiver is busy — the queue record written as the message arrives (the result then notes that it's queued). With the default `CLAUDE_CLI_MCP_DELIVERY=auto`:
+
+1. If the window has no usable socket (no `messagingSocketPath`, a `peerProtocol` other than 1, the socket file is gone) → helper from the start (`via: "helper"`, `fallback_reason` says why).
+2. Otherwise write to the socket and wait up to 5 s for confirmation (`via: "socket"`, `confirm_ms`).
+3. Not confirmed → look once more (so a late arrival isn't sent twice), then resend through the helper (`via: "socket→helper"`, `fallback_reason`).
+4. Except when the receiver will hold it for approval — its transcript says it's in `bypassPermissions` (or `plan`) mode, or it's stopped on a confirmation. A bypassing receiver holds messages from prompting senders, and the helper is one too, so a resend would only queue a duplicate: the result says `held_for_approval: true` and nothing is resent.
+
+`CLAUDE_CLI_MCP_DELIVERY=socket` never uses the helper (refuses if there's no usable socket); `helper` always uses it (the previous behavior). Results keep all earlier keys; on the socket path `helper_task_id`/`helper_result` are `null` and `helper_status` is `"not_used"`. New keys: `via`, `fallback_reason`, `msg_id`, and depending on the case `confirm_ms`, `socket_problem`, `held_for_approval`.
+
+> **Private-format warning.** Claude Code documents that scripts may post into a session's inbox, but not the message line itself. The format used here (`{"msgV":1,"msg_id",…,"type":"user","priority":"next","message":{…<cross-session-message from-name=… from-mode=…>…}}`) was observed from a real `SendMessage` on Claude Code 2.1.345 (`peerProtocol` 1) and may change without notice. A changed format shows up as "not confirmed", which falls back to the helper session automatically; `self_check` reports each open window's `peerProtocol` and whether its socket is usable. To opt out entirely, set `CLAUDE_CLI_MCP_DELIVERY=helper`.
+
+Either way, Claude Code adds a notice on the receiving side telling it to refuse privilege escalation, and the receiving window's own `crossSessionInbound` setting applies (a window set to `refuse` drops the message, which then shows as not delivered).
+
+A message that arrives while the receiver is busy is injected into its running turn rather than starting a new one; the server reads those too (as peer messages in `read_cli_session`, and for `reply`/`get_reply`). If the receiver answers it in the same text as its earlier work, the reply contains both.
 
 ### Choosing the receiving window
 
@@ -183,7 +197,8 @@ Add `--scope user` to make it available in every project, and `-e NAME=value` to
 | `CLAUDE_CLI_MCP_STATE` | `~/.local/state/claude-cli-mcp` | Where task results (`tasks/<id>/`) and `opened_windows.json` are stored. |
 | `CLAUDE_CLI_MCP_CONFIRM` | `auto` | How the receiving window for `send_to_session` is confirmed. `auto`: client elicitation form if supported, otherwise the desktop dialog. `native`: same as `auto`. `client-approval`: no desktop dialog; rely on the client's own selection UI (the server only checks that `target` and `target_label` match). Any other value: send only via an elicitation form, otherwise refuse. |
 | `CLAUDE_CLI_MCP_CONFIRM_TIMEOUT` | `55` | Seconds the desktop dialog waits before counting as `no_response`. Keep it below your client's tool-call timeout. |
-| `CLAUDE_CLI_MCP_SEND_MODEL` | `haiku` | Model for the short helper session that relays messages (and the `ListAgents` fallback). |
+| `CLAUDE_CLI_MCP_DELIVERY` | `auto` | How `send_to_session` delivers: `auto` = inbox socket, helper session as fallback; `socket` = socket only; `helper` = helper session only (the pre-socket behavior). See [Sending messages to open windows](#sending-messages-to-open-windows). |
+| `CLAUDE_CLI_MCP_SEND_MODEL` | `haiku` | Model for the short helper session that relays messages when the socket can't be used (and the `ListAgents` fallback). |
 | `CLAUDE_CLI_MCP_PROJECTS_DIR` | `~/.claude/projects` | Where Claude Code session transcripts are read from. |
 | `CLAUDE_CLI_MCP_REGISTRY_DIR` | `~/.claude/sessions` | Where Claude Code's running-window registry is read from. |
 | `CLAUDE_CLI_MCP_NOTIFY` | unset (off) | Completion-notification backends, comma-separated: `desktop`, `ntfy`, `telegram`, `webhook`. See [Completion notifications](#completion-notifications). |
@@ -249,6 +264,7 @@ The server does not fix itself; it **notices, never fails silently, and uses a f
 | Transcript partly unfamiliar (5%+ unreadable lines, 20%+ unfamiliar content or timestamps) | degraded | Results are returned with a `format_warning` |
 | Window registry format (required `pid`, `sessionId`, `procStart`) | interactive claude is running but there are 0 usable registrations → broken | Open windows are looked up through the official `ListAgents` (helper session, 30 s cache) and paired with a transcript whose title matches uniquely. Unpaired windows are shown without a `session_id` and can only be messaged by name (no delivery check). |
 | Message delivery | Body matched against the receiving window's transcript | `delivered=false` |
+| Inbox message format / `peerProtocol` (direct socket delivery) | Socket write not confirmed in the transcript within 5 s; `peerProtocol` ≠ 1 | Resent through the helper session (`via: "socket→helper"`); `self_check.socket_delivery` lists affected windows |
 
 On startup the server runs `self_check` once and logs it (`startup_self_check`). `KNOWN_GOOD_CLI_VERSION` is the Claude Code version the formats were last verified against.
 
@@ -260,4 +276,5 @@ Neither test touches the real `~/.claude` or starts Claude Code:
 .venv/bin/python tests/test_format_guard.py   # transcript/registry format detection
 .venv/bin/python tests/test_policy.py         # working-folder roots and allowed_tools policy
 .venv/bin/python tests/test_notify.py         # completion notifications (no network: HTTP and notify-send are stubbed)
+.venv/bin/python tests/test_socket_delivery.py  # inbox-socket delivery, fallback and duplicate prevention (socket and helper stubbed)
 ```
