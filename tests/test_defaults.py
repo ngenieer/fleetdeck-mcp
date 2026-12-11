@@ -66,5 +66,34 @@ def test_no_note_with_projects(projects, monkeypatch):
     assert "default_cwd_note" not in server.suggest_window_setup("x")
 
 
+def test_claude_bin_env(monkeypatch, tmp_path):
+    fake = tmp_path / "my-claude"
+    fake.write_text("#!/bin/sh\necho '9.8.7 (Claude Code)'\n")
+    fake.chmod(0o755)
+    monkeypatch.setenv("CLAUDE_CLI_MCP_CLAUDE_BIN", str(fake))
+    assert server._claude_bin() == str(fake)
+    assert server._cli_version() == "9.8.7"  # not a versions/<x.y.z> path → asks the binary
+    sc = server.self_check()
+    assert sc["claude_binary"] is True and sc["claude_binary_path"] == {"path": str(fake), "from": "CLAUDE_CLI_MCP_CLAUDE_BIN"}
+    argv = []
+    monkeypatch.setattr(server.subprocess, "Popen", lambda a, **kw: argv.append(a) or (_ for _ in ()).throw(OSError("stop")))
+    with pytest.raises(OSError):
+        server._start("hi", str(HOME), None, None, None, None)
+    assert argv[0][0] == str(fake)
+
+
+def test_claude_bin_env_missing_file(monkeypatch):
+    monkeypatch.setenv("CLAUDE_CLI_MCP_CLAUDE_BIN", "~/nope/claude")
+    assert server._claude_bin() == str(HOME / "nope/claude")
+    sc = server.self_check()
+    assert sc["claude_binary"] is False and sc["status"] != "ok"
+
+
+def test_claude_bin_default_without_env(monkeypatch):
+    monkeypatch.delenv("CLAUDE_CLI_MCP_CLAUDE_BIN", raising=False)
+    monkeypatch.setattr(server.shutil, "which", lambda b: None)
+    assert server._claude_bin_source() == (str(HOME / ".local/bin/claude"), "default")
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-q"]))

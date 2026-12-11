@@ -250,9 +250,20 @@ mcp = _LoggedFastMCP(
 _procs: dict[str, subprocess.Popen] = {}
 
 
+def _claude_bin_source() -> tuple[str, str]:
+    """(path of the claude executable, where it came from): CLAUDE_CLI_MCP_CLAUDE_BIN, else PATH, else
+    ~/.local/bin/claude (processes launched by Desktop may have a short PATH)."""
+    env = os.environ.get("CLAUDE_CLI_MCP_CLAUDE_BIN", "").strip()
+    if env:
+        return os.path.expanduser(env), "CLAUDE_CLI_MCP_CLAUDE_BIN"
+    found = shutil.which("claude")
+    if found:
+        return found, "PATH"
+    return str(Path.home() / ".local/bin/claude"), "default"
+
+
 def _claude_bin() -> str:
-    # processes launched by Desktop may have a short PATH
-    return shutil.which("claude") or str(Path.home() / ".local/bin/claude")
+    return _claude_bin_source()[0]
 
 
 def _task_dir(task_id: str) -> Path:
@@ -2507,8 +2518,16 @@ KNOWN_GOOD_CLI_VERSION = "2.1.345"  # Claude Code version against which the tran
 
 def _cli_version() -> str | None:
     try:
-        return Path(os.path.realpath(_claude_bin())).name  # ~/.local/share/claude/versions/<version>
+        name = Path(os.path.realpath(_claude_bin())).name  # native installer: ~/.local/share/claude/versions/<version>
     except OSError:
+        return None
+    if re.fullmatch(r"\d+\.\d+\.\d+", name):
+        return name
+    try:  # other installs (npm, a wrapper script): ask the binary
+        r = subprocess.run([_claude_bin(), "--version"], capture_output=True, text=True, timeout=15, stdin=subprocess.DEVNULL)
+        m = re.match(r"\s*(\d+\.\d+\.\d+)", r.stdout or "")
+        return m.group(1) if m else None
+    except (OSError, subprocess.TimeoutExpired):
         return None
 
 
@@ -2519,7 +2538,9 @@ def self_check() -> dict:
     If tool results look wrong after a Claude Code update, call this first."""
     out: dict = {"cli_version": _cli_version(), "known_good_version": KNOWN_GOOD_CLI_VERSION}
     out["cli_version_changed"] = out["cli_version"] != KNOWN_GOOD_CLI_VERSION
-    out["claude_binary"] = os.path.exists(_claude_bin())
+    cbin, csrc = _claude_bin_source()
+    out["claude_binary"] = os.path.isfile(cbin) and os.access(cbin, os.X_OK)
+    out["claude_binary_path"] = {"path": cbin, "from": csrc}
     out["registry"] = _registry_health()
     files = sorted((f for f in PROJECTS_DIR.glob("*/*.jsonl") if _UUID.match(f.stem)),
                    key=lambda p: p.stat().st_mtime, reverse=True)[:3] if PROJECTS_DIR.exists() else []
