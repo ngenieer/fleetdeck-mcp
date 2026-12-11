@@ -2484,7 +2484,7 @@ def _start_watch(key: str, source: str, make_events, notify: bool) -> str | None
     return f"watching; will notify via {', '.join(cfg['backends'])}"
 
 
-KNOWN_GOOD_CLI_VERSION = "2.1.341"  # Claude Code version against which the transcript/registry formats were last verified
+KNOWN_GOOD_CLI_VERSION = "2.1.345"  # Claude Code version against which the transcript/registry formats were last verified
 
 
 def _cli_version() -> str | None:
