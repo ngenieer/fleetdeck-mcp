@@ -29,7 +29,21 @@ from pydantic import Field, create_model
 STATE_DIR = Path(
     os.environ.get("CLAUDE_CLI_MCP_STATE", Path.home() / ".local/state/claude-cli-mcp")
 ) / "tasks"
-DEFAULT_CWD = os.environ.get("CLAUDE_CLI_MCP_CWD", str(Path.home() / "Projects"))
+DEFAULT_CWD = os.environ.get("CLAUDE_CLI_MCP_CWD", str(Path.home() / "Projects"))  # as configured; use _default_cwd()
+
+
+def _default_cwd() -> str:
+    """The default working folder: CLAUDE_CLI_MCP_CWD (default ~/Projects) if it exists, else the home folder."""
+    p = os.path.expanduser(DEFAULT_CWD)
+    return p if os.path.isdir(p) else str(Path.home())
+
+
+def _default_cwd_info() -> dict:
+    used = _default_cwd()
+    info = {"configured": DEFAULT_CWD, "used": used, "fallback": used != os.path.expanduser(DEFAULT_CWD)}
+    if info["fallback"]:
+        info["note"] = f"{DEFAULT_CWD} doesn't exist, so the home folder is used as the default working folder."
+    return info
 # bypassPermissions is left out on purpose: in non-interactive mode it would open every tool without approval.
 ALLOWED_MODES = {"acceptEdits", "auto", "manual", "dontAsk", "plan"}
 MAX_WAIT = 50  # keep below Desktop's tool-call timeout
@@ -51,7 +65,7 @@ def _check_cwd(cwd: str | None) -> Path:
     """Validate a working folder for run_task and open_cli_window.
     The path is fully resolved first (symlinks followed, '..' collapsed), so a symlink or '..' inside an allowed
     root that points outside it is refused. Returns the resolved path."""
-    raw = os.path.expanduser(cwd or DEFAULT_CWD)
+    raw = os.path.expanduser(cwd or _default_cwd())
     p = Path(raw).resolve()
     if not p.is_dir():
         raise ValueError(f"Working folder does not exist or is not a directory: {raw}")
@@ -307,7 +321,7 @@ def _status(task_id: str) -> dict:
 def _start(prompt: str, cwd: str | None, permission_mode: str | None,
            allowed_tools: list[str] | None, resume_session_id: str | None,
            model: str | None, extra_args: list[str] | None = None) -> str:
-    cwd = os.path.expanduser(cwd or DEFAULT_CWD)
+    cwd = os.path.expanduser(cwd or _default_cwd())
     if not os.path.isdir(cwd):
         raise ValueError(f"cwd does not exist: {cwd}")
     if permission_mode and permission_mode not in ALLOWED_MODES:
@@ -369,7 +383,7 @@ def run_task(
     If it doesn't finish within wait_seconds (max 50), returns status=running and a task_id.
     Then call get_task(task_id, wait_seconds=50) repeatedly to get the result.
 
-    - cwd: working directory (default ~/Projects). That directory's CLAUDE.md and settings apply.
+    - cwd: working directory (default ~/Projects, or CLAUDE_CLI_MCP_CWD; the home folder if that doesn't exist — the result then has cwd_note). That directory's CLAUDE.md and settings apply.
     - permission_mode: acceptEdits | auto | manual | dontAsk | plan. If omitted, the user's settings apply.
       Non-interactive mode can't show approval prompts, so tools that aren't allowed are denied.
     - allowed_tools: extra tool rules to allow, e.g. ["Bash(git log:*)", "Edit"]. Unscoped shells such as "Bash",
@@ -387,6 +401,8 @@ def run_task(
     out = _wait(task_id, wait_seconds)
     if watch:
         out["notify"] = watch
+    if not cwd and (dc := _default_cwd_info())["fallback"]:
+        out["cwd_note"] = dc["note"]
     return out
 
 
@@ -721,7 +737,7 @@ def _open_via_listagents() -> tuple[dict[str, dict], list[dict]]:
     and pair a window with a session_id only when exactly one transcript title (ai-title) matches. Cached for 30 seconds."""
     if time.time() - _FALLBACK_CACHE["at"] < 30:
         return _FALLBACK_CACHE["opened"], _FALLBACK_CACHE["unmatched"]
-    task_id = _start(_LIST_PROMPT, DEFAULT_CWD, "dontAsk", ["ListAgents"], None, SEND_MODEL,
+    task_id = _start(_LIST_PROMPT, _default_cwd(), "dontAsk", ["ListAgents"], None, SEND_MODEL,
                      ["--strict-mcp-config", "--tools", "ListAgents",
                       "--disable-slash-commands", "--no-session-persistence"])
     st = _wait(task_id, 45)
@@ -1572,7 +1588,7 @@ def _deliver(opt: dict, message: str, wait_seconds: int) -> dict:
         raise ValueError(f"There are {len(same)} open windows named '{name}', so they can't be told apart. Rename one of them (/rename).")
     since = time.time()
     task_id = _start(
-        _SEND_PROMPT.format(target=name, body=message), DEFAULT_CWD,
+        _SEND_PROMPT.format(target=name, body=message), _default_cwd(),
         "dontAsk", ["ListAgents", "SendMessage"], None, SEND_MODEL, _SEND_ARGS,
     )
     st = _wait(task_id, wait_seconds)
@@ -1913,12 +1929,12 @@ def suggest_window_setup(prompt: str) -> dict:
     recent = _recent_cwds()
     repos = []
     try:
-        base = Path(DEFAULT_CWD)
+        base = Path(_default_cwd())
         repos = sorted(str(d) for d in base.iterdir() if d.is_dir() and (d / ".git").exists())
     except OSError:
         pass
     cands: dict[str, dict] = {}
-    for path in [DEFAULT_CWD, *recent.keys(), *repos]:
+    for path in [_default_cwd(), *recent.keys(), *repos]:
         if path in cands or not Path(path).is_dir():
             continue
         name = Path(path).name.lower()
@@ -1940,7 +1956,9 @@ def suggest_window_setup(prompt: str) -> dict:
         c["label"] = disp + (f" · recent session “{_norm(c['recent_session'])[:30]}”" if c.get("recent_session") else "")
     folders = order[:12]
     sname = _suggest_name(prompt or "")
+    dc = _default_cwd_info()
     return {
+        **({"default_cwd_note": dc["note"]} if dc["fallback"] else {}),
         "next_step": ("Now ask the user both ask_user questions below at once through a selection UI (selection modal or multiple-choice question). "
                       "Don't call open_cli_window before you have the answers. If the user cancels, don't open it."),
         "ask_user": [
@@ -2514,6 +2532,7 @@ def self_check() -> dict:
         "degraded" if any(c["status"] == "degraded" for c in tchecks) else "ok" if tchecks else "broken"
     out["transcripts"] = {"status": worst, "sampled": tchecks}
     out["desktop_sessions_dir"] = DESKTOP_SESSIONS_DIR.exists()
+    out["default_cwd"] = _default_cwd_info()
     try:
         out["socket_delivery"] = _socket_delivery_check()
     except Exception as e:  # noqa: BLE001 — informational only

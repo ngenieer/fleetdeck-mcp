@@ -217,7 +217,7 @@ Add `--scope user` to make it available in every project, and `-e NAME=value` to
 | `CLAUDE_CLI_MCP_TERMINAL_CMD` | unset | Custom terminal template with `{cmd}` (required, a word of its own), `{cwd}`, `{title}`; overrides `CLAUDE_CLI_MCP_TERMINAL`. Never run through a shell. |
 | `CLAUDE_CLI_MCP_REMOTE_CONTROL` | unset | `1` = `open_cli_window` starts windows with Remote Control unless the call passes `remote_control=false`. |
 | `CLAUDE_CLI_MCP_SHELL` | `$SHELL` | Login shell new windows run through (bash, zsh, ksh, sh, dash, fish; others fall back to bash). `none` = start `claude` directly. |
-| `CLAUDE_CLI_MCP_CWD` | `~/Projects` | Default working directory for `run_task`, and the base folder `suggest_window_setup` scans for git repos. Must be inside the allowed roots. |
+| `CLAUDE_CLI_MCP_CWD` | `~/Projects` | Default working directory for `run_task`, and the base folder `suggest_window_setup` scans for git repos. Must be inside the allowed roots. If it doesn't exist, the home folder is used instead (`run_task` adds `cwd_note`, `suggest_window_setup` adds `default_cwd_note`, `self_check` shows `default_cwd`). |
 | `CLAUDE_CLI_MCP_ALLOWED_ROOTS` | your home folder | Folders that `run_task` and `open_cli_window` may run in, separated by `:` (`os.pathsep`). Symlinks and `..` are resolved before checking. |
 | `CLAUDE_CLI_MCP_ALLOW_UNRESTRICTED_BASH` | unset | Set to `1` to allow `allowed_tools` rules that open an unrestricted shell (`Bash`, `Bash(*)`, `Bash(python:*)`, `Bash(sudo:*)`, …). |
 | `CLAUDE_CLI_MCP_ALLOW_BROAD_WRITE` | unset | Set to `1` to allow write rules over the whole filesystem or home (`Edit(//**)`, `Write(~/**)`, …). |
