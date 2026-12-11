@@ -128,6 +128,9 @@ Any other terminal: set a template in `CLAUDE_CLI_MCP_TERMINAL_CMD`, e.g. `ghost
 - Needs a claude.ai login on a **Pro, Max, Ultra, Team or Enterprise** plan — not API keys, Bedrock/Vertex/Foundry or a custom `ANTHROPIC_BASE_URL`. On Team/Enterprise an owner must enable Remote Control in the Claude Code admin settings. If the account can't use it, the window still opens, just without Remote Control.
 - While connected, the conversation is also stored on Anthropic's servers. Anyone with access to your claude.ai account can drive the window.
 - The result has `remote_control` (requested or not) and, best effort, `remote_control_registered` (Claude Code registered a remote session for the window — read from an undocumented registry field). `run_task` has no such option.
+- Forgot the option? Type `/remote-control` inside the open window to connect it from then on.
+- Approvals from the phone only appear when the window asks for them: in auto mode actions run without a prompt, so there is nothing to approve. Switch the window to default mode (Shift+Tab in the terminal) to answer prompts from the phone.
+- Push notifications to the phone are skipped while Claude Code considers the terminal active (observed twice on 2.1.345 with the terminal window open); the session itself still updates in the app.
 - Details: [Remote Control](https://code.claude.com/docs/en/remote-control).
 
 The working folder must be an existing folder inside the allowed roots (see [Security policy](#security-policy)).
