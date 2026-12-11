@@ -9,7 +9,7 @@ import tempfile
 from pathlib import Path
 
 TMP = Path(tempfile.mkdtemp(prefix="ccm-term-")).resolve()
-os.environ.update(CLAUDE_CLI_MCP_STATE=str(TMP / "state"), CLAUDE_CLI_MCP_PROJECTS_DIR=str(TMP / "p"),
+os.environ.update(CLAUDE_CLI_MCP_ALLOWED_ROOTS=str(TMP), CLAUDE_CLI_MCP_STATE=str(TMP / "state"), CLAUDE_CLI_MCP_PROJECTS_DIR=str(TMP / "p"),
                   CLAUDE_CLI_MCP_REGISTRY_DIR=str(TMP / "r"), CLAUDE_CLI_MCP_NO_FALLBACK="1")
 for k in ("CLAUDE_CLI_MCP_TERMINAL", "CLAUDE_CLI_MCP_TERMINAL_CMD", "CLAUDE_CLI_MCP_SHELL"):
     os.environ.pop(k, None)
@@ -125,6 +125,48 @@ del os.environ["CLAUDE_CLI_MCP_TERMINAL"], os.environ["CLAUDE_CLI_MCP_TERMINAL_C
 server.shutil.which = real_which
 
 check("tmux and foot hosts are recognized", server._HOST_NAMES.get("tmux: server") == "tmux" and server._HOST_NAMES.get("foot") == "foot")
+
+# --- Remote Control ----------------------------------------------------------------------------------------------------
+os.environ.pop("CLAUDE_CLI_MCP_REMOTE_CONTROL", None)
+check("remote control off by default", server._remote_control_wanted(None) is False)
+os.environ["CLAUDE_CLI_MCP_REMOTE_CONTROL"] = "1"
+check("CLAUDE_CLI_MCP_REMOTE_CONTROL=1 turns it on by default", server._remote_control_wanted(None) is True)
+check("explicit remote_control=False wins over the env default", server._remote_control_wanted(False) is False)
+os.environ["CLAUDE_CLI_MCP_REMOTE_CONTROL"] = "yes"
+check("only exactly 1 enables it", server._remote_control_wanted(None) is False)
+check("explicit remote_control=True", server._remote_control_wanted(True) is True)
+del os.environ["CLAUDE_CLI_MCP_REMOTE_CONTROL"]
+
+# open_cli_window end to end with the launch stubbed: argv carries --remote-control=<name> before "--", result keys
+launched = []
+stubs = {"_pick_terminal": lambda env: "ptyxis", "_proc_running": lambda p: False,
+         "_open_sessions_registry": lambda: {}, "_opened_save": lambda *a: None, "_start_watch": lambda *a: None,
+         "_native_env": lambda: {"WAYLAND_DISPLAY": "wayland-0"}}
+saved = {k: getattr(server, k) for k in stubs}
+real_popen = server.subprocess.Popen
+for k, v in stubs.items():
+    setattr(server, k, v)
+server.subprocess.Popen = lambda argv, **kw: launched.append(argv)
+server._terminal_argv.__defaults__ = (stubs["_proc_running"], lambda: False)
+try:
+    r = server.open_cli_window("hi -- --remote-control=evil", cwd=str(TMP), name="rc win", wait_seconds=0,
+                               wait_reply_seconds=0, notify=False, remote_control=True)
+    argv = launched[-1]
+    dd = argv.index("--", argv.index("--session-id"))
+    check("remote_control=True → --remote-control=<window name> before the prompt separator",
+          "--remote-control=rc win" in argv[:dd] and argv[dd + 1:] == ["hi -- --remote-control=evil"])
+    check("result: remote_control true, note, terminal_adapter", r["remote_control"] is True and "remote_control_note" in r
+          and r["terminal_adapter"] == "ptyxis")
+    r = server.open_cli_window("hi", cwd=str(TMP), name="plain win", wait_seconds=0, wait_reply_seconds=0, notify=False)
+    check("default: no --remote-control, remote_control false",
+          not any(a.startswith("--remote-control") for a in launched[-1]) and r["remote_control"] is False
+          and "remote_control_note" not in r)
+    check("run_task has no remote_control argument", "remote_control" not in server.run_task.__code__.co_varnames)
+finally:
+    for k, v in saved.items():
+        setattr(server, k, v)
+    server.subprocess.Popen = real_popen
+    server._terminal_argv.__defaults__ = (server._proc_running, server._tmux_has_server)
 
 print(f"\n{'all passed' if not fails else f'{fails} failed'}")
 sys.exit(1 if fails else 0)

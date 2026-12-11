@@ -2010,6 +2010,26 @@ def _custom_terminal_argv(template: str, wd: str, title: str, cmd: list[str]) ->
     return out
 
 
+def _remote_control_wanted(arg: bool | None) -> bool:
+    """open_cli_window's remote_control argument; when omitted, CLAUDE_CLI_MCP_REMOTE_CONTROL=1 turns it on."""
+    if arg is not None:
+        return bool(arg)
+    return os.environ.get("CLAUDE_CLI_MCP_REMOTE_CONTROL", "").strip() == "1"
+
+
+def _rc_registered(sid: str, wait: float = 8.0) -> bool:
+    """Best effort: whether the window registered a Remote Control session. Observed 12-11 (2.1.345): the registry entry
+    of a session started with --remote-control gains a "bridgeSessionId"; other sessions don't have it. Undocumented."""
+    end = time.time() + wait
+    while True:
+        e = _registry_entry(sid)
+        if e and e.get("bridgeSessionId"):
+            return True
+        if time.time() >= end:
+            return False
+        time.sleep(0.5)
+
+
 def _pick_terminal(env: dict) -> str:
     """The adapter to use: CLAUDE_CLI_MCP_TERMINAL_CMD → "custom"; CLAUDE_CLI_MCP_TERMINAL=<name> → that one;
     auto → the first installed graphical terminal when there is a display, else tmux."""
@@ -2047,6 +2067,7 @@ def open_cli_window(
     wait_seconds: int = 20,
     wait_reply_seconds: int = 40,
     notify: bool = True,
+    remote_control: bool | None = None,
 ) -> dict:
     """Open a new terminal tab (or window) on the user's screen and start interactive Claude Code with a first instruction.
     Unlike run_task, which runs in the background with no screen and returns only the result, a window opened with this tool
@@ -2071,7 +2092,12 @@ def open_cli_window(
       reply_status is the same as send_to_session's (done / still_working / waiting_for_user). Later, use get_reply(session_id).
     - notify: when the server has notifications configured, it pushes a notice when the first instruction is answered
       (or the window stops for a confirmation). Default true; false = no notice. The result then has a "notify" key.
-    - Result: session_id and target_label (pass as-is to send_to_session), opened (whether the window registration was confirmed), reply."""
+    - remote_control: start the window with Claude Code's Remote Control on (claude --remote-control "<window name>"), so the
+      user can follow and drive it from the Claude mobile app's Code tab or claude.ai/code. Default: off, or on when the server
+      sets CLAUDE_CLI_MCP_REMOTE_CONTROL=1. Needs a Pro/Max/Ultra/Team/Enterprise login (not an API key); if the account
+      can't use it, the window still opens, just without Remote Control.
+    - Result: session_id and target_label (pass as-is to send_to_session), opened (whether the window registration was confirmed), reply,
+      remote_control (whether it was requested)."""
     if not prompt or not prompt.strip():
         raise ValueError("prompt is empty")
     if len(prompt) > 4000:
@@ -2099,6 +2125,9 @@ def open_cli_window(
         cl += ["--permission-mode", permission_mode]
     if model:
         cl += ["--model", model]
+    rc = _remote_control_wanted(remote_control)
+    if rc:
+        cl.append(f"--remote-control={nm}")  # "=" form: the name is optional for this flag, so never leave it to parsing
     cl += ["--", prompt]
     cl = _shell_wrap(cl)
     if adapter == "custom":
@@ -2130,13 +2159,19 @@ def open_cli_window(
     out = {"session_id": sid, "window_name": nm, "cwd": str(wd), "terminal": term[0],
            "opened_as": "tab" if as_tab else "window",
            "permission_mode": permission_mode or "(user's usual setting)",
-           "terminal_adapter": adapter}
+           "terminal_adapter": adapter,
+           "remote_control": rc}
+    if rc:
+        out["remote_control_note"] = (f'Find it as "{nm}" in the Claude app\'s Code tab or at claude.ai/code. '
+                                      "The window shows \"/rc active\" once connected.")
     if adapter == "tmux":
         out["attach_command"] = ("tmux attach" if as_tab else f"tmux attach -t {_tmux_session_name(nm)}")
     if watch:
         out["notify"] = watch
     if opt:
         out.update({"opened": True, "target_label": opt["label"], "host": opt.get("host")})
+        if rc:
+            out["remote_control_registered"] = _rc_registered(sid)
         if wait_reply_seconds > 0:
             out.update(_wait_reply(sid, None, 0.0, min(wait_reply_seconds, 50), typed=prompt))
             if out.get("reply_status") == "message_not_found":

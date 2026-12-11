@@ -23,7 +23,7 @@ Design history and field observations are in [NOTES.md](NOTES.md).
 | `send_to_session(message, target?, expect_cwd?, wait_seconds=45, wait_reply_seconds=40)` | Send a message to an **open window**. **A person picks the receiving window** (see [Choosing the receiving window](#choosing-the-receiving-window)). Returns the receiving window's answer as `reply`. |
 | `get_reply(cli_session_id, wait_seconds=45)` | The answer a window wrote to the last message sent with `send_to_session` (or to its first instruction, for windows opened with `open_cli_window`). Waits for the end of the turn. |
 | `suggest_window_setup(prompt)` | Before opening a window: working-folder candidates (folders named in the prompt → recent session folders → git repos under `~/Projects`, labeled with recent session names) and a suggested window name, for the client to confirm with the user. |
-| `open_cli_window(prompt, cwd, name?, permission_mode?, model?, placement="tab")` | Open a **new terminal tab or window** (Ptyxis, GNOME Terminal, Konsole, kitty, WezTerm, Alacritty, foot, xterm, or a tmux window on headless machines — see [Opening new windows](#opening-new-windows)) running interactive `claude` with the first instruction. Returns `session_id` and `target_label` for `send_to_session`, plus the first `reply`. |
+| `open_cli_window(prompt, cwd, name?, permission_mode?, model?, placement="tab", remote_control?)` | Open a **new terminal tab or window** (Ptyxis, GNOME Terminal, Konsole, kitty, WezTerm, Alacritty, foot, xterm, or a tmux window on headless machines — see [Opening new windows](#opening-new-windows)) running interactive `claude` with the first instruction. Returns `session_id` and `target_label` for `send_to_session`, plus the first `reply`. |
 | `self_check()` | Checks whether the Claude Code internal formats this server relies on still match: ok / degraded / broken, and what that affects. |
 
 ## How it behaves
@@ -120,6 +120,13 @@ Any other terminal: set a template in `CLAUDE_CLI_MCP_TERMINAL_CMD`, e.g. `ghost
 
 **Shell.** The command runs through your login shell so the environment matches opening a terminal and typing `claude` (PATH from your shell config, e.g. node from fnm, which SessionStart hooks may need): `$SHELL` by default, or `CLAUDE_CLI_MCP_SHELL`. bash, zsh, ksh run it as `<shell> -lic 'exec "$@"' …`; sh/dash as `-lc`; fish as `fish -l -c 'exec $argv' …`; shells without a safe argument form (csh, tcsh, nu, …) fall back to bash. `CLAUDE_CLI_MCP_SHELL=none` starts `claude` directly. Either way the first instruction is passed as a separate argument, never spliced into a shell string.
 
+**Remote Control (follow it from your phone).** `open_cli_window(…, remote_control=true)` — or `CLAUDE_CLI_MCP_REMOTE_CONTROL=1` to make that the default — starts the window as `claude --remote-control="<window name>"`. The session keeps running on this machine; you can watch it, type into it and answer its questions from the **Claude mobile app → Code tab** (or [claude.ai/code](https://claude.ai/code)), where it is listed under the window name with a computer icon and a green dot while online. The terminal shows `/rc active` once connected.
+
+- Needs a claude.ai login on a **Pro, Max, Ultra, Team or Enterprise** plan — not API keys, Bedrock/Vertex/Foundry or a custom `ANTHROPIC_BASE_URL`. On Team/Enterprise an owner must enable Remote Control in the Claude Code admin settings. If the account can't use it, the window still opens, just without Remote Control.
+- While connected, the conversation is also stored on Anthropic's servers. Anyone with access to your claude.ai account can drive the window.
+- The result has `remote_control` (requested or not) and, best effort, `remote_control_registered` (Claude Code registered a remote session for the window — read from an undocumented registry field). `run_task` has no such option.
+- Details: [Remote Control](https://code.claude.com/docs/en/remote-control).
+
 The working folder must be an existing folder inside the allowed roots (see [Security policy](#security-policy)).
 
 The session ID is fixed up front with `--session-id`, and the tool waits for the window to register before returning. The first instruction is recorded as typed input, so the reply is anchored on it. Opened windows and their first instructions are remembered in `~/.local/state/claude-cli-mcp/opened_windows.json` (latest 200), so `get_reply` on a window that hasn't been sent a message returns the answer to its first instruction.
@@ -205,6 +212,7 @@ Add `--scope user` to make it available in every project, and `-e NAME=value` to
 |---|---|---|
 | `CLAUDE_CLI_MCP_TERMINAL` | `auto` | Terminal for `open_cli_window`: `auto`, or one of `ptyxis`, `gnome-terminal`, `konsole`, `kitty`, `wezterm`, `alacritty`, `foot`, `xterm`, `tmux`. |
 | `CLAUDE_CLI_MCP_TERMINAL_CMD` | unset | Custom terminal template with `{cmd}` (required, a word of its own), `{cwd}`, `{title}`; overrides `CLAUDE_CLI_MCP_TERMINAL`. Never run through a shell. |
+| `CLAUDE_CLI_MCP_REMOTE_CONTROL` | unset | `1` = `open_cli_window` starts windows with Remote Control unless the call passes `remote_control=false`. |
 | `CLAUDE_CLI_MCP_SHELL` | `$SHELL` | Login shell new windows run through (bash, zsh, ksh, sh, dash, fish; others fall back to bash). `none` = start `claude` directly. |
 | `CLAUDE_CLI_MCP_CWD` | `~/Projects` | Default working directory for `run_task`, and the base folder `suggest_window_setup` scans for git repos. Must be inside the allowed roots. |
 | `CLAUDE_CLI_MCP_ALLOWED_ROOTS` | your home folder | Folders that `run_task` and `open_cli_window` may run in, separated by `:` (`os.pathsep`). Symlinks and `..` are resolved before checking. |
@@ -292,6 +300,6 @@ Neither test touches the real `~/.claude` or starts Claude Code:
 .venv/bin/python tests/test_format_guard.py   # transcript/registry format detection
 .venv/bin/python tests/test_policy.py         # working-folder roots and allowed_tools policy
 .venv/bin/python tests/test_notify.py         # completion notifications (no network: HTTP and notify-send are stubbed)
-.venv/bin/python tests/test_terminals.py       # terminal adapters, login-shell wrapper, custom templates (argv only, nothing opened)
+.venv/bin/python tests/test_terminals.py       # terminal adapters, login-shell wrapper, custom templates and Remote Control flag (argv only, nothing opened)
 .venv/bin/python tests/test_socket_delivery.py  # inbox-socket delivery, fallback and duplicate prevention (socket and helper stubbed)
 ```
