@@ -2579,6 +2579,60 @@ def _code_freshness() -> dict:
     return out
 
 
+# Settings whose values must never appear in self_check (or logs): only whether they are set.
+_SECRET_ENV = ("NTFY_TOPIC", "NTFY_TOKEN", "NTFY_URL", "TELEGRAM_TOKEN", "TELEGRAM_CHAT_ID", "WEBHOOK_URL", "WEBHOOK_TOKEN")
+
+
+def _env_source(suffix: str) -> str:
+    """Where setting <suffix> came from: its FLEETDECK_* name, the old CLAUDE_CLI_MCP_* name (copied at startup), or default."""
+    if LEGACY_ENV_PREFIX + suffix in _LEGACY_ENV["used"]:
+        return LEGACY_ENV_PREFIX + suffix
+    if ENV_PREFIX + suffix in os.environ:
+        return ENV_PREFIX + suffix
+    return "default"
+
+
+def _setting(value, suffix: str) -> dict:
+    return {"value": value, "from": _env_source(suffix)}
+
+
+def _config_report() -> dict:
+    """The main settings as this server process actually uses them, with where each came from. Secrets are reported
+    only as set / not set."""
+    nc = _notify_config()
+    try:
+        terminal = _pick_terminal(_native_env())
+    except ValueError as e:
+        terminal = f"unavailable: {e}"
+    shell_choice = os.environ.get(ENV_PREFIX + "SHELL") or os.environ.get("SHELL") or "bash"
+    shell = "none (claude started directly)" if shell_choice.strip().lower() == "none" else _shell_wrap(["claude"])[0]
+    shell_from = _env_source("SHELL") if _env_source("SHELL") != "default" else ("$SHELL" if os.environ.get("SHELL") else "default")
+    cbin, csrc = _claude_bin_source()
+    return {
+        "remote_control_default": _setting(_remote_control_wanted(None), "REMOTE_CONTROL"),
+        "delivery": _setting(_delivery_mode(), "DELIVERY"),
+        "confirm": _setting(CONFIRM_MODE, "CONFIRM"),
+        "allowed_roots": _setting([str(r) for r in _allowed_roots()], "ALLOWED_ROOTS"),
+        "default_cwd": _setting(_default_cwd(), "CWD"),
+        "terminal": {"value": terminal,
+                     "from": _env_source("TERMINAL_CMD") if _env_source("TERMINAL_CMD") != "default" else _env_source("TERMINAL")},
+        "shell": {"value": shell, "from": shell_from},
+        "claude_bin": {"value": cbin, "from": _env_source("CLAUDE_BIN") if csrc == ENV_PREFIX + "CLAUDE_BIN" else csrc},
+        "send_model": _setting(SEND_MODEL, "SEND_MODEL"),
+        "allow_unrestricted_bash": _setting(os.environ.get(ENV_PREFIX + "ALLOW_UNRESTRICTED_BASH") == "1", "ALLOW_UNRESTRICTED_BASH"),
+        "allow_broad_write": _setting(os.environ.get(ENV_PREFIX + "ALLOW_BROAD_WRITE") == "1", "ALLOW_BROAD_WRITE"),
+        "state_dir": _setting(str(STATE_DIR.parent), "STATE"),
+        "notify": {
+            "backends": _setting(nc["backends"], "NOTIFY"),
+            "problems": nc["problems"],
+            "timeout": _setting(nc["timeout"], "NOTIFY_TIMEOUT"),
+            "max_watches": _setting(nc["max_watches"], "NOTIFY_MAX_WATCHES"),
+            "include_text": _setting(nc["include_text"], "NOTIFY_INCLUDE_TEXT"),
+            "secrets": {ENV_PREFIX + k: ("set" if os.environ.get(ENV_PREFIX + k) else "not set") for k in _SECRET_ENV},
+        },
+    }
+
+
 def _cli_version() -> str | None:
     try:
         name = Path(os.path.realpath(_claude_bin())).name  # native installer: ~/.local/share/claude/versions/<version>
@@ -2618,6 +2672,10 @@ def self_check() -> dict:
     out["desktop_sessions_dir"] = DESKTOP_SESSIONS_DIR.exists()
     out["default_cwd"] = _default_cwd_info()
     out["server_code"] = _code_freshness()
+    try:
+        out["config"] = _config_report()
+    except Exception as e:  # noqa: BLE001 — informational only
+        out["config"] = {"error": f"config report failed ({type(e).__name__})"}
     if _LEGACY_ENV["used"] or _LEGACY_ENV["ignored"]:
         out["legacy_env_warning"] = {
             **_LEGACY_ENV,
