@@ -585,6 +585,35 @@ def _resolve_session(raw: str) -> Path:
     return hits[0]
 
 
+def _session_id(raw: str) -> str:
+    """Session ID for raw (UUID or 8+ leading characters). Like _resolve_session, but also accepts an open window that
+    hasn't written its transcript yet: a newly opened window creates the file only some time after it registers
+    (observed 12-11: open_cli_window failed with "No transcript" right after the window answered)."""
+    try:
+        return _resolve_session(raw).stem
+    except ValueError:
+        s = (raw or "").strip().lower()
+        if re.fullmatch(r"[0-9a-f-]{8,36}", s):
+            hits = [sid for sid in _open_sessions_registry() if sid.startswith(s)]
+            if len(hits) == 1:
+                return hits[0]
+        raise
+
+
+def _transcript_when_ready(sid: str, deadline: float) -> Path | None:
+    """The transcript of sid, waiting until deadline for an open window to create it. None if it never appeared.
+    A session that is neither on disk nor open still raises (same error as _resolve_session)."""
+    while True:
+        try:
+            return _resolve_session(sid)
+        except ValueError:
+            if sid not in _open_sessions_registry():
+                raise
+        if time.time() >= deadline:
+            return None
+        time.sleep(0.5)
+
+
 CLI_REGISTRY_DIR = Path(os.environ.get("CLAUDE_CLI_MCP_REGISTRY_DIR", Path.home() / ".claude/sessions"))  # one <pid>.json per running interactive Claude Code
 
 
@@ -1156,8 +1185,10 @@ def _wait_reply(sid: str, body: str | None, since_ts: float, wait_seconds: int, 
     """Wait until the answer finishes (turn end), the window waits for a human confirmation, or time runs out.
     A pending confirmation isn't in the transcript (not even the tool request is written before approval)
     → detected from the registry's status=waiting (observed on 2.1.341)."""
-    f = _resolve_session(sid)
     deadline = time.time() + max(0, wait_seconds)
+    f = _transcript_when_ready(sid, deadline)
+    if f is None:
+        return {"reply_status": "message_not_found"}
     status = waiting_for = None
     while True:
         r = _reply_scan(f, body, since_ts, typed)
@@ -1680,7 +1711,7 @@ async def send_to_session(
     suggested = None
     if target:
         try:
-            sid = _resolve_session(target).stem
+            sid = _session_id(target)
             suggested = next((o for o in opts if o["sid"] == sid), None)
         except ValueError:
             suggested = None
@@ -1799,12 +1830,17 @@ def get_reply(cli_session_id: str, wait_seconds: int = 45) -> dict:
     If the window is still working, waits up to wait_seconds (≤55). reply_status: done / still_working / message_not_found.
     For a window opened with open_cli_window that hasn't been sent a message yet, returns the answer to its first instruction.
     - cli_session_id: target_session_id from send_to_session's result, or session_id from open_cli_window (8+ leading characters)."""
-    sid = _resolve_session(cli_session_id).stem
+    sid = _session_id(cli_session_id)
     w = min(max(wait_seconds, 0), 55)
-    # the last message from another session if there is one; otherwise, for a window opened by open_cli_window, the answer to its first instruction
-    if _reply_scan(_resolve_session(sid)).get("found"):
-        return {"cli_session_id": sid, **_wait_reply(sid, None, 0.0, w)}
     op = _opened_load().get(sid)
+    f = _transcript_when_ready(sid, time.time() + (w if op else 0))
+    if f is None:  # an open window that hasn't written its transcript yet
+        return {"cli_session_id": sid, "reply_status": "still_working" if op else "message_not_found",
+                **({"answering": "first instruction from open_cli_window",
+                    "reply_note": "The window hasn't written its transcript yet. Try get_reply again shortly."} if op else {})}
+    # the last message from another session if there is one; otherwise, for a window opened by open_cli_window, the answer to its first instruction
+    if _reply_scan(f).get("found"):
+        return {"cli_session_id": sid, **_wait_reply(sid, None, 0.0, w)}
     if op:
         return {"cli_session_id": sid, "answering": "first instruction from open_cli_window",
                 **_wait_reply(sid, None, 0.0, w, typed=op["prompt"])}
