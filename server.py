@@ -602,6 +602,7 @@ _HOST_NAMES = {  # ancestor process name → app name people recognize
     "ptyxis": "Ptyxis terminal", "ptyxis-agent": "Ptyxis terminal", "gnome-terminal-": "GNOME Terminal",
     "kgx": "GNOME Console", "konsole": "Konsole", "kitty": "kitty", "alacritty": "Alacritty",
     "wezterm-gui": "WezTerm", "ghostty": "Ghostty", "tilix": "Tilix", "xterm": "xterm",
+    "foot": "foot", "footclient": "foot",
     "tmux: server": "tmux", "claude-desktop": "Claude Desktop", "sshd": "SSH session",
 }
 
@@ -1909,6 +1910,132 @@ def suggest_window_setup(prompt: str) -> dict:
     }
 
 
+# ── Terminal adapters ─────────────────────────────────────────────────────────
+# Each adapter turns (working folder, window name, command argv, placement) into the argv that opens it. Nothing
+# goes through a shell: the command and the first instruction always stay separate argv items.
+# CLAUDE_CLI_MCP_TERMINAL = auto (default) | one of TERMINAL_ADAPTERS; CLAUDE_CLI_MCP_TERMINAL_CMD = custom template.
+
+TERMINAL_ADAPTERS = ("ptyxis", "gnome-terminal", "konsole", "kitty", "wezterm", "alacritty", "foot", "xterm", "tmux")
+_TERMINAL_BIN = {"gnome-terminal": "gnome-terminal"}  # adapter → executable (default: same name)
+# process that, when running, means a new *tab* can be added to an existing window
+_TERMINAL_TAB_PROC = {"ptyxis": "ptyxis", "gnome-terminal": "gnome-terminal-server", "konsole": "konsole",
+                      "wezterm": "wezterm-gui"}
+
+
+def _proc_running(proc: str) -> bool:
+    return subprocess.run(["pgrep", "-x", "-u", str(os.getuid()), proc], capture_output=True).returncode == 0
+
+
+def _tmux_has_server() -> bool:
+    return subprocess.run(["tmux", "list-sessions"], capture_output=True).returncode == 0
+
+
+def _shell_wrap(cmd: list[str], env=os.environ) -> list[str]:
+    """Run cmd through the user's login shell, as if they opened a terminal and typed it, so PATH and other
+    settings from their shell config apply (e.g. node from fnm, which SessionStart hooks may need — observed 12-11).
+    Arguments are passed as positional parameters ("$@" / $argv), never spliced into the shell string.
+    Shell: CLAUDE_CLI_MCP_SHELL, else $SHELL, else bash. CLAUDE_CLI_MCP_SHELL=none runs cmd directly."""
+    choice = (env.get("CLAUDE_CLI_MCP_SHELL") or env.get("SHELL") or "bash").strip()
+    if choice.lower() == "none":
+        return list(cmd)
+    name = Path(choice).name
+    if name in ("bash", "zsh", "ksh", "mksh", "yash"):
+        return [choice, "-lic", 'exec "$@"', "claude-cli-mcp", *cmd]
+    if name in ("sh", "dash", "ash", "busybox"):
+        return [choice, "-lc", 'exec "$@"', "claude-cli-mcp", *cmd]
+    if name == "fish":  # fish reads config.fish for every shell; extra arguments land in $argv
+        return [choice, "-l", "-c", "exec $argv", *cmd]
+    # shells without a safe "$@" form (csh, tcsh, nu, xonsh, …): use bash's login shell instead
+    return [shutil.which("bash") or "/bin/bash", "-lic", 'exec "$@"', "claude-cli-mcp", *cmd]
+
+
+def _tmux_session_name(name: str) -> str:
+    return re.sub(r"[.:\s]+", "_", name).strip("_")[:50] or "claude"
+
+
+def _terminal_argv(adapter: str, wd: str, title: str, cmd: list[str], placement: str,
+                   running=_proc_running, tmux_server=_tmux_has_server) -> tuple[list[str], bool]:
+    """→ (argv that opens the window, whether it opens as a tab of an existing window). Pure apart from the
+    two probes, which tests replace."""
+    tab_proc = _TERMINAL_TAB_PROC.get(adapter)
+    as_tab = placement == "tab" and bool(tab_proc) and running(tab_proc)
+    if adapter == "ptyxis":
+        return ["ptyxis", "--tab" if as_tab else "--new-window", "-d", wd, "-T", title, "--", *cmd], as_tab
+    if adapter == "gnome-terminal":
+        return (["gnome-terminal", "--tab" if as_tab else "--window", f"--working-directory={wd}",
+                 f"--title={title}", "--", *cmd], as_tab)
+    if adapter == "konsole":
+        return (["konsole", *(["--new-tab"] if as_tab else []), "--workdir", wd, "-p", f"tabtitle={title}",
+                 "-e", *cmd], as_tab)
+    if adapter == "wezterm":
+        if as_tab:
+            return ["wezterm", "cli", "spawn", "--cwd", wd, "--", *cmd], True
+        return ["wezterm", "start", "--cwd", wd, "--", *cmd], False
+    if adapter == "kitty":
+        return ["kitty", "--directory", wd, "--title", title, *cmd], False
+    if adapter == "alacritty":
+        return ["alacritty", "--working-directory", wd, "--title", title, "-e", *cmd], False
+    if adapter == "foot":
+        return ["foot", f"--working-directory={wd}", f"--title={title}", *cmd], False
+    if adapter == "xterm":  # no working-directory flag: the process is started in wd
+        return ["xterm", "-T", title, "-e", *cmd], False
+    if adapter == "tmux":
+        # "tab" = a new window in the running tmux server's current session; otherwise a new detached session
+        if placement == "tab" and tmux_server():
+            return ["tmux", "new-window", "-n", title, "-c", wd, *cmd], True
+        return ["tmux", "new-session", "-d", "-s", _tmux_session_name(title), "-n", title, "-c", wd, *cmd], False
+    raise ValueError(f"unknown terminal adapter {adapter!r} (known: {', '.join(TERMINAL_ADAPTERS)})")
+
+
+def _custom_terminal_argv(template: str, wd: str, title: str, cmd: list[str]) -> list[str]:
+    """CLAUDE_CLI_MCP_TERMINAL_CMD, e.g. "kitty --directory {cwd} --title {title} -- {cmd}".
+    The template is split like a shell command line (shlex) but never run by a shell. {cmd} must be a token on its
+    own and expands to the command's separate arguments; {cwd} and {title} are substituted inside tokens as plain
+    text, so nothing in them can become an extra argument or shell syntax."""
+    import shlex
+    try:
+        tokens = shlex.split(template)
+    except ValueError as e:
+        raise ValueError(f"CLAUDE_CLI_MCP_TERMINAL_CMD can't be parsed: {e}") from None
+    if tokens.count("{cmd}") != 1 or any("{cmd}" in t for t in tokens if t != "{cmd}"):
+        raise ValueError("CLAUDE_CLI_MCP_TERMINAL_CMD must contain {cmd} exactly once, as a separate word")
+    out: list[str] = []
+    for t in tokens:
+        if t == "{cmd}":
+            out += cmd
+        else:
+            out.append(t.replace("{cwd}", wd).replace("{title}", title))
+    if not out or out[0] == cmd[0]:
+        raise ValueError("CLAUDE_CLI_MCP_TERMINAL_CMD must start with the terminal program")
+    return out
+
+
+def _pick_terminal(env: dict) -> str:
+    """The adapter to use: CLAUDE_CLI_MCP_TERMINAL_CMD → "custom"; CLAUDE_CLI_MCP_TERMINAL=<name> → that one;
+    auto → the first installed graphical terminal when there is a display, else tmux."""
+    if os.environ.get("CLAUDE_CLI_MCP_TERMINAL_CMD", "").strip():
+        return "custom"
+    want = os.environ.get("CLAUDE_CLI_MCP_TERMINAL", "auto").strip().lower() or "auto"
+    if want != "auto":
+        if want not in TERMINAL_ADAPTERS:
+            raise ValueError(f"CLAUDE_CLI_MCP_TERMINAL={want!r} is not a known terminal "
+                             f"(use auto or one of: {', '.join(TERMINAL_ADAPTERS)})")
+        if not shutil.which(_TERMINAL_BIN.get(want, want)):
+            raise ValueError(f"CLAUDE_CLI_MCP_TERMINAL={want} but {want} is not installed")
+        return want
+    display = bool(env.get("WAYLAND_DISPLAY") or env.get("DISPLAY"))
+    if display:
+        for a in TERMINAL_ADAPTERS[:-1]:
+            if shutil.which(_TERMINAL_BIN.get(a, a)):
+                return a
+    if shutil.which("tmux"):
+        return "tmux"
+    raise ValueError("No terminal to open a window with: " + (
+        f"none of {', '.join(TERMINAL_ADAPTERS)} is installed." if display else
+        "there is no graphical display (DISPLAY/WAYLAND_DISPLAY) and tmux is not installed. Install tmux for "
+        "headless/SSH use, or set CLAUDE_CLI_MCP_TERMINAL_CMD."))
+
+
 @mcp.tool()
 def open_cli_window(
     prompt: str,
@@ -1937,6 +2064,9 @@ def open_cli_window(
     - model: (optional) e.g. sonnet, opus.
     - placement: "tab" (default) = a new tab in the most recently used terminal window (observed 12-10: it attaches to the active
       Ptyxis window; you can't choose which window). A new window if no terminal window exists. "window" = always a new window.
+      Terminals without tabs (kitty, alacritty, foot, xterm) always open a window. With tmux (no display needed — for
+      headless/SSH machines), "tab" = a new tmux window in the running server, otherwise a new detached tmux session;
+      the result's attach_command says how to view it.
     - wait_reply_seconds: how long to wait for the answer to the first instruction after the window opens (default 40, max 50, 0 = don't wait).
       reply_status is the same as send_to_session's (done / still_working / waiting_for_user). Later, use get_reply(session_id).
     - notify: when the server has notifications configured, it pushes a notice when the first instruction is answered
@@ -1956,9 +2086,13 @@ def open_cli_window(
     wd = _check_cwd(cwd)
     nm = _norm(name or "")[:_NAME_MAX] if name else ""
     nm = _unique_name(nm) if nm else _suggest_name(prompt)
+    if placement not in ("tab", "window"):
+        raise ValueError('placement must be "tab" or "window"')
     env = _native_env()
-    if not (env.get("WAYLAND_DISPLAY") or env.get("DISPLAY")):
-        raise ValueError("Couldn't find display connection info, so no window can be opened")
+    adapter = _pick_terminal(env)
+    if adapter not in ("tmux", "custom") and not (env.get("WAYLAND_DISPLAY") or env.get("DISPLAY")):
+        raise ValueError("Couldn't find display connection info, so no window can be opened "
+                         "(for headless/SSH use, set CLAUDE_CLI_MCP_TERMINAL=tmux)")
     sid = str(uuid.uuid4())
     cl = [_claude_bin(), "--session-id", sid, "--name", nm]
     if permission_mode:
@@ -1966,26 +2100,19 @@ def open_cli_window(
     if model:
         cl += ["--model", model]
     cl += ["--", prompt]
-    # Same environment as a person opening a terminal and typing claude: interactive bash reads ~/.bashrc to set PATH (e.g. node from fnm).
-    # Launching claude directly made the SessionStart hook fail to find node (observed 12-11). Arguments go through "$@", never spliced into the string.
-    cl = ["bash", "-lic", 'exec "$@"', "claude-cli-mcp", *cl]
-    if placement not in ("tab", "window"):
-        raise ValueError('placement must be "tab" or "window"')
-
-    def _running(proc: str) -> bool:
-        return subprocess.run(["pgrep", "-x", "-u", str(os.getuid()), proc], capture_output=True).returncode == 0
-
-    if shutil.which("ptyxis"):
-        as_tab = placement == "tab" and _running("ptyxis")
-        term = ["ptyxis", "--tab" if as_tab else "--new-window", "-d", str(wd), "-T", nm, "--", *cl]
-    elif shutil.which("gnome-terminal"):
-        as_tab = placement == "tab" and _running("gnome-terminal-server")
-        term = ["gnome-terminal", "--tab" if as_tab else "--window", f"--working-directory={wd}", f"--title={nm}", "--", *cl]
+    cl = _shell_wrap(cl)
+    if adapter == "custom":
+        term, as_tab = _custom_terminal_argv(os.environ["CLAUDE_CLI_MCP_TERMINAL_CMD"], str(wd), nm, cl), False
     else:
-        raise ValueError("No terminal program found (ptyxis, gnome-terminal)")
-    subprocess.Popen(term, cwd=str(wd), env=env, stdin=subprocess.DEVNULL,
-                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-    _log("open_window", sid=sid, cwd=str(wd), name=nm, mode=permission_mode, term=term[0])
+        term, as_tab = _terminal_argv(adapter, str(wd), nm, cl, placement)
+    if adapter == "tmux":  # returns at once; run it to see errors (e.g. a duplicate session name)
+        r = subprocess.run(term, cwd=str(wd), env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+        if r.returncode != 0:
+            raise ValueError(f"tmux couldn't open the window: {(r.stderr or r.stdout).strip()[:300]}")
+    else:
+        subprocess.Popen(term, cwd=str(wd), env=env, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    _log("open_window", sid=sid, cwd=str(wd), name=nm, mode=permission_mode, term=term[0], adapter=adapter)
     launched = time.time()
     watch = _start_watch(f"open:{sid}", "open_cli_window",
                          lambda dl: _watch_window(sid, "open_cli_window", nm, prompt, None, launched, prompt, dl), notify)
@@ -2002,7 +2129,10 @@ def open_cli_window(
         time.sleep(1)
     out = {"session_id": sid, "window_name": nm, "cwd": str(wd), "terminal": term[0],
            "opened_as": "tab" if as_tab else "window",
-           "permission_mode": permission_mode or "(user's usual setting)"}
+           "permission_mode": permission_mode or "(user's usual setting)",
+           "terminal_adapter": adapter}
+    if adapter == "tmux":
+        out["attach_command"] = ("tmux attach" if as_tab else f"tmux attach -t {_tmux_session_name(nm)}")
     if watch:
         out["notify"] = watch
     if opt:

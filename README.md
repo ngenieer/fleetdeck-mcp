@@ -23,7 +23,7 @@ Design history and field observations are in [NOTES.md](NOTES.md).
 | `send_to_session(message, target?, expect_cwd?, wait_seconds=45, wait_reply_seconds=40)` | Send a message to an **open window**. **A person picks the receiving window** (see [Choosing the receiving window](#choosing-the-receiving-window)). Returns the receiving window's answer as `reply`. |
 | `get_reply(cli_session_id, wait_seconds=45)` | The answer a window wrote to the last message sent with `send_to_session` (or to its first instruction, for windows opened with `open_cli_window`). Waits for the end of the turn. |
 | `suggest_window_setup(prompt)` | Before opening a window: working-folder candidates (folders named in the prompt → recent session folders → git repos under `~/Projects`, labeled with recent session names) and a suggested window name, for the client to confirm with the user. |
-| `open_cli_window(prompt, cwd, name?, permission_mode?, model?, placement="tab")` | Open a **new terminal tab on the user's screen** (`"tab"`: attaches to the most recently used Ptyxis window, or a new window if none; `"window"`: always a new window; falls back to gnome-terminal without ptyxis) running interactive `claude` with the first instruction. Returns `session_id` and `target_label` for `send_to_session`, plus the first `reply`. |
+| `open_cli_window(prompt, cwd, name?, permission_mode?, model?, placement="tab")` | Open a **new terminal tab or window** (Ptyxis, GNOME Terminal, Konsole, kitty, WezTerm, Alacritty, foot, xterm, or a tmux window on headless machines — see [Opening new windows](#opening-new-windows)) running interactive `claude` with the first instruction. Returns `session_id` and `target_label` for `send_to_session`, plus the first `reply`. |
 | `self_check()` | Checks whether the Claude Code internal formats this server relies on still match: ok / degraded / broken, and what that affects. |
 
 ## How it behaves
@@ -107,7 +107,20 @@ The helper session exits after delivering, so a `SendMessage` reply from the rec
 
 ## Opening new windows
 
-`open_cli_window` launches the terminal with `bash -lic 'exec "$@"' … claude …`, so the environment matches a person opening a terminal and typing `claude` (PATH from `~/.bashrc`, e.g. node from fnm, which SessionStart hooks may need). The first instruction is passed as a positional argument, never spliced into a shell string. The working folder must be an existing folder inside the allowed roots (see [Security policy](#security-policy)).
+**Which terminal.** With `CLAUDE_CLI_MCP_TERMINAL=auto` (default) the first installed of these is used when there is a graphical display: Ptyxis, GNOME Terminal, Konsole, kitty, WezTerm, Alacritty, foot, xterm. Without a display (SSH, servers) — or if none of those is installed — **tmux** is used. Set `CLAUDE_CLI_MCP_TERMINAL` to one of `ptyxis`, `gnome-terminal`, `konsole`, `kitty`, `wezterm`, `alacritty`, `foot`, `xterm`, `tmux` to force one.
+
+| Terminal | `placement="tab"` | Notes |
+|---|---|---|
+| Ptyxis, GNOME Terminal, Konsole | new tab in the most recently used window if the terminal is running, else a new window | |
+| WezTerm | `wezterm cli spawn` tab if WezTerm is running, else `wezterm start` | no window title |
+| kitty, Alacritty, foot, xterm | always a new window | |
+| tmux | new tmux window (named after the window) in the running server's current session; without a server, a new **detached** session | needs no display; the result's `attach_command` (e.g. `tmux attach -t <name>`) shows how to look at it |
+
+Any other terminal: set a template in `CLAUDE_CLI_MCP_TERMINAL_CMD`, e.g. `ghostty --working-directory={cwd} --title={title} -e {cmd}` or `kitty --directory {cwd} --title {title} -- {cmd}`. The template is split into words like a shell command line but **never run by a shell**: `{cmd}` must be a word on its own and becomes the command's separate arguments; `{cwd}` and `{title}` are plain-text substitutions, so a window name or prompt can't inject arguments or shell syntax. The result's `terminal_adapter` says which adapter was used (`custom` for a template).
+
+**Shell.** The command runs through your login shell so the environment matches opening a terminal and typing `claude` (PATH from your shell config, e.g. node from fnm, which SessionStart hooks may need): `$SHELL` by default, or `CLAUDE_CLI_MCP_SHELL`. bash, zsh, ksh run it as `<shell> -lic 'exec "$@"' …`; sh/dash as `-lc`; fish as `fish -l -c 'exec $argv' …`; shells without a safe argument form (csh, tcsh, nu, …) fall back to bash. `CLAUDE_CLI_MCP_SHELL=none` starts `claude` directly. Either way the first instruction is passed as a separate argument, never spliced into a shell string.
+
+The working folder must be an existing folder inside the allowed roots (see [Security policy](#security-policy)).
 
 The session ID is fixed up front with `--session-id`, and the tool waits for the window to register before returning. The first instruction is recorded as typed input, so the reply is anchored on it. Opened windows and their first instructions are remembered in `~/.local/state/claude-cli-mcp/opened_windows.json` (latest 200), so `get_reply` on a window that hasn't been sent a message returns the answer to its first instruction.
 
@@ -122,7 +135,7 @@ The session ID is fixed up front with `--session-id`, and the tool waits for the
 | **[uv](https://docs.astral.sh/uv/)** | running the server | Python ≥ 3.12 is fetched by uv if needed. |
 | **zenity** + a graphical session (Wayland or X11) | `send_to_session` with the default `CLAUDE_CLI_MCP_CONFIRM=auto` | Shows the desktop dialog for choosing the receiving window. Not needed with `client-approval`, or if your client supports elicitation forms. |
 | **notify-send** (libnotify) | optional: `desktop` completion notifications | Only if `CLAUDE_CLI_MCP_NOTIFY` includes `desktop`. |
-| **Ptyxis** or **GNOME Terminal** | `open_cli_window` | Other terminals are not supported yet. `bash` is used as the login shell for new windows. |
+| A terminal: **Ptyxis**, **GNOME Terminal**, **Konsole**, **kitty**, **WezTerm**, **Alacritty**, **foot**, **xterm** — or **tmux** without a display | `open_cli_window` | Any other terminal via `CLAUDE_CLI_MCP_TERMINAL_CMD`. New windows run through your login shell (`$SHELL`). |
 
 The other tools (`run_task`, `get_task`, `list_cli_sessions`, `read_cli_session`, `cli_session_tools`, `self_check`, …) only need Linux, the Claude Code CLI and uv.
 
@@ -190,6 +203,9 @@ Add `--scope user` to make it available in every project, and `-e NAME=value` to
 
 | Variable | Default | Meaning |
 |---|---|---|
+| `CLAUDE_CLI_MCP_TERMINAL` | `auto` | Terminal for `open_cli_window`: `auto`, or one of `ptyxis`, `gnome-terminal`, `konsole`, `kitty`, `wezterm`, `alacritty`, `foot`, `xterm`, `tmux`. |
+| `CLAUDE_CLI_MCP_TERMINAL_CMD` | unset | Custom terminal template with `{cmd}` (required, a word of its own), `{cwd}`, `{title}`; overrides `CLAUDE_CLI_MCP_TERMINAL`. Never run through a shell. |
+| `CLAUDE_CLI_MCP_SHELL` | `$SHELL` | Login shell new windows run through (bash, zsh, ksh, sh, dash, fish; others fall back to bash). `none` = start `claude` directly. |
 | `CLAUDE_CLI_MCP_CWD` | `~/Projects` | Default working directory for `run_task`, and the base folder `suggest_window_setup` scans for git repos. Must be inside the allowed roots. |
 | `CLAUDE_CLI_MCP_ALLOWED_ROOTS` | your home folder | Folders that `run_task` and `open_cli_window` may run in, separated by `:` (`os.pathsep`). Symlinks and `..` are resolved before checking. |
 | `CLAUDE_CLI_MCP_ALLOW_UNRESTRICTED_BASH` | unset | Set to `1` to allow `allowed_tools` rules that open an unrestricted shell (`Bash`, `Bash(*)`, `Bash(python:*)`, `Bash(sudo:*)`, …). |
@@ -276,5 +292,6 @@ Neither test touches the real `~/.claude` or starts Claude Code:
 .venv/bin/python tests/test_format_guard.py   # transcript/registry format detection
 .venv/bin/python tests/test_policy.py         # working-folder roots and allowed_tools policy
 .venv/bin/python tests/test_notify.py         # completion notifications (no network: HTTP and notify-send are stubbed)
+.venv/bin/python tests/test_terminals.py       # terminal adapters, login-shell wrapper, custom templates (argv only, nothing opened)
 .venv/bin/python tests/test_socket_delivery.py  # inbox-socket delivery, fallback and duplicate prevention (socket and helper stubbed)
 ```
