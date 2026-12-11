@@ -5,6 +5,9 @@ Under the hood it runs `claude -p <prompt> --output-format json` (it uses your C
 
 It can also read Claude Code session transcripts, send messages to Claude Code windows that are already open, and open new visible Claude Code windows.
 
+> **Unofficial.** This is an independent community tool, not made, endorsed or supported by Anthropic. It relies on Claude Code's **private, undocumented internals** — session files, the transcript format and the inbox socket message format — so a Claude Code update can break it at any time.
+> "Claude" and "Claude Code" are trademarks of Anthropic, PBC.
+
 > **Heads-up:** several features read Claude Code's *internal*, undocumented files (session transcripts and the window registry). A Claude Code update can change them. The server detects this and degrades loudly instead of returning wrong results — see [When the formats break](#when-the-formats-break).
 
 Design history and field observations are in [NOTES.md](NOTES.md).
@@ -242,7 +245,7 @@ Dependencies are pinned to `mcp==1.30.0` (`uv.lock`).
 
 ## License
 
-Not decided yet. No license file is included for now.
+[MIT](LICENSE) — Copyright (c) 2026 ngenieer.
 
 ## Completion notifications
 
