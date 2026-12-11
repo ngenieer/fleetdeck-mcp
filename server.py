@@ -23,9 +23,8 @@ from datetime import datetime
 from pathlib import Path
 
 import anyio
-from pydantic import Field, create_model
-
 from mcp.server.fastmcp import Context, FastMCP
+from pydantic import Field, create_model
 
 STATE_DIR = Path(
     os.environ.get("CLAUDE_CLI_MCP_STATE", Path.home() / ".local/state/claude-cli-mcp")
@@ -1887,7 +1886,9 @@ def suggest_window_setup(prompt: str) -> dict:
             **(recent.get(path) or {}),
         }
     order = list(cands.values())
-    exact = lambda c: Path(c["path"]).name.lower() in words
+    def exact(c):
+        return Path(c["path"]).name.lower() in words
+
     order = (sorted([c for c in order if c["mentioned"]], key=lambda c: not exact(c))
              + sorted([c for c in order if not c["mentioned"] and c.get("last_used")], key=lambda c: c["last_used"], reverse=True)
              + [c for c in order if not c["mentioned"] and not c.get("last_used")])
@@ -2476,7 +2477,8 @@ def self_check() -> dict:
         out["socket_delivery"] = {"status": f"check failed ({type(e).__name__})"}
     try:
         STATE_DIR.mkdir(parents=True, exist_ok=True)
-        (STATE_DIR / ".w").write_text("x"); (STATE_DIR / ".w").unlink()
+        (STATE_DIR / ".w").write_text("x")
+        (STATE_DIR / ".w").unlink()
         out["state_dir_writable"] = True
     except OSError:
         out["state_dir_writable"] = False

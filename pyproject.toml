@@ -17,3 +17,21 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 only-include = ["server.py"]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "ruff>=0.17.7",
+]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 200  # long lines are mostly user-facing strings and tool docs; not reflowed
+
+[tool.ruff.lint]
+# pyflakes, pycodestyle errors/warnings, import order, bugbear. Pinned so a ruff upgrade doesn't change what CI checks.
+select = ["E4", "E7", "E9", "F", "W", "I", "B"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["live: needs a real Claude Code login and a terminal; opt in with CLAUDE_CLI_MCP_LIVE_TESTS=1 (never run in CI)"]

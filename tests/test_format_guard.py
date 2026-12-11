@@ -21,7 +21,10 @@ os.environ.update(
     CLAUDE_CLI_MCP_NO_FALLBACK="1",
 )
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.modules.pop("server", None)  # each test file gets its own server module (paths are read at import)
 import server  # noqa: E402
+
+ENV = dict(os.environ)  # restored by conftest while this file's tests run
 
 TS = "2026-12-10T12:00:00.000Z"
 GOOD = [{"type": "user", "message": {"content": "hello"}, "timestamp": TS, "cwd": "/x"},
@@ -45,41 +48,43 @@ write("33333333-3333-3333-3333-333333333333",
       GOOD[:20] + [{"type": "assistant", "message": {"content": "plain text"}, "timestamp": TS}] * 10, ["{broken"] * 3)
 json.dump({"process": 1}, open(TMP / "reg_bad/1.json", "w"))
 
-fails = 0
 
 
 def check(label, cond):
-    global fails
-    print(("ok   " if cond else "FAIL ") + label)
-    fails += not cond
+    assert cond, label
 
 
-r = server.read_cli_session("11111111")
-check("a normal transcript reads without a warning", "format_warning" not in r)
-check("peer messages show up as role=peer", any(i["role"] == "peer" for i in r["items"]))
+# --- format guard ---
+def test_format_guard():
+    r = server.read_cli_session("11111111")
+    check("a normal transcript reads without a warning", "format_warning" not in r)
+    check("peer messages show up as role=peer", any(i["role"] == "peer" for i in r["items"]))
 
-try:
-    server.read_cli_session("22222222")
-    check("a transcript with renamed record types is refused", False)
-except ValueError as e:
-    check("a transcript with renamed record types is refused", "Could not recognize the transcript format" in str(e))
-
-r = server.read_cli_session("33333333")
-check("a partly changed transcript reads with a warning", "format_warning" in r)
-check("plain-text content still reads (no crash)", r["items"][-1]["text"] == "plain text")
-
-h = server._registry_health()
-check("registrations missing required fields are degraded/broken", h["status"] in ("degraded", "broken"))
-
-for bad in ("af3", "a title string", "00000000-0000-0000-0000-000000000000"):
     try:
-        server._resolve_session(bad)
-        check(f"invalid session ID refused: {bad}", False)
-    except ValueError:
-        check(f"invalid session ID refused: {bad}", True)
+        server.read_cli_session("22222222")
+        check("a transcript with renamed record types is refused", False)
+    except ValueError as e:
+        check("a transcript with renamed record types is refused", "Could not recognize the transcript format" in str(e))
 
-sc = server.self_check()
-check("self_check reports the broken sample as broken", sc["transcripts"]["status"] == "broken")
+    r = server.read_cli_session("33333333")
+    check("a partly changed transcript reads with a warning", "format_warning" in r)
+    check("plain-text content still reads (no crash)", r["items"][-1]["text"] == "plain text")
 
-print(f"\n{'all passed' if not fails else f'{fails} failed'}")
-sys.exit(1 if fails else 0)
+    h = server._registry_health()
+    check("registrations missing required fields are degraded/broken", h["status"] in ("degraded", "broken"))
+
+    for bad in ("af3", "a title string", "00000000-0000-0000-0000-000000000000"):
+        try:
+            server._resolve_session(bad)
+            check(f"invalid session ID refused: {bad}", False)
+        except ValueError:
+            check(f"invalid session ID refused: {bad}", True)
+
+    sc = server.self_check()
+    check("self_check reports the broken sample as broken", sc["transcripts"]["status"] == "broken")
+
+
+if __name__ == "__main__":
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-q"]))

@@ -294,12 +294,25 @@ On startup the server runs `self_check` once and logs it (`startup_self_check`).
 
 ## Tests
 
-Neither test touches the real `~/.claude` or starts Claude Code:
+```sh
+uv run pytest            # everything except live tests
+uv run ruff check .      # lint (rules pinned in pyproject.toml)
+```
+
+These never touch the real `~/.claude`, open a window, or start Claude Code — each file points the server at its own temporary folders, and the socket, helper session, HTTP and terminal launch are stubbed:
+
+| File | Covers |
+|---|---|
+| `tests/test_format_guard.py` | transcript/registry format detection |
+| `tests/test_policy.py` | working-folder roots and `allowed_tools` policy |
+| `tests/test_notify.py` | completion notifications (no network) |
+| `tests/test_terminals.py` | terminal adapters, login-shell wrapper, custom templates, Remote Control flag (argv only) |
+| `tests/test_socket_delivery.py` | inbox-socket delivery, fallback and duplicate prevention |
+
+**Live tests** (`tests/test_live.py`, marker `live`) open a real window with the real `claude` (haiku) in your terminal, check the first answer, message that window through its inbox socket, then close it. They message only the window they opened. Opt in with:
 
 ```sh
-.venv/bin/python tests/test_format_guard.py   # transcript/registry format detection
-.venv/bin/python tests/test_policy.py         # working-folder roots and allowed_tools policy
-.venv/bin/python tests/test_notify.py         # completion notifications (no network: HTTP and notify-send are stubbed)
-.venv/bin/python tests/test_terminals.py       # terminal adapters, login-shell wrapper, custom templates and Remote Control flag (argv only, nothing opened)
-.venv/bin/python tests/test_socket_delivery.py  # inbox-socket delivery, fallback and duplicate prevention (socket and helper stubbed)
+CLAUDE_CLI_MCP_LIVE_TESTS=1 uv run pytest -m live
 ```
+
+CI (`.github/workflows/ci.yml`, Ubuntu) runs `ruff check` and `pytest -m "not live"`.

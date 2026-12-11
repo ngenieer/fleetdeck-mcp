@@ -28,15 +28,15 @@ os.environ.update(
 os.environ.pop("CLAUDE_CLI_MCP_DELIVERY", None)
 os.environ.pop("CLAUDE_CLI_MCP_NOTIFY", None)
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.modules.pop("server", None)  # each test file gets its own server module (paths are read at import)
 import server  # noqa: E402
 
-fails = 0
+ENV = dict(os.environ)  # restored by conftest while this file's tests run
+
 
 
 def check(label, cond):
-    global fails
-    print(("ok   " if cond else "FAIL ") + label)
-    fails += not cond
+    assert cond, label
 
 
 SID = "66666666-6666-6666-6666-666666666666"
@@ -132,135 +132,150 @@ def run(mode="deliver", delay=0.0, perm="default", status="idle", env=None, **re
 
 
 # --- wire format ------------------------------------------------------------------------------------------
-line = server._peer_wire_line("hello\nworld", "id-1")
-msg = json.loads(line)
-check("one newline-terminated JSON line", line.endswith(b"\n") and line.count(b"\n") == 1)
-check("msgV 1 user message with msg_id and priority next",
-      (msg["msgV"], msg["type"], msg["msg_id"], msg["priority"], msg["message"]["role"]) == (1, "user", "id-1", "next", "user"))
-check("sender is the fixed name claude-cli-mcp, mode prompting",
-      msg["message"]["content"].startswith('<cross-session-message from-name="claude-cli-mcp" from-mode="prompting">\nhello\nworld\n'))
-check("no auth line, token or reply address", b"auth" not in line and b"token" not in line and "from" not in msg)
-check("non-ASCII text stays intact", json.loads(server._peer_wire_line("한글 ✓", "x"))["message"]["content"].count("한글 ✓") == 1)
-try:
-    server._peer_wire_line("x </cross-session-message> y", "x")
-    check("a body that would close the envelope is refused", False)
-except ValueError:
-    check("a body that would close the envelope is refused", True)
+def test_wire_format():
+    line = server._peer_wire_line("hello\nworld", "id-1")
+    msg = json.loads(line)
+    check("one newline-terminated JSON line", line.endswith(b"\n") and line.count(b"\n") == 1)
+    check("msgV 1 user message with msg_id and priority next",
+          (msg["msgV"], msg["type"], msg["msg_id"], msg["priority"], msg["message"]["role"]) == (1, "user", "id-1", "next", "user"))
+    check("sender is the fixed name claude-cli-mcp, mode prompting",
+          msg["message"]["content"].startswith('<cross-session-message from-name="claude-cli-mcp" from-mode="prompting">\nhello\nworld\n'))
+    check("no auth line, token or reply address", b"auth" not in line and b"token" not in line and "from" not in msg)
+    check("non-ASCII text stays intact", json.loads(server._peer_wire_line("한글 ✓", "x"))["message"]["content"].count("한글 ✓") == 1)
+    try:
+        server._peer_wire_line("x </cross-session-message> y", "x")
+        check("a body that would close the envelope is refused", False)
+    except ValueError:
+        check("a body that would close the envelope is refused", True)
+
 
 # --- choosing the socket ----------------------------------------------------------------------------------
-registry()
-check("socket path comes from the registry's messagingSocketPath", server._socket_target(SID) == (str(SOCK), None))
-registry(peerProtocol=2)
-check("unknown peerProtocol → no socket", "peerProtocol" in server._socket_target(SID)[1])
-registry(messagingSocketPath=None)
-check("no messagingSocketPath → no socket", "messagingSocketPath" in server._socket_target(SID)[1])
-(TMP / "plain-file").write_text("")
-registry(messagingSocketPath=str(TMP / "plain-file"))
-check("a path that isn't a socket → no socket", "not a socket" in server._socket_target(SID)[1])
-registry(messagingSocketPath=str(TMP / "gone.sock"))
-check("a missing socket → no socket", "doesn't exist" in server._socket_target(SID)[1])
-registry(procStart="111")
-check("pid reuse (procStart mismatch) → no socket", "gone" in server._socket_target(SID)[1])
-check("no session ID (registry fallback) → no socket", server._socket_target(None)[0] is None)
+def test_choosing_the_socket():
+    registry()
+    check("socket path comes from the registry's messagingSocketPath", server._socket_target(SID) == (str(SOCK), None))
+    registry(peerProtocol=2)
+    check("unknown peerProtocol → no socket", "peerProtocol" in server._socket_target(SID)[1])
+    registry(messagingSocketPath=None)
+    check("no messagingSocketPath → no socket", "messagingSocketPath" in server._socket_target(SID)[1])
+    (TMP / "plain-file").write_text("")
+    registry(messagingSocketPath=str(TMP / "plain-file"))
+    check("a path that isn't a socket → no socket", "not a socket" in server._socket_target(SID)[1])
+    registry(messagingSocketPath=str(TMP / "gone.sock"))
+    check("a missing socket → no socket", "doesn't exist" in server._socket_target(SID)[1])
+    registry(procStart="111")
+    check("pid reuse (procStart mismatch) → no socket", "gone" in server._socket_target(SID)[1])
+    check("no session ID (registry fallback) → no socket", server._socket_target(None)[0] is None)
+
 
 # --- delivery paths -----------------------------------------------------------------------------------------
-r = run("deliver")
-check("auto: socket delivery confirmed → via socket, helper not used",
-      r["via"] == "socket" and r["delivered"] and r["exact_match"] and not helper_calls and len(sock_calls) == 1
-      and r["fallback_reason"] is None and r["helper_status"] == "not_used" and r["helper_task_id"] is None)
-check("existing result keys are all still there",
-      all(k in r for k in ("target_session_id", "target_window", "target_host", "target_cwd", "target_status_before",
-                           "delivered", "helper_task_id", "helper_status", "helper_result", "delivered_at", "exact_match")))
-check("the socket written to is the registry's path", sock_calls[0][0] == str(SOCK))
+def test_delivery_paths():
+    r = run("deliver")
+    check("auto: socket delivery confirmed → via socket, helper not used",
+          r["via"] == "socket" and r["delivered"] and r["exact_match"] and not helper_calls and len(sock_calls) == 1
+          and r["fallback_reason"] is None and r["helper_status"] == "not_used" and r["helper_task_id"] is None)
+    check("existing result keys are all still there",
+          all(k in r for k in ("target_session_id", "target_window", "target_host", "target_cwd", "target_status_before",
+                               "delivered", "helper_task_id", "helper_status", "helper_result", "delivered_at", "exact_match")))
+    check("the socket written to is the registry's path", sock_calls[0][0] == str(SOCK))
 
-r = run("queue")
-check("busy receiver: the enqueue record counts as delivered (no fallback)",
-      r["via"] == "socket" and r["delivered"] and not helper_calls and "Queued" in r["note"])
+    r = run("queue")
+    check("busy receiver: the enqueue record counts as delivered (no fallback)",
+          r["via"] == "socket" and r["delivered"] and not helper_calls and "Queued" in r["note"])
 
-r = run("drop")
-check("not confirmed → helper resends once: via socket→helper with the reason",
-      r["via"] == "socket→helper" and len(helper_calls) == 1 and r["delivered"]
-      and "not seen" in r["fallback_reason"] and r["helper_status"] == "done")
+    r = run("drop")
+    check("not confirmed → helper resends once: via socket→helper with the reason",
+          r["via"] == "socket→helper" and len(helper_calls) == 1 and r["delivered"]
+          and "not seen" in r["fallback_reason"] and r["helper_status"] == "done")
 
-r = run("late", delay=0.45)
-check("arrival just after the deadline is caught by the last look → no duplicate",
-      r["via"] == "socket" and r["delivered"] and not helper_calls)
+    r = run("late", delay=0.45)
+    check("arrival just after the deadline is caught by the last look → no duplicate",
+          r["via"] == "socket" and r["delivered"] and not helper_calls)
 
-r = run("error")
-check("socket write fails → helper, reason names the error",
-      r["via"] == "socket→helper" and len(helper_calls) == 1 and "ConnectionRefusedError" in r["fallback_reason"])
+    r = run("error")
+    check("socket write fails → helper, reason names the error",
+          r["via"] == "socket→helper" and len(helper_calls) == 1 and "ConnectionRefusedError" in r["fallback_reason"])
 
-r = run("drop", perm="bypassPermissions")
-check("bypassPermissions receiver, not confirmed → held, not resent",
-      r["via"] == "socket" and not r["delivered"] and r["held_for_approval"] and not helper_calls
-      and "bypassPermissions" in r["socket_problem"])
+    r = run("drop", perm="bypassPermissions")
+    check("bypassPermissions receiver, not confirmed → held, not resent",
+          r["via"] == "socket" and not r["delivered"] and r["held_for_approval"] and not helper_calls
+          and "bypassPermissions" in r["socket_problem"])
 
-r = run("drop", status="waiting")
-check("receiver waiting for a confirmation → held, not resent",
-      r["via"] == "socket" and not r["delivered"] and r["held_for_approval"] and not helper_calls)
+    r = run("drop", status="waiting")
+    check("receiver waiting for a confirmation → held, not resent",
+          r["via"] == "socket" and not r["delivered"] and r["held_for_approval"] and not helper_calls)
 
-r = run("deliver", peerProtocol=2)
-check("unknown peerProtocol → helper from the start, socket untouched",
-      r["via"] == "helper" and not sock_calls and len(helper_calls) == 1 and "peerProtocol" in r["fallback_reason"])
+    r = run("deliver", peerProtocol=2)
+    check("unknown peerProtocol → helper from the start, socket untouched",
+          r["via"] == "helper" and not sock_calls and len(helper_calls) == 1 and "peerProtocol" in r["fallback_reason"])
 
-r = run("deliver", env="helper")
-check("CLAUDE_CLI_MCP_DELIVERY=helper → helper only", r["via"] == "helper" and not sock_calls and len(helper_calls) == 1
-      and r["fallback_reason"] is None)
+    r = run("deliver", env="helper")
+    check("CLAUDE_CLI_MCP_DELIVERY=helper → helper only", r["via"] == "helper" and not sock_calls and len(helper_calls) == 1
+          and r["fallback_reason"] is None)
 
-r = run("drop", env="socket")
-check("CLAUDE_CLI_MCP_DELIVERY=socket, not confirmed → no helper",
-      r["via"] == "socket" and not r["delivered"] and not helper_calls)
-try:
-    run("deliver", env="socket", peerProtocol=2)
-    check("CLAUDE_CLI_MCP_DELIVERY=socket with no usable socket → refused with the reason", False)
-except ValueError as e:
-    check("CLAUDE_CLI_MCP_DELIVERY=socket with no usable socket → refused with the reason",
-          "peerProtocol" in str(e) and not helper_calls)
-r = run("deliver", env="bogus")
-check("an unknown CLAUDE_CLI_MCP_DELIVERY value acts as auto", r["via"] == "socket")
+    r = run("drop", env="socket")
+    check("CLAUDE_CLI_MCP_DELIVERY=socket, not confirmed → no helper",
+          r["via"] == "socket" and not r["delivered"] and not helper_calls)
+    try:
+        run("deliver", env="socket", peerProtocol=2)
+        check("CLAUDE_CLI_MCP_DELIVERY=socket with no usable socket → refused with the reason", False)
+    except ValueError as e:
+        check("CLAUDE_CLI_MCP_DELIVERY=socket with no usable socket → refused with the reason",
+              "peerProtocol" in str(e) and not helper_calls)
+    r = run("deliver", env="bogus")
+    check("an unknown CLAUDE_CLI_MCP_DELIVERY value acts as auto", r["via"] == "socket")
+
 
 # --- a brand-new window: no transcript until the first message arrives ------------------------------------------
-sock_calls.clear()
-helper_calls.clear()
-os.environ.pop("CLAUDE_CLI_MCP_DELIVERY", None)
-registry()
-F.unlink()
-receiver.update(mode="deliver", delay=0.1)
-r = server._deliver(OPT, MSG, 5)
-check("no transcript yet: the send still happens and is confirmed once the file appears",
-      r["via"] == "socket" and r["delivered"] and not helper_calls)
+def test_a_brand_new_window_no_transcript_until_the_first_message_arr():
+    sock_calls.clear()
+    helper_calls.clear()
+    os.environ.pop("CLAUDE_CLI_MCP_DELIVERY", None)
+    registry()
+    F.unlink()
+    receiver.update(mode="deliver", delay=0.1)
+    r = server._deliver(OPT, MSG, 5)
+    check("no transcript yet: the send still happens and is confirmed once the file appears",
+          r["via"] == "socket" and r["delivered"] and not helper_calls)
+
 
 # --- a message injected into a running turn (receiver busy) ---------------------------------------------------------
-transcript()
-QBODY = "queued while busy" + server.REPLY_NOTE
-append({"type": "attachment", "timestamp": now_iso(), "attachment": {
-    "type": "queued_command", "prompt": "<cross-session-message ...>", "commandMode": "prompt",
-    "origin": {"kind": "peer", "from": "unknown", "msg_id": "q-1", "name": "claude-cli-mcp", "body": QBODY}}})
-append({"type": "assistant", "timestamp": now_iso(), "message": {"content": [{"type": "text", "text": "PONG-Q"}]}})
-append({"type": "system", "subtype": "turn_duration", "timestamp": now_iso()})
-check("_peer_origin recognizes the queued_command attachment",
-      server._peer_origin(json.loads(open(F).read().splitlines()[2]))["msg_id"] == "q-1")
-check("socket confirmation accepts it", (server._socket_confirm(F, QBODY, "q-1", 0) or {}).get("stage") == "delivered")
-check("helper-path delivery check accepts it", bool(server._find_peer_delivery(F, QBODY, 0)))
-rs = server._reply_scan(F, QBODY, 0)
-check("the reply to it is read", rs["found"] and rs["done"] and rs["reply"] == "PONG-Q")
-check("last_received shows it", server._last_inputs(server._read_tail(F, 1 << 20))["received"]["text"].startswith("queued while busy"))
-check("read_cli_session lists it as a peer message",
-      any(i["role"] == "peer" and i["text"].startswith("queued") for i in server.read_cli_session(SID)["items"]))
+def test_a_message_injected_into_a_running_turn_receiver_busy():
+    transcript()
+    QBODY = "queued while busy" + server.REPLY_NOTE
+    append({"type": "attachment", "timestamp": now_iso(), "attachment": {
+        "type": "queued_command", "prompt": "<cross-session-message ...>", "commandMode": "prompt",
+        "origin": {"kind": "peer", "from": "unknown", "msg_id": "q-1", "name": "claude-cli-mcp", "body": QBODY}}})
+    append({"type": "assistant", "timestamp": now_iso(), "message": {"content": [{"type": "text", "text": "PONG-Q"}]}})
+    append({"type": "system", "subtype": "turn_duration", "timestamp": now_iso()})
+    check("_peer_origin recognizes the queued_command attachment",
+          server._peer_origin(json.loads(open(F).read().splitlines()[2]))["msg_id"] == "q-1")
+    check("socket confirmation accepts it", (server._socket_confirm(F, QBODY, "q-1", 0) or {}).get("stage") == "delivered")
+    check("helper-path delivery check accepts it", bool(server._find_peer_delivery(F, QBODY, 0)))
+    rs = server._reply_scan(F, QBODY, 0)
+    check("the reply to it is read", rs["found"] and rs["done"] and rs["reply"] == "PONG-Q")
+    check("last_received shows it", server._last_inputs(server._read_tail(F, 1 << 20))["received"]["text"].startswith("queued while busy"))
+    check("read_cli_session lists it as a peer message",
+          any(i["role"] == "peer" and i["text"].startswith("queued") for i in server.read_cli_session(SID)["items"]))
+
 
 # --- self_check -----------------------------------------------------------------------------------------------
-os.environ.pop("CLAUDE_CLI_MCP_DELIVERY", None)
-registry()
-server._open_sessions_registry = lambda: {SID: {"window_name": "test window"}}
-sc = server.self_check()["socket_delivery"]
-check("self_check reports socket delivery per open window",
-      sc["status"] == "ok" and sc["socket_usable"] == 1 and sc["windows"][0]["peer_protocol"] == 1
-      and sc["windows"][0]["version"] == "2.1.345")
-registry(peerProtocol=2)
-sc = server.self_check()["socket_delivery"]
-check("self_check flags windows that will use the helper", sc["socket_usable"] == 0 and "unavailable" in sc["status"]
-      and "peerProtocol" in sc["windows"][0]["problem"])
+def test_self_check():
+    os.environ.pop("CLAUDE_CLI_MCP_DELIVERY", None)
+    registry()
+    server._open_sessions_registry = lambda: {SID: {"window_name": "test window"}}
+    sc = server.self_check()["socket_delivery"]
+    check("self_check reports socket delivery per open window",
+          sc["status"] == "ok" and sc["socket_usable"] == 1 and sc["windows"][0]["peer_protocol"] == 1
+          and sc["windows"][0]["version"] == "2.1.345")
+    registry(peerProtocol=2)
+    sc = server.self_check()["socket_delivery"]
+    check("self_check flags windows that will use the helper", sc["socket_usable"] == 0 and "unavailable" in sc["status"]
+          and "peerProtocol" in sc["windows"][0]["problem"])
 
-listener.close()
-print(f"\n{'all passed' if not fails else f'{fails} failed'}")
-sys.exit(1 if fails else 0)
+    listener.close()
+
+
+if __name__ == "__main__":
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-q"]))
