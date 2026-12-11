@@ -80,7 +80,7 @@ Every delivery is confirmed against the receiving window's transcript (`delivere
 
 > **Private-format warning.** Claude Code documents that scripts may post into a session's inbox, but not the message line itself. The format used here (`{"msgV":1,"msg_id",…,"type":"user","priority":"next","message":{…<cross-session-message from-name=… from-mode=…>…}}`) was observed from a real `SendMessage` on Claude Code 2.1.345 (`peerProtocol` 1) and may change without notice. A changed format shows up as "not confirmed", which falls back to the helper session automatically; `self_check` reports each open window's `peerProtocol` and whether its socket is usable. To opt out entirely, set `CLAUDE_CLI_MCP_DELIVERY=helper`.
 
-Either way, Claude Code adds a notice on the receiving side telling it to refuse privilege escalation, and the receiving window's own `crossSessionInbound` setting applies (a window set to `refuse` drops the message, which then shows as not delivered).
+Either way, Claude Code adds a notice on the receiving side telling it to refuse privilege escalation, and the receiving window's own `crossSessionInbound` setting applies. A window set to `refuse` drops both the socket message and the helper's `SendMessage` without a trace — and `SendMessage` still reports success — so the result is `delivered: false` with an `undelivered_note` explaining the likely cause; it is not sent a third time.
 
 A message that arrives while the receiver is busy is injected into its running turn rather than starting a new one; the server reads those too (as peer messages in `read_cli_session`, and for `reply`/`get_reply`). If the receiver answers it in the same text as its earlier work, the reply contains both.
 

@@ -68,6 +68,12 @@ Re-examined against the official cross-session messaging page (code.claude.com/d
 - Busy receivers: an `enqueue` queue-operation record with the content is written on arrival. The message is then **injected into the running turn** as an `attachment` of type `queued_command` carrying the same `origin` — no peer `user` record is written, and the answer may share a text block with the earlier work. Before 12-11 the reply reader only looked at peer `user` records, so such replies were missed for helper-sent messages too; `_peer_origin` now recognizes both shapes.
 - A brand-new window has no transcript file until its first message; delivery confirmation now waits for it to appear.
 
+## 12-11 — Receivers that refuse or hold messages (tested on disposable sessions)
+
+- `crossSessionInbound: "refuse"` (passed to a test session with `--settings`): the socket message is dropped silently; the helper's `SendMessage` is dropped too, yet the helper's tool result says it was sent. Nothing in the receiver's transcript or registry shows it. The server reports `delivered: false` with an `undelivered_note` (≈ 9.6 s: 5 s confirmation wait + helper).
+- `bypassPermissions` receiver: not tested. Starting such a session shows the "Bypass Permissions mode" acceptance dialog, and accepting it would be remembered in the user's Claude Code config — left for the owner to decide. The hold behavior is still from the docs only.
+- A new window registers before it writes its transcript; waiting for the first answer must wait for the file (fixed in `_wait_reply`).
+
 ## Translation note
 
 The repo was translated from Korean to English. The delivery note appended to messages changed language; the old Korean note is kept in `server.py` as `_LEGACY_REPLY_NOTES` only so it is still stripped from `last_received` for messages already in existing transcripts.

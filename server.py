@@ -1584,6 +1584,13 @@ def _deliver(opt: dict, message: str, wait_seconds: int) -> dict:
     out.update({"via": "socket→helper" if sock else "helper", "fallback_reason": fallback_reason})
     if sock:
         out["msg_id"] = sock["msg_id"]
+        if not out.get("delivered") and st and st.get("status") == "done":
+            # Observed 12-11 (2.1.345): a receiver with crossSessionInbound=refuse drops both the socket message and the
+            # helper's SendMessage without a trace, and SendMessage still reports success. Nothing tells us why.
+            out["undelivered_note"] = ("Neither the socket nor the helper's SendMessage reached that window, although the helper "
+                                       "reported it as sent. The window may refuse messages from other sessions (its "
+                                       "crossSessionInbound setting), or it was too busy to record it yet — check with "
+                                       "get_reply later or ask the user. It was not sent a third time.")
     return out
 
 

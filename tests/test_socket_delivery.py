@@ -99,8 +99,13 @@ def fake_socket_send(path, line):
             append(rec)
 
 
+helper_drops = {"on": False}  # a receiver with crossSessionInbound=refuse drops the helper's message too
+
+
 def fake_start(prompt, cwd, mode, tools, resume, model, extra=None):
     helper_calls.append(prompt)
+    if helper_drops["on"]:
+        return "helper-task"
     body = prompt.split("<body>\n", 1)[1].rsplit("\n</body>", 1)[0]
     append(peer_record(body, name="claude-cli-mcp-helper"))
     return "helper-task"
@@ -129,6 +134,20 @@ def run(mode="deliver", delay=0.0, perm="default", status="idle", env=None, **re
     else:
         os.environ["CLAUDE_CLI_MCP_DELIVERY"] = env
     return server._deliver(OPT, MSG, 5)
+
+
+# --- a receiver that refuses messages from other sessions -------------------------------------------------
+def test_refusing_receiver():
+    helper_drops["on"] = True
+    try:
+        r = run("drop")
+    finally:
+        helper_drops["on"] = False
+    check("refusing receiver: socket then helper, reported undelivered with a note, not sent a third time",
+          r["via"] == "socket→helper" and r["delivered"] is False and "crossSessionInbound" in r["undelivered_note"]
+          and len(sock_calls) == 1 and len(helper_calls) == 1)
+    r = run("deliver")
+    check("no undelivered_note when delivery is confirmed", "undelivered_note" not in r)
 
 
 # --- wire format ------------------------------------------------------------------------------------------
