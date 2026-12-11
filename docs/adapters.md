@@ -1,12 +1,25 @@
 # Agent adapters — design
 
-Status: **proposal** (no code changes yet). Written 2026-12-11 against `fleetdeck_mcp.py` at the `rename-fleetdeck` branch
-(2,669 lines, single module), Claude Code 2.1.345, Codex CLI 0.141.0, Gemini CLI 0.41.2.
+Status: **accepted for step 1** (owner decisions of 2026-12-11 are recorded in §0; step 1 — package split with no
+behavior change — is in progress on `adapter-phase1`). Written 2026-12-11 against Claude Code 2.1.345, Codex CLI 0.141.0,
+Gemini CLI 0.41.2. Line numbers in §3 refer to `fleetdeck_mcp.py` at commit `d9de6ec` (3,099 lines, single module,
+14 MCP tools) — the last single-module version.
 
 Goal: keep fleetdeck's tools and behavior exactly as they are for Claude Code, but split the code so that a second
 coding agent (Codex CLI, Gemini CLI, …) can be added as a plug-in without touching the MCP tools or the safety policy.
 
 Non-goals: agent-to-agent chat; remote (HTTP) transport; macOS. Those are separate decisions.
+
+## 0. Decisions (owner, 2026-12-11)
+
+| # | Question | Decision |
+|---|---|---|
+| D1 | Do non-Claude agents justify the extra surface? | **Step 1 goes ahead now** (the split is worth it on its own). Whether to build a Codex adapter is decided again after step 1. |
+| D2 | tmux input fallback (§6) | **Decided:** only for windows fleetdeck itself launched (pane id recorded at launch), **off by default** (`FLEETDECK_TMUX_DELIVERY=1` to enable). Never for windows started elsewhere. |
+| D3 | Gemini adapter (§5.2) | **On hold** (Antigravity replacement for unpaid tiers; no official delivery path). |
+| D4 | Codex adapter scope, if built | **Read-only first**: `run`/`resume`/`read` + format guard. Owned app-server delivery and launch come later, as a separate decision. |
+| D5 | `allowed_tools` | **Claude-only** (its rule syntax). Other adapters reject it with `AgentUnsupported`; no common rule form for now. |
+| D6 | `deck_status`, `close_cli_window` (added after the first draft) | Both are **tool-layer** tools. The close mechanism itself (verify pid/start time, SIGTERM → optional SIGKILL, registry/terminal cleanup) is an **agent-adapter capability on the launch side**; who may be closed (scope, approval prompts, pending watches) and the human confirmation stay in the policy layer. See §3.1. |
 
 ---
 
@@ -15,9 +28,10 @@ Non-goals: agent-to-agent chat; remote (HTTP) transport; macOS. Those are separa
 ```
 ┌───────────────────────────────────────────────────────────────────────────┐
 │ MCP tool layer        run_task, get_task, list_tasks, cancel_task,         │
-│                       list_cli_sessions, read_cli_session, cli_session_tools│
+│ (14 tools)            list_cli_sessions, read_cli_session, cli_session_tools│
 │                       send_to_session, get_reply, suggest_window_setup,    │
-│                       open_cli_window, self_check                          │
+│                       open_cli_window, close_cli_window, deck_status,      │
+│                       self_check                                           │
 │  - argument validation, result keys (stable contract), tool docs           │
 │  - picks the agent adapter (by session → agent, or an `agent=` argument)    │
 ├───────────────────────────────────────────────────────────────────────────┤
@@ -60,6 +74,7 @@ class AgentAdapter(Protocol):
     def run(self, req: RunRequest) -> TaskHandle: ...           # headless background task
     def task_status(self, handle: TaskHandle) -> TaskStatus: ...
     def cancel(self, handle: TaskHandle) -> TaskStatus: ...
+    def close(self, session_id: str, *, force: bool) -> Close: ...  # launch-side capability (D6); policy checked first
     def health(self) -> Health: ...                              # feeds self_check
 ```
 
@@ -78,6 +93,7 @@ noted (the tool layer does user-facing truncation).
 | `Reply` | `status: done\|still_working\|waiting_for_user\|message_not_found`, `text`, `message_at`, `ended_by`, `waiting_for` |
 | `LaunchRequest` | `prompt`, `cwd` (resolved, policy-checked), `name`, `permission: PermissionLevel`, `model`, `placement`, `remote_control` (adapter may ignore → reported in `Launch.ignored`) |
 | `Launch` | `session_id`, `argv` (for logs), `terminal_adapter`, `opened_as`, `ignored: list[str]` |
+| `Close` | `closed: bool`, `method` (e.g. `"SIGTERM"`, `"SIGTERM → SIGKILL (force)"`), `exit_ms`, `transcript_kept`, `registry`, `terminal`, `resume` (command to continue the session) |
 | `RunRequest` | `prompt`, `cwd`, `permission`, `allowed_tools` (already policy-checked), `resume_session_id`, `model` |
 | `TaskHandle` / `TaskStatus` | `task_id`; `status: running\|done\|failed\|cancelled\|lost`, `result`, `error`, `session_id`, `cost_usd`, `duration_s` |
 | `PermissionLevel` | enum the policy layer hands out: `read_only`, `ask` (agent asks a human for every change), `edit` (file edits auto, commands ask), `plan`. **No "bypass all".** |
@@ -93,6 +109,7 @@ class Capabilities:
     deliver_confirmed: bool      # delivery can be verified in the transcript
     await_reply: bool
     launch: bool                 # can open a visible interactive window
+    close: bool                  # can end a window it launched (D6)
     run: bool                    # headless background task
     resume: bool                 # run/launch can continue an existing session
     permission_levels: frozenset[PermissionLevel]
@@ -125,24 +142,38 @@ Adapters must never raise for "not delivered" — that is a normal `Delivery(del
 
 | Interface | Today in `fleetdeck_mcp.py` | Mechanism | Format status |
 |---|---|---|---|
-| `discover` | `_open_sessions_registry` (824), `_open_sessions` (811), `_open_via_listagents` (772), `_interactive_claude_pids` (715), `_host_app` (691), `_proc_start` (673), `_summary` (891), `list_cli_sessions` (922) | `~/.claude/sessions/<pid>.json` checked against `/proc/<pid>/stat` start time; `ListAgents` helper as fallback; transcripts `~/.claude/projects/*/<id>.jsonl` | private |
-| `read` | `read_cli_session` (967), `_read_head/_tail/_parse_lines` (495–540), `_transcript_check` (543), `_user_text` (575), `_peer_origin` (853), `_last_inputs` (868), `_resolve_session` (609), `_session_id` (641) | JSONL transcript | private |
-| `deliver` | `_deliver` (1589), `_deliver_socket` (1517), `_peer_wire_line` (1437), `_socket_target` (1462), `_socket_send` (1483), `_socket_confirm` (1496), `_receiver_permission_mode` (1491), `_find_peer_delivery` (1142), `_deliver_result` (1652), helper `_SEND_PROMPT` path | inbox socket (`messagingSocketPath`), helper `claude -p` + `SendMessage` as fallback | socket line: private; `SendMessage`: official |
+| `discover` | `_open_sessions_registry` (824), `_open_sessions` (811), `_open_via_listagents` (772), `_interactive_claude_pids` (715), `_host_app` (691), `_proc_start` (673), `_registry_entry` (1449), `_summary` (891), `_open_window_names` (2286), `_recent_cwds` (2305); used by `list_cli_sessions` (922), `deck_status` (2225), `suggest_window_setup` (2324) | `~/.claude/sessions/<pid>.json` checked against `/proc/<pid>/stat` start time; `ListAgents` helper as fallback; transcripts `~/.claude/projects/*/<id>.jsonl` | private |
+| `read` | `read_cli_session` (967), `_read_head/_tail/_parse_lines/_read_tail_counted` (495–540), `_transcript_check` (543), `_user_text` (575), `_local_ts` (596), `_peer_origin` (853), `_last_inputs` (868), `_resolve_session` (609), `_session_id` (641), `_session_toolset` (1044, for `cli_session_tools` 1076), `_deck_scan` (2138, for `deck_status`) | JSONL transcript | private |
+| `deliver` | `_deliver` (1589), `_deliver_socket` (1517), `_peer_wire_line` (1437), `_socket_target` (1462), `_socket_send` (1483), `_socket_confirm` (1496), `_receiver_permission_mode` (1491), `_find_peer_delivery` (1142), `_deliver_result` (1652), helper `_SEND_PROMPT` path (1123) | inbox socket (`messagingSocketPath`), helper `claude -p` + `SendMessage` as fallback | socket line: private; `SendMessage`: official |
 | `await_reply` | `_reply_scan` (1180), `_wait_reply` (1239), `_transcript_when_ready` (656), `_window_state` (1234) | transcript scan to `system/turn_duration`; registry `status=waiting` | private |
-| `launch` | `open_cli_window` (2161, the claude-specific part: argv build, `--session-id`, `--name`, `--remote-control=`), `_rc_registered` (2121), `_opened_save/_load` (1872–1889) | interactive `claude` in a terminal adapter | CLI flags: official |
+| `launch` | `open_cli_window` (2531, the claude-specific part: argv build, `--session-id`, `--name`, `--remote-control=`), `_remote_control_wanted` (2484), `_rc_registered` (2491), `_opened_save/_load` (1872–1888) | interactive `claude` in a terminal adapter | CLI flags: official |
+| `close` (D6) | `_close_window` (2006), `_pid_alive` (1925), `_wait_gone` (1935); terminal side `_tmux_cleanup` (1992) | SIGTERM to the registered pid after a `/proc` start-time check, SIGKILL only with `force`; registry entry removal; `claude --resume <id>` afterwards | signals: generic; registry `bridgeSessionId`: private |
 | `run` / `task_status` / `cancel` | `_start` (358), `_wait` (397), `_status` (321), `_is_running` (302), `cancel_task` (471), `_task_dir` (295) | detached `claude -p --output-format json` | official |
-| `health` | `_registry_health` (736), `_transcript_check`, `_socket_delivery_check` (1567), `_cli_version` (2582), `_claude_bin_source` (279), `KNOWN_GOOD_CLI_VERSION` | | — |
+| `health` | `_registry_health` (736), `_transcript_check`, `_socket_delivery_check` (1567), `_cli_version` (3008), `_claude_bin_source` (279), `KNOWN_GOOD_CLI_VERSION` (2916) | | — |
 | `capabilities` | implicit | all true; `permission_levels` = acceptEdits/auto/manual/dontAsk/plan mapped from `ALLOWED_MODES` | — |
 
-Stays in the **policy layer**: `_allowed_roots`/`_check_cwd` (83–128), `_check_allowed_tools` and rule parsing
-(129–210, today Claude-rule-syntax specific — see §7), `ALLOWED_MODES` (as the abstract `PermissionLevel` mapping),
-`_native_choose`/`_native_env`/`_form_elicitation_supported` (human confirmation, 1291–1430), notifications
-(2299–2545), `_default_cwd`, `_apply_legacy_env`, `_code_freshness`, logging.
+Stays in the **policy layer**: `_allowed_roots`/`_check_cwd` (83–106), `_check_allowed_tools` and rule parsing
+(109–211, Claude-rule-syntax specific — Claude-only by D5), `ALLOWED_MODES` (74, as the abstract `PermissionLevel`
+mapping), human confirmation `_native_env`/`_native_dialog_available`/`_native_choose` (1291–1353),
+`_form_elicitation_supported` (1406), `_native_confirm` (1973), close policy `_close_scope`/`_close_refusal`
+(1920, 1945). Shared state and settings: `_apply_legacy_env`/`STATE_DIR`/`_default_cwd` (35–72), `_log` (213),
+`CONFIRM_MODE` (1287), `OPENED_FILE`/`_opened_*` (1869–1888), `_code_freshness` (2941). Notifications:
+2659–2914.
 
-Stays in the **tool layer**: the 12 `@mcp.tool` functions, their docstrings and result-key assembly,
-`_window_options`/labels (1356–1405, agent-neutral once `Session` exists), `suggest_window_setup` (1958).
+Stays in the **tool layer**: the 14 `@mcp.tool` functions, their docstrings and result-key assembly,
+`_label_matches` (1401), `_deck_line`/`_deck_state`/`_deck_row` (2130–2221), `_unique_name`/`_suggest_name`
+(2290–2302), `_config_report` (2971), `_startup_check`/`main` (3081–3095). `_window_options` (1356) builds labels
+from Claude's open-window list; it moves to the tool layer once `Session` exists (step 2) and stays with the Claude
+code until then.
 
-Already separate: terminal adapters (2014–2160) — becomes `fleetdeck/terminals.py` unchanged.
+Already separate: terminal adapters (2380–2528) — becomes `fleetdeck/terminals.py` unchanged.
+
+### 3.1 The two tools added after the first draft (D6)
+
+| Tool | Layer | Uses |
+|---|---|---|
+| `deck_status` (2225) | tool | `discover` (open sessions + registry entry for `remote_control`), `read` (`_deck_scan`: last instruction, first answer line), `task_status` of running `run_task` tasks; pending notification watches from the notification module. Per-agent rows will carry `agent`. Agents without `discover_open` contribute only sessions fleetdeck launched. |
+| `close_cli_window` (2067) | tool | target check like `send_to_session` (`_window_options`, `_label_matches`); **policy**: `_close_refusal` (scope `opened`/`all`, never a window on a permission prompt, busy/waiting/pending watch unless `force`) and the human confirmation (form or desktop dialog); **adapter** `close` capability does the actual shutdown. Agents without `close` → `AgentUnsupported`. |
 
 ## 4. Registration, versioning, conformance tests
 
@@ -215,13 +246,17 @@ The adapter's audience may shrink; weigh this before investing.
 
 Codex first: `exec --json` + `exec resume` give a solid `run`, and an app-server-attached window gives a real
 (documented, if unstable) delivery path for windows fleetdeck opens. Gemini second, and only if the Antigravity
-change doesn't make it moot.
+change doesn't make it moot. (Decided: Codex is reconsidered after step 1, read-only first — D1, D4; Gemini on hold — D3.)
 
 ## 6. tmux input for agents without a delivery channel
 
 For sessions that run inside tmux and have no message API, `deliver` can type into the pane. Typing into a terminal
 is blind by nature, so the adapter only does it when every check passes; otherwise it returns
 `Delivery(delivered=False, stage="held", notes=[reason])` and types nothing.
+
+**Scope (D2, decided):** only panes of windows fleetdeck itself launched (their pane id is recorded at launch), and
+only when `FLEETDECK_TMUX_DELIVERY=1` — off by default. A session started anywhere else is never typed into; it gets
+`deliver="none"` for that session.
 
 Checks, in order, immediately before sending:
 
@@ -251,25 +286,33 @@ socket the user didn't configure.
 
 Each step keeps all tool names, arguments and result keys, and the full test suite (plus live tests) green.
 
-1. **Package layout, no behavior change.** `fleetdeck_mcp.py` → package `fleetdeck/` with `tools.py`, `policy.py`,
-   `notify.py`, `terminals.py`, `agents/claude.py`, `state.py`. Keep `fleetdeck_mcp.py` as a thin module re-exporting
-   `main` (and private names tests use, until tests are updated). Pure moves — reviewed as moves.
+1. **Package layout, no behavior change** (in progress). `fleetdeck_mcp.py` → package `fleetdeck/` with `tools.py`,
+   `policy.py`, `notify.py`, `terminals.py`, `agents/claude.py`, `state.py`. `fleetdeck_mcp.py` stays as a thin module
+   re-exporting `main` (the `fleetdeck-mcp` script and the `server.py` shim keep working). No Protocol or dataclasses
+   yet — pure moves, reviewed as moves. Rules for the split:
+   - Settings read from the environment at import live in **one** module (`state.py`), and every cross-module
+     reference is qualified (`state.CONFIRM_MODE`, `claude._start(...)`), never `from … import name`, so a value or
+     function exists in exactly one place and replacing it (tests, monkeypatch) affects every caller.
+   - Tests patch the module that defines a name; each patch is shown to take effect (a deliberately broken stub
+     makes the test fail).
+   - A snapshot test of all 14 tools against a fake home and a fake `claude` is recorded **before** the move and must
+     match byte for byte after it.
 2. **Introduce the interface around Claude.** Add `fleetdeck/agents/base.py` (Protocol, dataclasses, errors,
    `Capabilities`). Make `agents/claude.py` implement it by wrapping today's functions; tools call
    `registry.get("claude")`. Snapshot test: every tool's result for a fixed fake environment is byte-identical
    before/after.
 3. **Abstract permissions.** Policy layer hands adapters a `PermissionLevel`; Claude maps it to today's modes.
-   `allowed_tools` stays Claude-only (documented as such); other adapters reject it with `AgentUnsupported` until a
-   common rule form exists.
+   `allowed_tools` stays Claude-only (D5); other adapters reject it with `AgentUnsupported`.
 4. **Session → agent routing.** Session ids get an agent namespace in results (`agent` key added; ids unchanged for
    Claude). `list_cli_sessions` merges adapters; `send_to_session`/`get_reply` route by the session's agent. Default
    agent for `run_task`/`open_cli_window` = `claude`; new optional `agent=` argument.
 5. **Conformance suite** (`fleetdeck.testing`) running against the Claude adapter with its fake environment.
-6. **Codex adapter, read-only first**: `run`/`resume`/`read` + format guard, then `launch` with an owned app-server
-   for delivery, then the tmux fallback behind `FLEETDECK_TMUX_DELIVERY=1` (off by default).
+6. **Codex adapter, read-only first** (only if D1 says go): `run`/`resume`/`read` + format guard. Later, as separate
+   decisions: `launch` with an owned app-server for delivery, then the tmux fallback for its own windows behind
+   `FLEETDECK_TMUX_DELIVERY=1` (off by default, D2).
 7. **Entry points** (`fleetdeck.agents`) and third-party adapters; `self_check.agents` lists each adapter's
    capabilities, health and format status.
 
-Open questions for the owner: whether non-Claude agents justify the extra surface (security review of each CLI's
-permission flags; private formats ×3); whether the tmux fallback should exist at all or stay limited to windows
-fleetdeck launched itself.
+Steps 6–7 depend on D1: after step 1 the owner decides whether a Codex adapter is built (scope then per D4).
+Previously open questions (non-Claude agents, tmux fallback scope, Gemini, `allowed_tools`, placement of the two new
+tools) are decided in §0.
