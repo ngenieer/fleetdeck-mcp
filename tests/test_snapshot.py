@@ -6,11 +6,15 @@ list (names, descriptions, input schemas) and each call's result must stay ident
 run (times, pids, generated ids, temp paths, the host app, the code fingerprint) are normalized.
 
 Uses no monkeypatching and no internal names, so the same test runs unchanged on any module layout.
+Leaves nothing behind: fake windows run in their own process groups and are ended as a group, the temporary home
+is removed, and a module fixture fails the run if any process started from it is still alive afterwards.
 Re-record (only when a change is meant to alter results): FLEETDECK_UPDATE_SNAPSHOT=1 pytest tests/test_snapshot.py"""
 import asyncio
 import json
 import os
 import re
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -44,6 +48,7 @@ os.environ.update({
 })
 for m in [m for m in sys.modules if m == "fleetdeck_mcp" or m == "fleetdeck" or m.startswith("fleetdeck.")]:
     del sys.modules[m]  # a fresh server module for this file (paths are read at import)
+import pytest  # noqa: E402
 from mcp import types  # noqa: E402
 from mcp.shared.memory import create_connected_server_and_client_session  # noqa: E402
 
@@ -55,6 +60,45 @@ SNAPSHOT = Path(__file__).parent / "snapshots/tools.json"
 SID_A = "11111111-1111-4111-8111-111111111111"
 SID_B = "22222222-2222-4222-8222-222222222222"
 SID_BG = "33333333-3333-4333-8333-333333333333"
+
+
+def _procs_from_home() -> list[int]:
+    """Live processes started from the temporary home's bin/ (fake claude, fake terminal). Zombies have no cmdline."""
+    mark = (str(BIN) + "/").encode()
+    out = []
+    for d in Path("/proc").iterdir():
+        if d.name.isdigit() and int(d.name) != os.getpid():
+            try:
+                if mark in (d / "cmdline").read_bytes():
+                    out.append(int(d.name))
+            except OSError:
+                pass
+    return out
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _no_leaks():
+    """After this file's tests: end anything still running from the temporary home (so a failed run doesn't leave
+    orphans either), remove the home, and fail if something had been left running."""
+    yield
+    left = _procs_from_home()
+    for pid in left:
+        try:
+            os.killpg(os.getpgid(pid), signal.SIGTERM)
+        except OSError:
+            pass
+    for _ in range(50):
+        if not _procs_from_home():
+            break
+        time.sleep(0.1)
+    for pid in _procs_from_home():
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    shutil.rmtree(HOME, ignore_errors=True)
+    assert not left, f"processes left running after the snapshot test (now ended): {left}"
+    assert not HOME.exists(), f"temporary home not removed: {HOME}"
 
 
 def _rec(t: str, ts: str, cwd: str, **kw) -> dict:
@@ -110,7 +154,7 @@ def _seed() -> None:
 
 
 # ── normalization ─────────────────────────────────────────────────────────────────────────────────────────────────
-_VOLATILE = {"pid", "interactive_claude_procs", "elapsed_s", "elapsed_ms", "since_instruction_s", "confirm_ms", "exit_ms", "loaded_at",
+_VOLATILE = {"pid", "interactive_claude_procs", "unregistered_claude_procs", "elapsed_s", "elapsed_ms", "since_instruction_s", "confirm_ms", "exit_ms", "loaded_at",
              "loaded_commit", "current_commit", "loaded_file_sha256", "current_file_sha256"}
 _UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _TIME_RE = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d)?(\.\d+)?(Z|[+-]\d\d:\d\d)?")
@@ -219,7 +263,8 @@ def test_tools_snapshot():
     _seed()
     env = {**os.environ}
     bg = subprocess.Popen([str(TERM), str(FAKE), "--session-id", SID_BG, "--name", "background window", "--", "background job"],
-                          cwd=HOME / "Projects/beta", env=env, stdin=subprocess.DEVNULL)
+                          cwd=HOME / "Projects/beta", env=env, stdin=subprocess.DEVNULL,
+                          start_new_session=True)  # its own process group: the fake claude is the terminal's child
     try:
         regdir = HOME / ".claude/sessions"
         for _ in range(100):
@@ -230,8 +275,15 @@ def test_tools_snapshot():
             raise AssertionError("the fake background window didn't register")
         got = _render(asyncio.run(_session()))
     finally:
-        bg.terminate()
+        try:
+            os.killpg(bg.pid, signal.SIGTERM)  # the fake terminal and the fake claude under it
+        except ProcessLookupError:
+            pass
         bg.wait(10)
+        for _ in range(50):  # the fake claude exits on SIGTERM; wait until nothing from the home is left
+            if not _procs_from_home():
+                break
+            time.sleep(0.1)
     if UPDATE or not SNAPSHOT.exists():
         SNAPSHOT.parent.mkdir(exist_ok=True)
         SNAPSHOT.write_text(got)
