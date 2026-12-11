@@ -1909,6 +1909,160 @@ def get_reply(cli_session_id: str, wait_seconds: int = 45) -> dict:
     return {"cli_session_id": sid, "reply_status": "message_not_found"}
 
 
+# ── deck_status: one overview of every open window and running task ───────────────────────────────────────────
+_DECK_FIRST_SCAN = 256 * 1024  # most windows have their last instruction near the end; widen to _LAST_SCAN only if not
+_DECK_ORDER = {"waiting_for_approval": 0, "waiting_for_user": 1, "working": 2, "idle": 3, "unknown": 4, "closed": 5}
+_FLEETDECK_SENDERS = {SOCKET_FROM_NAME, "claude-cli-mcp"}  # the pre-rename sender name too
+
+
+def _deck_line(text: str | None, n: int = 120) -> str | None:
+    for line in (text or "").splitlines():
+        if line.strip():
+            line = line.strip()
+            return line if len(line) <= n else line[: n - 1] + "…"
+    return None
+
+
+def _deck_scan(f: Path) -> dict:
+    """Last instruction (text, who sent it, when) and the first line of the answer after it, from the end of a transcript.
+    Tool calls and tool output are skipped."""
+    tail: list[dict] = []
+    last = None
+    for size in (_DECK_FIRST_SCAN, _LAST_SCAN):
+        tail = _read_tail(f, size)
+        for i in range(len(tail) - 1, -1, -1):
+            r = tail[i]
+            if (t := _user_text(r)):
+                last = (i, t, "user", None)
+                break
+            if (org := _peer_origin(r)):
+                body = str(org.get("body") or "")
+                for note in (REPLY_NOTE, *_LEGACY_REPLY_NOTES):
+                    if note and body.endswith(note):
+                        body = body[: -len(note)]
+                        break
+                name = org.get("name")
+                last = (i, body.strip(), "fleetdeck" if name in _FLEETDECK_SENDERS else "other_session", name)
+                break
+        if last or f.stat().st_size <= size:
+            break
+    out = {"last_instruction": None, "instruction_from": None, "from_session": None, "instruction_at": None,
+           "reply_first_line": None, "turn_done": None}
+    if not last:
+        return out
+    i, text, who, name = last
+    texts, done = [], False
+    for r in tail[i + 1:]:
+        if r.get("type") == "assistant":
+            c = (r.get("message") or {}).get("content")
+            if isinstance(c, str):
+                texts.append(c)
+            elif isinstance(c, list):
+                texts += [b.get("text", "") for b in c if isinstance(b, dict) and b.get("type") == "text" and b.get("text")]
+        elif r.get("type") == "system" and r.get("subtype") == "turn_duration":
+            done = True
+    out.update({"last_instruction": _deck_line(text, 120), "instruction_from": who,
+                "from_session": name if who == "other_session" else None,
+                "instruction_at": _ts(tail[i]), "reply_first_line": _deck_line(texts[-1] if texts else None, 120),
+                "turn_done": done})
+    return out
+
+
+def _deck_state(v: dict | None) -> str:
+    if not v:
+        return "closed"
+    st = v.get("window_status")
+    if st == "busy":
+        return "working"
+    if st == "idle":
+        return "idle"
+    if st == "waiting":
+        return "waiting_for_approval" if "permission" in str(v.get("window_waiting_for") or "").lower() else "waiting_for_user"
+    return "unknown"
+
+
+def _deck_row(sid: str, v: dict | None, f: Path | None, now: float, watched: set[str]) -> dict:
+    scan = _deck_scan(f) if f else {}
+    at = scan.get("instruction_at")
+    entry = _registry_entry(sid) if v else None
+    home = str(Path.home())
+    cwd, name = (v or {}).get("window_cwd"), (v or {}).get("window_name")
+    if f and not (cwd and name):  # a closed session: take folder and name from the transcript's first records
+        head = _read_head(f, 64 * 1024)
+        cwd = cwd or next((r.get("cwd") for r in head if r.get("cwd")), None)
+        titles = [r.get("customTitle") or r.get("agentName") for r in head if r.get("type") in ("custom-title", "agent-name")]
+        name = name or next((t for t in reversed(titles) if t), None)
+    return {
+        "session_id": sid,
+        "window_name": name,
+        "host": (v or {}).get("host"),
+        "cwd": cwd.replace(home, "~", 1) if cwd else None,
+        "state": _deck_state(v),
+        "waiting_for": (v or {}).get("window_waiting_for") if (v or {}).get("window_status") == "waiting" else None,
+        "last_instruction": scan.get("last_instruction"),
+        "instruction_from": scan.get("instruction_from"),  # user / fleetdeck / other_session
+        "from_session": scan.get("from_session"),
+        "since_instruction_s": int(now - at) if at else None,
+        "reply_first_line": scan.get("reply_first_line"),
+        "remote_control": bool(entry and entry.get("bridgeSessionId")),
+        "fleetdeck_watch": sid in watched,
+    }
+
+
+@mcp.tool()
+def deck_status(cwd_contains: str | None = None, include_recent_closed: int = 0) -> dict:
+    """One overview of every open Claude Code window, plus run_task tasks still running. Read-only and fast; nothing is sent.
+    Windows needing attention come first: waiting_for_approval (stopped on a permission prompt) > waiting_for_user >
+    working (longest-running first) > idle > closed.
+    Per window: window_name, host (terminal app), cwd, state, last_instruction (first line) and who sent it
+    (instruction_from: user / fleetdeck / other_session, with from_session), since_instruction_s, reply_first_line
+    (first line of the latest answer, ≤120 chars; no tool output), remote_control, fleetdeck_watch (a completion notice is pending).
+    - cwd_contains: only windows whose folder contains this text.
+    - include_recent_closed: also list this many recently active sessions that are no longer open (max 20).
+    Follow up with read_cli_session / get_reply (session_id) or send_to_session."""
+    t0 = time.time()
+    now = t0
+    reg = _open_sessions_registry()
+    with _watch_lock:
+        keys = list(_watches)
+    watched = {k.split(":")[1] for k in keys if k.startswith(("open:", "msg:"))}
+    files: dict[str, Path] = {}
+    for sid in reg:
+        try:
+            files[sid] = _resolve_session(sid)
+        except ValueError:
+            pass  # a brand-new window may not have a transcript yet
+    rows = [_deck_row(sid, v, files.get(sid), now, watched) for sid, v in reg.items()]
+    n_closed = max(0, min(int(include_recent_closed or 0), 20))
+    if n_closed:
+        cands = sorted(PROJECTS_DIR.glob("*/*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for f in cands:
+            if len([r for r in rows if r["state"] == "closed"]) >= n_closed:
+                break
+            if _UUID.match(f.stem) and f.stem not in reg:
+                rows.append(_deck_row(f.stem, None, f, now, watched))
+    if cwd_contains:
+        rows = [r for r in rows if cwd_contains in (r["cwd"] or "") or cwd_contains in os.path.expanduser(r["cwd"] or "")]
+    rows.sort(key=lambda r: (_DECK_ORDER[r["state"]], -(r["since_instruction_s"] or 0) if r["state"] == "working" else 0,
+                             (r["window_name"] or "")))
+    tasks = []
+    if STATE_DIR.exists():
+        helper_prefixes = (_SEND_PROMPT.split("{", 1)[0][:40], _LIST_PROMPT[:40])
+        for tid in sorted((p.name for p in STATE_DIR.iterdir() if p.is_dir()), reverse=True)[:50]:
+            st = _status(tid)
+            if st.get("status") != "running" or str(st.get("prompt", "")).startswith(helper_prefixes):
+                continue
+            tasks.append({"task_id": tid, "started_at": st.get("started_at"), "cwd": st.get("cwd"),
+                          "prompt": _deck_line(st.get("prompt"), 120), "fleetdeck_watch": f"task:{tid}" in keys})
+    counts: dict[str, int] = {}
+    for r in rows:
+        counts[r["state"]] = counts.get(r["state"], 0) + 1
+    return {"windows": rows, "counts": counts, "running_tasks": tasks,
+            "needs_attention": [r["window_name"] or r["session_id"][:8] for r in rows
+                                if r["state"] in ("waiting_for_approval", "waiting_for_user")],
+            "elapsed_ms": int((time.time() - t0) * 1000)}
+
+
 # ── Opening a new, visible Claude Code window ─────────────────────────────
 # Unlike run_task, which runs in the background with no screen and returns only the result (-p),
 # open_cli_window opens a terminal window on the user's screen and starts interactive claude — the user can watch and step in;
