@@ -79,10 +79,10 @@ def test_every_adapter():
     check("foot", A("foot", WD, TITLE, CMD, "tab")[0][:3] == ["foot", f"--working-directory={WD}", f"--title={TITLE}"])
     check("xterm", A("xterm", WD, TITLE, CMD, "tab")[0][:4] == ["xterm", "-T", TITLE, "-e"])
     argv, as_tab = A("tmux", WD, TITLE, CMD, "tab", tmux_server=yes)
-    check("tmux with a server, tab → new-window named after the window", argv[:6] == ["tmux", "new-window", "-n", TITLE, "-c", WD] and as_tab)
+    check("tmux with a server, tab → new-window named after the window", argv[:9] == ["tmux", "new-window", "-P", "-F", server._TMUX_ID_FMT, "-n", TITLE, "-c", WD] and as_tab)
     argv, as_tab = A("tmux", WD, TITLE, CMD, "tab", tmux_server=no)
     check("tmux without a server → detached new-session",
-          argv[:5] == ["tmux", "new-session", "-d", "-s", "my_window;_$(x)"] and not as_tab)
+          argv[:8] == ["tmux", "new-session", "-d", "-P", "-F", server._TMUX_ID_FMT, "-s", "my_window;_$(x)"] and not as_tab)
     check("tmux window placement → always a new session", A("tmux", WD, TITLE, CMD, "window", tmux_server=yes)[0][1] == "new-session")
     check("tmux session names drop '.', ':' and spaces", server._tmux_session_name("a.b: c") == "a_b_c" and server._tmux_session_name("..") == "claude")
     check("unknown adapter refused", raises(lambda: A("nope", WD, TITLE, CMD, "tab"), contains="unknown terminal"))
@@ -149,7 +149,7 @@ def test_remote_control():
     # open_cli_window end to end with the launch stubbed: argv carries --remote-control=<name> before "--", result keys
     launched = []
     stubs = {"_pick_terminal": lambda env: "ptyxis", "_proc_running": lambda p: False,
-             "_open_sessions_registry": lambda: {}, "_opened_save": lambda *a: None, "_start_watch": lambda *a: None,
+             "_open_sessions_registry": lambda: {}, "_opened_save": lambda *a, **kw: None, "_start_watch": lambda *a: None,
              "_native_env": lambda: {"WAYLAND_DISPLAY": "wayland-0"}}
     saved = {k: getattr(server, k) for k in stubs}
     real_popen = server.subprocess.Popen

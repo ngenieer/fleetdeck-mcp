@@ -61,5 +61,39 @@ def test_socket_delivery_to_own_window(window):
     assert reply.get("reply_status") == "done" and "PONG-2" in reply.get("reply", ""), reply
 
 
+def test_close_window_opened_by_fleetdeck(monkeypatch):
+    """Open a disposable window, then close it the normal way through close_cli_window."""
+    import asyncio
+
+    r = server.open_cli_window("Reply with exactly one word: BYE", cwd=str(ROOT), name=f"ccm-close-test {os.getpid()}",
+                               model="haiku", placement="window", wait_seconds=40, wait_reply_seconds=50, notify=False)
+    sid = r["session_id"]
+    entry = server._registry_entry(sid)
+    try:
+        assert r["opened"] is True and r["reply_status"] == "done", r
+        for _ in range(20):  # wait until the window reports idle
+            if (server._registry_entry(sid) or {}).get("status") == "idle":
+                break
+            time.sleep(0.5)
+        transcript = server._resolve_session(sid)
+        monkeypatch.setattr(server, "CONFIRM_MODE", "client-approval")
+        monkeypatch.setattr(server, "_form_elicitation_supported", lambda ctx: False)
+
+        class Ctx:
+            session = None
+
+        opt = next(o for o in server._window_options() if o["sid"] == sid)
+        out = asyncio.run(server.close_cli_window(Ctx(), target=sid, target_label=opt["label"]))
+        assert out["closed"] is True and out["method"] == "SIGTERM" and out["transcript_kept"] is True, out
+        assert not server._pid_alive(entry["pid"], str(entry["procStart"]))
+        assert transcript.exists() and sid not in server._open_sessions_registry()
+        assert out["resume"].endswith(f"claude --resume {sid}")
+        print("close result:", {k: out.get(k) for k in ("method", "exit_ms", "registry", "terminal", "terminal_note")})
+    finally:
+        e = server._registry_entry(sid)
+        if e and server._pid_alive(e["pid"], str(e["procStart"])):
+            os.kill(e["pid"], 15)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-q", "-m", "live"]))

@@ -78,6 +78,10 @@ Re-examined against the official cross-session messaging page (code.claude.com/d
 
 A name starting with `claude-` could be mistaken for an official Anthropic tool or the Claude app's Code tab / Remote Control. Checked before choosing: `switchboard-mcp`, `mcp-switchboard` and `switchboard` are taken on PyPI and a near-identical GitHub project exists; `fleetdeck-mcp` was free on PyPI with no related project. Package and command `fleetdeck-mcp`, module `fleetdeck_mcp.py` (a top-level module named `server` would clash with other packages once installed), MCP server name and message sender `fleetdeck`, environment variables `FLEETDECK_*`. Kept for now: a `server.py` shim, `CLAUDE_CLI_MCP_*` names, the old state folder. The notes above keep the old names as they were written.
 
+## 12-11 — How an interactive session ends (for close_cli_window)
+
+Disposable sessions (2.1.345, idle after one answer): SIGTERM, SIGHUP and SIGINT×2 each ended the process in about 1.1–1.3 s; Claude Code removed its registry entry itself and appended shutdown records (`cost-state`) to the transcript; the `script` pty wrapper exited too. `claude --resume <id> -p …` afterwards remembered the earlier reply. close_cli_window uses SIGTERM (a double Ctrl+C depends on timing), waits 10 s, and escalates to SIGKILL only with force; the pid is re-checked against `procStart` before each signal. Real close through open_cli_window → close_cli_window: 903 ms.
+
 ## Translation note
 
 The repo was translated from Korean to English. The delivery note appended to messages changed language; the old Korean note is kept in `server.py` as `_LEGACY_REPLY_NOTES` only so it is still stripped from `last_received` for messages already in existing transcripts.

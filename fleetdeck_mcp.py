@@ -1876,9 +1876,10 @@ def _opened_load() -> dict:
         return {}
 
 
-def _opened_save(sid: str, prompt: str) -> None:
+def _opened_save(sid: str, prompt: str, terminal: str | None = None, tmux_target: str | None = None) -> None:
     d = _opened_load()
-    d[sid] = {"prompt": prompt[:4000], "at": datetime.now().isoformat(timespec="seconds")}
+    d[sid] = {"prompt": prompt[:4000], "at": datetime.now().isoformat(timespec="seconds"),
+              **({"terminal": terminal} if terminal else {}), **({"tmux_target": tmux_target} if tmux_target else {})}
     d = dict(sorted(d.items(), key=lambda kv: kv[1]["at"])[-200:])  # keep the latest 200 only
     OPENED_FILE.parent.mkdir(parents=True, exist_ok=True)
     tmp = OPENED_FILE.with_suffix(".tmp")
@@ -1907,6 +1908,217 @@ def get_reply(cli_session_id: str, wait_seconds: int = 45) -> dict:
         return {"cli_session_id": sid, "answering": "first instruction from open_cli_window",
                 **_wait_reply(sid, None, 0.0, w, typed=op["prompt"])}
     return {"cli_session_id": sid, "reply_status": "message_not_found"}
+
+
+# ── close_cli_window: end an idle window that fleetdeck opened ─────────────────────────────────────────────────────
+# Observed 12-11 (2.1.345, disposable sessions): SIGTERM, SIGHUP and a double SIGINT all end an idle interactive claude in
+# ~1.2 s; it removes its registry entry, appends its shutdown records to the transcript, and `claude --resume <id>`
+# continues the conversation afterwards. SIGTERM is used (no timing games like a double Ctrl+C).
+CLOSE_TIMEOUT = 10.0  # seconds to wait after SIGTERM before giving up (or, with force, SIGKILL)
+
+
+def _close_scope() -> str:
+    v = os.environ.get("FLEETDECK_CLOSE_SCOPE", "opened").strip().lower()
+    return v if v in ("opened", "all") else "opened"
+
+
+def _pid_alive(pid: int, proc_start: str | None) -> bool:
+    """Still the same process (pid not reused) and not a zombie."""
+    if _proc_start(pid) != proc_start:
+        return False
+    try:
+        return open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return False
+
+
+def _wait_gone(pid: int, proc_start: str | None, timeout: float) -> float | None:
+    """Seconds until the process ended, or None if it is still running after timeout."""
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < timeout:
+        if not _pid_alive(pid, proc_start):
+            return time.monotonic() - t0
+        time.sleep(0.1)
+    return None
+
+
+def _close_refusal(opt: dict, entry: dict | None, force: bool, opened: dict) -> str | None:
+    """Why this window must not be closed, or None."""
+    sid = opt["sid"]
+    if _close_scope() == "opened" and sid not in opened:
+        return ("This window wasn't opened by fleetdeck (open_cli_window), so it won't be closed. Ask the user to close it "
+                "themselves. (Servers configured with FLEETDECK_CLOSE_SCOPE=all may close any window.)")
+    if not entry:
+        return "The window's registration can't be read, so its process can't be verified. Not closed."
+    status, waiting_for = entry.get("status"), str(entry.get("waitingFor") or "")
+    if status == "waiting" and "permission" in waiting_for.lower():
+        return ("The window is stopped on a permission prompt. A person must answer it in that window first; "
+                "fleetdeck never closes a window waiting for approval, even with force=true.")
+    if force:
+        return None
+    if status == "busy":
+        return "The window is working. Wait until it is idle (deck_status / get_reply), or pass force=true to interrupt it."
+    if status == "waiting":
+        return f"The window is waiting for the user ({waiting_for or 'input'}). Pass force=true to close it anyway."
+    if status != "idle":
+        return f"The window's state is {status!r}, not idle. Pass force=true to close it anyway."
+    with _watch_lock:
+        watched = any(k.split(":")[1] == sid for k in _watches if k.startswith(("open:", "msg:")))
+    if watched:
+        return ("fleetdeck is still watching this window for a completion notice (an answer may be pending). "
+                "Wait for it, or pass force=true.")
+    return None
+
+
+def _native_confirm(title: str, text: str, ok: str, cancel: str) -> str:
+    """Yes/no desktop dialog. → "accept" | "cancel" | "timeout" | "error" (same timing rules as _native_choose)."""
+    import html
+    cmd = ["zenity", "--question", f"--title={title}", "--text=" + html.escape(text), f"--ok-label={ok}",
+           f"--cancel-label={cancel}", "--width=520", f"--timeout={NATIVE_TIMEOUT}"]
+    t0 = time.monotonic()
+    try:
+        r = subprocess.run(cmd, env=_native_env(), capture_output=True, text=True, timeout=NATIVE_TIMEOUT + 10)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        _log("native_dialog_error", error=str(e))
+        return "error"
+    elapsed = time.monotonic() - t0
+    if r.returncode == 0:
+        return "accept"
+    if r.returncode in (1, 5):
+        return "cancel" if elapsed < NATIVE_TIMEOUT - 1 else "timeout"
+    return "error"
+
+
+def _tmux_cleanup(target: str | None) -> str | None:
+    """After the window's claude ended: close its tmux window if it is still there with a dead pane (remain-on-exit)."""
+    if not target or not shutil.which("tmux"):
+        return None
+    win = target.split(":", 1)[-1]
+    r = subprocess.run(["tmux", "list-panes", "-t", win, "-F", "#{pane_dead}"], capture_output=True, text=True, timeout=5)
+    if r.returncode != 0:
+        return "closed"  # the window is already gone (it closes when its only process exits)
+    if r.stdout.split() and all(x == "1" for x in r.stdout.split()):
+        subprocess.run(["tmux", "kill-window", "-t", win], capture_output=True, timeout=5)
+        return "closed (removed the dead pane)"
+    return "left open (something else is still running in it)"
+
+
+def _close_window(opt: dict, force: bool) -> dict:
+    sid = opt["sid"]
+    entry = _registry_entry(sid)
+    if not entry:
+        raise ValueError("The window is no longer open.")
+    pid, proc_start = int(entry["pid"]), str(entry.get("procStart"))
+    if not _pid_alive(pid, proc_start):
+        raise ValueError("The window's process has already ended (or its pid was reused). Nothing was signalled.")
+    opened = _opened_load().get(sid) or {}
+    try:
+        f = _resolve_session(sid)
+        size_before = f.stat().st_size
+    except (ValueError, OSError):
+        f, size_before = None, None
+    had_rc = bool(entry.get("bridgeSessionId"))
+    reg_file = CLI_REGISTRY_DIR / f"{pid}.json"
+    os.kill(pid, signal.SIGTERM)
+    _log("close_window", sid=sid, pid=pid, signal="SIGTERM")
+    took = _wait_gone(pid, proc_start, CLOSE_TIMEOUT)
+    method = "SIGTERM"
+    if took is None:
+        if not force:
+            return {"closed": False, "session_id": sid, "signal": "SIGTERM",
+                    "reason": f"The window didn't end within {int(CLOSE_TIMEOUT)} s of a normal shutdown request.",
+                    "next_step": "Check the window (deck_status). Call again with force=true to end it forcibly."}
+        if _pid_alive(pid, proc_start):  # still the same process: only then escalate
+            os.kill(pid, signal.SIGKILL)
+            _log("close_window", sid=sid, pid=pid, signal="SIGKILL")
+            method = "SIGTERM → SIGKILL (force)"
+            took = _wait_gone(pid, proc_start, 5.0)
+    out = {"closed": took is not None, "session_id": sid, "window_name": (opt.get("window_name") or "").strip(),
+           "method": method, "exit_ms": int(took * 1000) if took is not None else None}
+    if f is not None:
+        try:
+            out["transcript_kept"] = f.exists() and f.stat().st_size >= (size_before or 0)
+        except OSError:
+            out["transcript_kept"] = False
+    if reg_file.exists() and not _pid_alive(pid, proc_start):  # Claude Code normally removes it itself
+        try:
+            reg_file.unlink()
+            out["registry"] = "stale entry removed"
+        except OSError:
+            out["registry"] = "stale entry left (couldn't remove)"
+    else:
+        out["registry"] = "removed by Claude Code" if not reg_file.exists() else "still registered"
+    term = opened.get("terminal")
+    out["terminal"] = term
+    if term == "tmux":
+        out["tmux_window"] = _tmux_cleanup(opened.get("tmux_target"))
+    elif term:
+        out["terminal_note"] = (f"The {term} tab/window ran claude directly, so it closes with it "
+                                "(unless the terminal is set to keep tabs open after the process exits).")
+    cwd = opt.get("window_cwd") or "the same folder"
+    out["resume"] = f"cd {cwd} && claude --resume {sid}"
+    if had_rc:
+        out["remote_control_note"] = ("This window had Remote Control on. Its remote session is now offline (still listed in the "
+                                      "Claude app / claude.ai/code); `claude --resume` reconnects to it.")
+    return out
+
+
+@mcp.tool()
+async def close_cli_window(ctx: Context, target: str | None = None, target_label: str | None = None, force: bool = False) -> dict:
+    """Close an idle Claude Code window that fleetdeck opened with open_cli_window (a normal shutdown: the conversation is
+    saved and can be resumed with `claude --resume <session_id>`).
+    **Let the user pick the window**: show the windows (deck_status or list_cli_sessions(open_only=true)) and pass the
+    chosen one's session_id as target and its label as target_label, unchanged — the same rules as send_to_session. A
+    person confirms in a dialog before anything is closed.
+    Refused when: the window wasn't opened by fleetdeck (unless the server sets FLEETDECK_CLOSE_SCOPE=all); it is
+    working, waiting for the user, or a fleetdeck completion notice is pending (force=true overrides these); it is waiting
+    on a permission prompt (never closed, even with force).
+    - force: also close a working/waiting window, and if it doesn't end within 10 s of the normal shutdown, end it forcibly.
+    - Result: closed, method, exit_ms, transcript_kept, registry, terminal (+ tmux_window), resume (command)."""
+    if not target or not target_label:
+        raise ValueError("Both target (session_id) and target_label are required — values from deck_status or "
+                         "list_cli_sessions(open_only=true), picked by the user.")
+    opts = await anyio.to_thread.run_sync(_window_options)
+    try:
+        sid = _session_id(target)
+    except ValueError:
+        sid = None
+    opt = next((o for o in opts if sid and o["sid"] == sid), None)
+    if opt is None:
+        raise ValueError(f"Not an open window: {target!r}. Pick one from deck_status or list_cli_sessions(open_only=true).")
+    if not _label_matches(target_label, opt):
+        raise ValueError(f"target_label doesn't match that window. The window for this session_id is '{opt['label']}'. "
+                         "Call again with exactly this value as target_label.")
+    entry = await anyio.to_thread.run_sync(lambda: _registry_entry(opt["sid"]))
+    why = _close_refusal(opt, entry, force, _opened_load())
+    if why:
+        return {"closed": False, "session_id": opt["sid"], "window_name": (opt.get("window_name") or "").strip(), "reason": why}
+
+    name = (opt.get("window_name") or "(no name)").strip()
+    question = (f"Close the Claude Code window '{name}' ({(opt.get('window_cwd') or '?').replace(str(Path.home()), '~')})?\n"
+                "The conversation is saved and can be resumed later." + ("\n(force: it will be interrupted)" if force else ""))
+    if _form_elicitation_supported(ctx):
+        Confirm = create_model("ConfirmClose", close=(bool, Field(default=False, description=f"Close '{name}'")))
+        res = await ctx.elicit(message=question, schema=Confirm)
+        if res.action != "accept" or not res.data.close:
+            return {"closed": False, "outcome": "declined_by_user", "session_id": opt["sid"],
+                    "next_step": "Don't ask again right away. The user declined."}
+        confirmed = "user confirmed in the selection form"
+    elif CONFIRM_MODE in ("auto", "native") and _native_dialog_available():
+        action = await anyio.to_thread.run_sync(lambda: _native_confirm("Claude: close a Claude Code window", question,
+                                                                         "Close", "Keep open"))
+        if action != "accept":
+            return {"closed": False, "session_id": opt["sid"],
+                    "outcome": {"cancel": "declined_by_user", "timeout": "no_response", "error": "dialog_failed"}[action],
+                    "next_step": "Don't retry right away; ask the user."}
+        confirmed = "user confirmed (desktop dialog)"
+    elif CONFIRM_MODE == "client-approval":
+        confirmed = "the client reports the user picked it — the server cannot verify this"
+    else:
+        raise ValueError("There is no way to have a person confirm closing the window. Ask the user to close it themselves.")
+    out = await anyio.to_thread.run_sync(lambda: _close_window(opt, force))
+    out["confirmed"] = confirmed
+    return out
 
 
 # ── deck_status: one overview of every open window and running task ───────────────────────────────────────────
@@ -2204,6 +2416,9 @@ def _shell_wrap(cmd: list[str], env=os.environ) -> list[str]:
     return [shutil.which("bash") or "/bin/bash", "-lic", 'exec "$@"', "fleetdeck", *cmd]
 
 
+_TMUX_ID_FMT = "#{session_name}:#{window_id}"  # printed by new-window/new-session -P; recorded to clean up on close
+
+
 def _tmux_session_name(name: str) -> str:
     return re.sub(r"[.:\s]+", "_", name).strip("_")[:50] or "claude"
 
@@ -2237,8 +2452,9 @@ def _terminal_argv(adapter: str, wd: str, title: str, cmd: list[str], placement:
     if adapter == "tmux":
         # "tab" = a new window in the running tmux server's current session; otherwise a new detached session
         if placement == "tab" and tmux_server():
-            return ["tmux", "new-window", "-n", title, "-c", wd, *cmd], True
-        return ["tmux", "new-session", "-d", "-s", _tmux_session_name(title), "-n", title, "-c", wd, *cmd], False
+            return ["tmux", "new-window", "-P", "-F", _TMUX_ID_FMT, "-n", title, "-c", wd, *cmd], True
+        return ["tmux", "new-session", "-d", "-P", "-F", _TMUX_ID_FMT, "-s", _tmux_session_name(title), "-n", title, "-c", wd,
+                *cmd], False
     raise ValueError(f"unknown terminal adapter {adapter!r} (known: {', '.join(TERMINAL_ADAPTERS)})")
 
 
@@ -2389,10 +2605,12 @@ def open_cli_window(
         term, as_tab = _custom_terminal_argv(os.environ["FLEETDECK_TERMINAL_CMD"], str(wd), nm, cl), False
     else:
         term, as_tab = _terminal_argv(adapter, str(wd), nm, cl, placement)
+    tmux_target = None
     if adapter == "tmux":  # returns at once; run it to see errors (e.g. a duplicate session name)
         r = subprocess.run(term, cwd=str(wd), env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
         if r.returncode != 0:
             raise ValueError(f"tmux couldn't open the window: {(r.stderr or r.stdout).strip()[:300]}")
+        tmux_target = (r.stdout or "").strip().splitlines()[-1] if (r.stdout or "").strip() else None
     else:
         subprocess.Popen(term, cwd=str(wd), env=env, stdin=subprocess.DEVNULL,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
@@ -2401,7 +2619,7 @@ def open_cli_window(
     watch = _start_watch(f"open:{sid}", "open_cli_window",
                          lambda dl: _watch_window(sid, "open_cli_window", nm, prompt, None, launched, prompt, dl), notify)
     try:
-        _opened_save(sid, prompt)
+        _opened_save(sid, prompt, terminal=adapter, tmux_target=tmux_target)
     except OSError as e:
         _log("opened_save_error", error=str(e))
     deadline = time.time() + max(0, min(wait_seconds, 50))
