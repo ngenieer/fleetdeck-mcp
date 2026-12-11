@@ -1,8 +1,8 @@
-"""형식 감지 회귀 시험 — 실제 ~/.claude 는 건드리지 않고 가짜 폴더로 바꿔치기한다.
+"""Format-detection regression test — swaps in fake folders and never touches the real ~/.claude.
 
     .venv/bin/python tests/test_format_guard.py
 
-보조 세션(claude -p)을 띄우지 않는다(대체 경로는 CLAUDE_CLI_MCP_NO_FALLBACK 으로 끔).
+Does not start a helper session (claude -p) (the fallback path is disabled with CLAUDE_CLI_MCP_NO_FALLBACK).
 """
 import json
 import os
@@ -24,10 +24,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import server  # noqa: E402
 
 TS = "2026-12-10T12:00:00.000Z"
-GOOD = [{"type": "user", "message": {"content": "안녕"}, "timestamp": TS, "cwd": "/x"},
-        {"type": "assistant", "message": {"content": [{"type": "text", "text": "네"}]}, "timestamp": TS}] * 15
+GOOD = [{"type": "user", "message": {"content": "hello"}, "timestamp": TS, "cwd": "/x"},
+        {"type": "assistant", "message": {"content": [{"type": "text", "text": "hi"}]}, "timestamp": TS}] * 15
 PEER = {"type": "user", "isMeta": True, "timestamp": TS, "message": {"content": "wrapped"},
-        "origin": {"kind": "peer", "name": "other", "body": "다른 세션 메시지"}}
+        "origin": {"kind": "peer", "name": "other", "body": "message from another session"}}
 
 
 def write(sid, recs, raw=()):
@@ -42,7 +42,7 @@ write("11111111-1111-1111-1111-111111111111", GOOD + [PEER])
 write("22222222-2222-2222-2222-222222222222",
       [{"type": "human_turn", "msg": {"body": "x"}, "timestamp": TS}] * 30)
 write("33333333-3333-3333-3333-333333333333",
-      GOOD[:20] + [{"type": "assistant", "message": {"content": "평문"}, "timestamp": TS}] * 10, ["{깨짐"] * 3)
+      GOOD[:20] + [{"type": "assistant", "message": {"content": "plain text"}, "timestamp": TS}] * 10, ["{broken"] * 3)
 json.dump({"process": 1}, open(TMP / "reg_bad/1.json", "w"))
 
 fails = 0
@@ -55,31 +55,31 @@ def check(label, cond):
 
 
 r = server.read_cli_session("11111111")
-check("정상 기록은 경고 없이 읽힌다", "format_warning" not in r)
-check("peer 메시지가 role=peer 로 보인다", any(i["role"] == "peer" for i in r["items"]))
+check("a normal transcript reads without a warning", "format_warning" not in r)
+check("peer messages show up as role=peer", any(i["role"] == "peer" for i in r["items"]))
 
 try:
     server.read_cli_session("22222222")
-    check("type 이름이 바뀐 기록은 거부된다", False)
+    check("a transcript with renamed record types is refused", False)
 except ValueError as e:
-    check("type 이름이 바뀐 기록은 거부된다", "형식을 인식하지 못했다" in str(e))
+    check("a transcript with renamed record types is refused", "Could not recognize the transcript format" in str(e))
 
 r = server.read_cli_session("33333333")
-check("일부만 바뀐 기록은 경고와 함께 읽힌다", "format_warning" in r)
-check("평문 content 도 읽힌다(크래시 없음)", r["items"][-1]["text"] == "평문")
+check("a partly changed transcript reads with a warning", "format_warning" in r)
+check("plain-text content still reads (no crash)", r["items"][-1]["text"] == "plain text")
 
 h = server._registry_health()
-check("필수 항목 없는 등록은 degraded/broken", h["status"] in ("degraded", "broken"))
+check("registrations missing required fields are degraded/broken", h["status"] in ("degraded", "broken"))
 
-for bad in ("af3", "제목 문자열", "00000000-0000-0000-0000-000000000000"):
+for bad in ("af3", "a title string", "00000000-0000-0000-0000-000000000000"):
     try:
         server._resolve_session(bad)
-        check(f"잘못된 세션 ID 거부: {bad}", False)
+        check(f"invalid session ID refused: {bad}", False)
     except ValueError:
-        check(f"잘못된 세션 ID 거부: {bad}", True)
+        check(f"invalid session ID refused: {bad}", True)
 
 sc = server.self_check()
-check("self_check 가 깨진 표본을 broken 으로 보고", sc["transcripts"]["status"] == "broken")
+check("self_check reports the broken sample as broken", sc["transcripts"]["status"] == "broken")
 
-print(f"\n{'전부 통과' if not fails else f'{fails}건 실패'}")
+print(f"\n{'all passed' if not fails else f'{fails} failed'}")
 sys.exit(1 if fails else 0)

@@ -1,0 +1,304 @@
+"""Completion-notification tests: completion detection, timeouts, and request building for every backend.
+
+    .venv/bin/python tests/test_notify.py
+
+No network and no Claude Code: HTTP and notify-send are replaced by stubs, transcripts and the window registry are fakes.
+"""
+import contextlib
+import io
+import json
+import os
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+from pathlib import Path
+
+TMP = Path(tempfile.mkdtemp(prefix="ccm-notify-")).resolve()
+for d in ("projects/p", "reg", "state/tasks", "home/Projects"):
+    (TMP / d).mkdir(parents=True)
+os.environ.update(
+    HOME=str(TMP / "home"),
+    CLAUDE_CLI_MCP_CWD=str(TMP / "home/Projects"),
+    CLAUDE_CLI_MCP_PROJECTS_DIR=str(TMP / "projects"),
+    CLAUDE_CLI_MCP_REGISTRY_DIR=str(TMP / "reg"),
+    CLAUDE_CLI_MCP_STATE=str(TMP / "state"),
+    CLAUDE_CLI_MCP_NO_FALLBACK="1",
+)
+NOTIFY_VARS = [k for k in os.environ if k.startswith("CLAUDE_CLI_MCP_NOTIFY") or k.startswith(
+    ("CLAUDE_CLI_MCP_NTFY", "CLAUDE_CLI_MCP_TELEGRAM", "CLAUDE_CLI_MCP_WEBHOOK"))]
+for k in NOTIFY_VARS:
+    del os.environ[k]
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import server  # noqa: E402
+
+fails = 0
+
+
+def check(label, cond):
+    global fails
+    print(("ok   " if cond else "FAIL ") + label)
+    fails += not cond
+
+
+def set_env(**kw):
+    for k in [k for k in os.environ if k.startswith(("CLAUDE_CLI_MCP_NOTIFY", "CLAUDE_CLI_MCP_NTFY",
+                                                    "CLAUDE_CLI_MCP_TELEGRAM", "CLAUDE_CLI_MCP_WEBHOOK"))]:
+        del os.environ[k]
+    os.environ.update({f"CLAUDE_CLI_MCP_{k}": v for k, v in kw.items()})
+
+
+TS0 = time.time()
+
+
+def iso(t):
+    return time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(t))
+
+
+SID = "44444444-4444-4444-4444-444444444444"
+F = TMP / f"projects/p/{SID}.jsonl"
+BODY = "please run the tests" + server.REPLY_NOTE
+
+
+def write(*recs):
+    with open(F, "w") as f:
+        for r in recs:
+            f.write(json.dumps(r) + "\n")
+
+
+def append(*recs):
+    with open(F, "a") as f:
+        for r in recs:
+            f.write(json.dumps(r) + "\n")
+
+
+PEER = {"type": "user", "isMeta": True, "timestamp": iso(TS0 + 1), "cwd": "/x",
+        "message": {"content": "wrapped"}, "origin": {"kind": "peer", "name": "other", "body": BODY}}
+ANSWER = {"type": "assistant", "timestamp": iso(TS0 + 2),
+          "message": {"content": [{"type": "text", "text": "All 42 tests passed.\nDetails follow."}]}}
+TURN_END = {"type": "system", "subtype": "turn_duration", "timestamp": iso(TS0 + 3)}
+TYPED_NEXT = {"type": "user", "timestamp": iso(TS0 + 4), "message": {"content": "stop, do something else"}}
+
+registry: dict = {}
+server._open_sessions_registry = lambda: dict(registry)
+
+
+def watch(deadline_in=5.0, typed=None, body=BODY):
+    return server._watch_window(SID, "send_to_session", "my window", "please run the tests", body,
+                                TS0, typed, time.time() + deadline_in, poll=0.02)
+
+
+# --- configuration -------------------------------------------------------------------------------
+set_env()
+cfg = server._notify_config()
+check("no settings → no backends (feature off)", cfg["backends"] == [] and cfg["problems"] == [])
+check("feature off → _start_watch returns None and starts nothing",
+      server._start_watch("k", "run_task", lambda dl: iter(()), True) is None and not server._watches)
+set_env(NOTIFY="desktop, ntfy,telegram webhook,bogus", NTFY_TOPIC="t")
+cfg = server._notify_config()
+check("backends are parsed from a comma/space list", cfg["backends"] == ["desktop", "ntfy"])
+check("missing settings and unknown names are reported, not fatal",
+      any("telegram" in p for p in cfg["problems"]) and any("webhook" in p for p in cfg["problems"])
+      and any("bogus" in p for p in cfg["problems"]))
+check("defaults: 1 h timeout, 20 watches, text included",
+      (cfg["timeout"], cfg["max_watches"], cfg["include_text"]) == (3600, 20, True))
+set_env(NOTIFY="desktop", NOTIFY_TIMEOUT="120", NOTIFY_MAX_WATCHES="nope", NOTIFY_INCLUDE_TEXT="0")
+cfg = server._notify_config()
+check("timeout/max/include_text are configurable; bad numbers fall back",
+      (cfg["timeout"], cfg["max_watches"], cfg["include_text"]) == (120, 20, False))
+
+# --- formatting ------------------------------------------------------------------------------------
+ev = {"state": "done", "source": "send_to_session", "id": SID, "window": "my window",
+      "instruction": "please run the tests " * 10, "answer": "\n\nAll 42 tests passed.\nDetails follow.", "elapsed_s": 125}
+title, body = server._format_event(ev, True)
+check("title names the state and window", title == "Claude Code finished: my window")
+check("body has the instruction start, the answer's first line and the duration",
+      body.startswith("Instruction: please run the tests") and "…" in body.splitlines()[0]
+      and "Answer: All 42 tests passed." in body and "Details" not in body and "Took 2m 5s." in body)
+title, body = server._format_event(ev, False)
+check("include_text=0 leaves out instruction and answer", "Instruction" not in body and "Answer" not in body)
+check("each state has its own wording",
+      server._format_event({**ev, "state": "failed", "answer": "boom"}, True)[1].count("Error: boom") == 1
+      and "needs your confirmation" in server._format_event({**ev, "state": "waiting_for_user"}, True)[0]
+      and "was cancelled" in server._format_event({**ev, "state": "cancelled"}, True)[0]
+      and "Stopped watching" in server._format_event({**ev, "state": "timeout"}, True)[1]
+      and "typed in that window" in server._format_event({**ev, "state": "interrupted"}, True)[1])
+
+# --- request builders --------------------------------------------------------------------------------
+argv = server._build_desktop("T", "B", "done")
+check("desktop: notify-send argv with title/body after --", argv[0] == "notify-send" and argv[-3:] == ["--", "T", "B"]
+      and "--urgency=normal" in argv)
+check("desktop: waiting/failed are critical", "--urgency=critical" in server._build_desktop("T", "B", "waiting_for_user"))
+
+env = {"CLAUDE_CLI_MCP_NTFY_TOPIC": "my-topic"}
+r = server._build_ntfy("Tïtle", "Bödy", "done", env)
+p = json.loads(r["body"])
+check("ntfy: JSON publish to https://ntfy.sh by default", r["url"] == "https://ntfy.sh"
+      and p["topic"] == "my-topic" and p["title"] == "Tïtle" and p["message"] == "Bödy" and p["priority"] == 3)
+check("ntfy: no Authorization without a token", "Authorization" not in r["headers"])
+r = server._build_ntfy("T", "B", "failed", {**env, "CLAUDE_CLI_MCP_NTFY_URL": "https://ntfy.example.com/",
+                                            "CLAUDE_CLI_MCP_NTFY_TOKEN": "tk_secret"})
+check("ntfy: custom server, bearer token, higher priority for failures",
+      r["url"] == "https://ntfy.example.com" and r["headers"]["Authorization"] == "Bearer tk_secret"
+      and json.loads(r["body"])["priority"] == 4)
+check("ntfy: headers are plain ASCII (non-ASCII stays in the JSON body)",
+      all(v.isascii() for v in server._build_ntfy("한글", "x", "done", env)["headers"].values()))
+
+r = server._build_telegram("T", "B", "done", {"CLAUDE_CLI_MCP_TELEGRAM_TOKEN": "123:ABC",
+                                               "CLAUDE_CLI_MCP_TELEGRAM_CHAT_ID": "-10042"})
+check("telegram: sendMessage URL with the bot token, chat_id and text",
+      r["url"] == "https://api.telegram.org/bot123:ABC/sendMessage"
+      and json.loads(r["body"]) == {"chat_id": "-10042", "text": "T\nB", "disable_web_page_preview": True})
+
+wenv = {"CLAUDE_CLI_MCP_WEBHOOK_URL": "https://hooks.example.com/x", "CLAUDE_CLI_MCP_WEBHOOK_TOKEN": "wh_secret"}
+r = server._build_webhook("T", "B", ev, True, wenv)
+p = json.loads(r["body"])
+check("webhook: JSON with state/source/id/window/elapsed and bearer token",
+      r["url"] == wenv["CLAUDE_CLI_MCP_WEBHOOK_URL"] and r["headers"]["Authorization"] == "Bearer wh_secret"
+      and p["state"] == "done" and p["source"] == "send_to_session" and p["id"] == SID
+      and p["elapsed_s"] == 125 and p["answer_first_line"] == "All 42 tests passed.")
+p = json.loads(server._build_webhook("T", "B", ev, False, {"CLAUDE_CLI_MCP_WEBHOOK_URL": "u"})["body"])
+check("webhook: include_text=0 leaves out instruction/answer", "instruction" not in p and "answer_first_line" not in p)
+
+# --- sending: stubs, error isolation, no secrets in logs ---------------------------------------------
+sent, ran = [], []
+
+
+class Resp:
+    status = 200
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+
+
+def fake_open(req, timeout):
+    sent.append(req)
+    if "telegram" in req.full_url:
+        raise urllib.error.HTTPError(req.full_url, 401, "Unauthorized", {}, None)
+    if "hooks" in req.full_url:
+        raise urllib.error.URLError(f"cannot reach {req.full_url}")
+    return Resp()
+
+
+server._http_open = fake_open
+real_run = server.subprocess.run
+server.subprocess.run = lambda argv, **kw: ran.append(argv) or type("R", (), {"returncode": 0})()
+set_env(NOTIFY="desktop,ntfy,telegram,webhook", NTFY_TOPIC="topic-secret", NTFY_TOKEN="tk_secret",
+        TELEGRAM_TOKEN="999:BOTSECRET", TELEGRAM_CHAT_ID="chat-secret",
+        WEBHOOK_URL="https://hooks.example.com/hook-secret", WEBHOOK_TOKEN="wh_secret")
+err = io.StringIO()
+with contextlib.redirect_stderr(err):
+    res = server._notify(ev)
+check("every backend is attempted; one failing doesn't stop the others",
+      res == {"desktop": "ok", "ntfy": "http 200", "telegram": "http 401", "webhook": "error URLError"}
+      and len(sent) == 3 and len(ran) == 1)
+check("requests are POSTs", all(r.get_method() == "POST" for r in sent))
+log = err.getvalue()
+check("logs contain no tokens, chat IDs, topics or URLs",
+      log and not any(s in log for s in ("tk_secret", "BOTSECRET", "chat-secret", "topic-secret",
+                                         "hook-secret", "wh_secret", "https://")))
+server.subprocess.run = real_run
+
+# --- watching a window -------------------------------------------------------------------------------
+write(PEER)
+g = watch(deadline_in=0.3)
+check("no answer yet → timeout event after the deadline", next(g)["state"] == "timeout")
+
+write(PEER, ANSWER, TURN_END)
+ev2 = next(watch())
+check("answer + turn end → done with the reply", ev2["state"] == "done" and ev2["answer"].startswith("All 42 tests")
+      and ev2["window"] == "my window" and ev2["source"] == "send_to_session")
+
+write(PEER, ANSWER, TYPED_NEXT)
+check("user typed a new instruction → interrupted", next(watch())["state"] == "interrupted")
+
+write(PEER, {**PEER, "origin": {**PEER["origin"], "body": "some other message"}})
+check("a different message is not mistaken for ours", next(watch(deadline_in=0.2))["state"] == "timeout")
+
+write(PEER)
+registry.clear()
+registry[SID] = {"window_status": "waiting"}
+g = watch()
+e1 = next(g)
+registry[SID] = {"window_status": "busy"}
+append(ANSWER, TURN_END)
+e2 = next(g)
+check("waiting for confirmation is reported, then the final answer", (e1["state"], e2["state"]) == ("waiting_for_user", "done"))
+
+write(PEER)
+registry[SID] = {"window_status": "busy"}
+g = watch()
+threading.Timer(0.1, lambda: registry.pop(SID, None)).start()
+check("window closes before answering → window_closed", next(g)["state"] == "window_closed")
+
+TYPED = {"type": "user", "timestamp": iso(TS0 + 1), "message": {"content": "build the docs"}}
+write(TYPED, ANSWER, TURN_END)
+ev3 = next(server._watch_window(SID, "open_cli_window", "docs", "build the docs", None, TS0, "build the docs",
+                                time.time() + 5, poll=0.02))
+check("open_cli_window: anchored on the typed first instruction", ev3["state"] == "done" and ev3["source"] == "open_cli_window")
+
+MISSING = "55555555-5555-5555-5555-555555555555"
+g = server._watch_window(MISSING, "open_cli_window", "new", "x", None, TS0, "x", time.time() + 0.2, poll=0.02)
+check("a window whose transcript doesn't exist yet is waited for (then times out)", next(g)["state"] == "timeout")
+
+# --- watching a run_task task --------------------------------------------------------------------------
+def make_task(tid, status_seq):
+    d = TMP / "state/tasks" / tid
+    d.mkdir()
+    (d / "meta.json").write_text(json.dumps({"pid": 1, "cwd": "/w/myrepo", "prompt": "summarize", "started_at": "x",
+                                             "started_ts": time.time() - 61}))
+    seq = iter(status_seq)
+    return lambda task_id: next(seq)
+
+
+real_status = server._status
+server._status = make_task("t1", [{"status": "running"}, {"status": "done", "result": "Summary: fine"}])
+ev4 = next(server._watch_task("t1", time.time() + 5, poll=0.01))
+check("run_task: done with result, window = folder, elapsed from task start",
+      ev4["state"] == "done" and ev4["answer"] == "Summary: fine" and ev4["window"] == "run_task in myrepo"
+      and ev4["elapsed_s"] >= 60)
+for st, want in (("failed", "failed"), ("cancelled", "cancelled"), ("unknown", "failed")):
+    server._status = make_task(f"t-{st}", [{"status": st, "error": "boom"}])
+    check(f"run_task: status {st} → {want}", next(server._watch_task(f"t-{st}", time.time() + 5, poll=0.01))["state"] == want)
+server._status = make_task("t2", [{"status": "running"}] * 1000)
+check("run_task: still running at the deadline → timeout",
+      next(server._watch_task("t2", time.time() + 0.1, poll=0.01))["state"] == "timeout")
+server._status = real_status
+
+# --- starting watches: notify=false, limit, thread cleanup -------------------------------------------
+sent.clear()
+set_env(NOTIFY="webhook", WEBHOOK_URL="https://hooks2.local/x", NOTIFY_MAX_WATCHES="2")
+check("notify=false → no watch", server._start_watch("a", "run_task", lambda dl: iter(()), False) == "off (notify=false)"
+      and not server._watches)
+blocker = {"go": False}
+
+
+def slow(dl):
+    while not blocker["go"]:
+        time.sleep(0.01)
+    yield {"state": "done", "source": "run_task", "id": "x", "window": "w", "instruction": "i", "answer": "a", "elapsed_s": 1}
+
+
+s1 = server._start_watch("w1", "run_task", slow, True)
+s2 = server._start_watch("w2", "run_task", slow, True)
+s3 = server._start_watch("w3", "run_task", slow, True)
+check("watches start and say how they will notify", s1.startswith("watching") and "webhook" in s1 and s2.startswith("watching"))
+check("over the limit → not watching, with the env var named", s3.startswith("not watching") and "MAX_WATCHES" in s3)
+check("the same key isn't watched twice", server._start_watch("w1", "run_task", slow, True) == "already watching")
+blocker["go"] = True
+for _ in range(200):
+    if not server._watches:
+        break
+    time.sleep(0.01)
+check("finished watches send and free their slot", not server._watches and len(sent) == 2)
+
+# --- tools: result keys unchanged when the feature is off ---------------------------------------------
+server._start = lambda *a, **k: "stub-task"
+server._wait = lambda task_id, wait_seconds: {"task_id": task_id, "status": "running"}
+set_env()
+check("run_task result has no notify key when notifications are off", "notify" not in server.run_task("hi"))
+set_env(NOTIFY="desktop")
+check("run_task(notify=false) says so", server.run_task("hi", notify=False).get("notify") == "off (notify=false)")
+
+print(f"\n{'all passed' if not fails else f'{fails} failed'}")
+sys.exit(1 if fails else 0)

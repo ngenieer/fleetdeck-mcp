@@ -1,89 +1,263 @@
 # claude-cli-mcp
 
-Claude Desktop 같은 MCP 클라이언트가 이 기계의 Claude Code 에 작업을 맡기고 **최종 답을 돌려받는** 서버.
-내부는 `claude -p <prompt> --output-format json` 이다(Max 구독 CLI, API 키 안 씀).
+An MCP server that lets an MCP client such as Claude Desktop hand work to Claude Code on the same machine and **get the final answer back**.
+Under the hood it runs `claude -p <prompt> --output-format json` (it uses your Claude Code CLI login, e.g. a Max subscription — no API key).
 
-## 도구
+It can also read Claude Code session transcripts, send messages to Claude Code windows that are already open, and open new visible Claude Code windows.
 
-| 도구 | 하는 일 |
+> **Heads-up:** several features read Claude Code's *internal*, undocumented files (session transcripts and the window registry). A Claude Code update can change them. The server detects this and degrades loudly instead of returning wrong results — see [When the formats break](#when-the-formats-break).
+
+Design history and field observations are in [NOTES.md](NOTES.md).
+
+## Tools
+
+| Tool | What it does |
 |---|---|
-| `run_task(prompt, cwd?, permission_mode?, allowed_tools?, resume_session_id?, model?, wait_seconds=45)` | 작업 시작. 시간 안에 끝나면 결과, 아니면 `status=running` + `task_id` |
-| `get_task(task_id, wait_seconds=0)` | 상태·결과 조회(최대 50초 대기) |
-| `list_tasks(limit=10)` | 최근 작업 |
-| `cancel_task(task_id)` | 프로세스 그룹 SIGTERM |
-| `list_cli_sessions(limit=10, cwd_contains?, open_only=false)` | 이 기계의 Claude Code 세션(터미널·IDE·run_task). 열린 창(`open`) 먼저, 그다음 최근 활동 순. 제목·cwd·첫/마지막 지시·창 이름·`host`(VS Code·Ptyxis 터미널·Claude Desktop 등, 조상 프로세스로 판정)·`window_status`(idle/busy) |
-| `cli_session_tools(cli_session_id, include_tool_names=false)` | 그 세션에 연결된 MCP 서버별 도구 수(또는 이름)·내장 도구·연결 실패 서버. 세션 기록의 `api-request-shape` + `deferred_tools_delta` 누적으로 재구성(`recorded_at` 이후 변화는 모름) |
-| `send_to_session(message, target?, expect_cwd?, wait_seconds=45)` | **열린 창**에 메시지 전송. **받을 창은 사람이 직접 고른다**: 대화 화면 선택 양식(elicitation)이 있으면 그것, 없으면 **서버가 바탕화면 확인 창(zenity)** 을 띄운다(창 이름·앱·폴더·그 창에 마지막으로 친 지시, 제안 창 미리 선택 — 세션 ID 는 사람에게 안 보이는 숨은 칸으로만 짚는다). '보내기' 를 눌러야 보내고, 안 보내면 `outcome` 으로 구분: `declined_by_user`(거절 — 다시 보내지 말 것) / `no_response`(55초 무응답 — 사용자에게 먼저 물을 것) / `dialog_failed`. 둘 다 안 되면 보내지 않음. 받는 창 기록과 본문 대조로 `delivered` 확인 |
-| `get_reply(cli_session_id, wait_seconds=45)` | `send_to_session` 으로 보낸 마지막 메시지에 그 창이 적은 답. 턴 끝(`system/turn_duration`)까지 기다림 |
-| `suggest_window_setup(prompt)` | 새 창을 열기 전 작업 폴더 후보(지시에 나온 폴더 → 최근 세션 폴더 → ~/Projects git 레포, 최근 세션 이름 붙임)와 창 이름 제안. 클라이언트가 선택 모달로 사용자에게 확정받는다 |
-| `open_cli_window(prompt, cwd?, name?, permission_mode?, model?)` | **사용자 화면에 새 터미널 탭**(기본 `placement="tab"`: 가장 최근에 쓴 Ptyxis 창에 붙음, 터미널 창이 없으면 새 창 / `"window"`: 항상 새 창; ptyxis 없으면 gnome-terminal)을 열어 대화형 `claude` 를 첫 지시와 함께 시작. 세션 ID 는 `--session-id` 로 미리 정해 창 등록을 확인한 뒤 `session_id`·`target_label` 을 돌려준다(→ `send_to_session`). 셸을 거치지 않음, 폴더는 홈 안만, 권한 검사 전부 건너뛰기 모드 거부. `run_task` 는 화면 없이 뒤에서 도는 쪽 |
-| `self_check()` | 이 서버가 기대는 Claude Code 내부 형식(세션 기록·창 등록)이 지금도 맞는지 점검. ok / degraded / broken 과 그 영향 |
-| `read_cli_session(cli_session_id, last_n=30, include_tool_output=false)` | 세션 최근 흐름(지시·답·도구 요약) + `state_hint`(working / waiting_for_user / idle) |
+| `run_task(prompt, cwd?, permission_mode?, allowed_tools?, resume_session_id?, model?, wait_seconds=45)` | Start a background task. Returns the result if it finishes in time, otherwise `status=running` + `task_id`. |
+| `get_task(task_id, wait_seconds=0)` | Status and result (waits up to 50 s). |
+| `list_tasks(limit=10)` | Recent tasks. |
+| `cancel_task(task_id)` | SIGTERM to the task's process group. |
+| `list_cli_sessions(limit=10, cwd_contains?, open_only=false)` | Claude Code sessions on this machine (terminal, IDE, `run_task`). Open windows (`open`) first, then by recent activity. Includes title, cwd, first/last instruction, window name, `host` (VS Code, Ptyxis terminal, Claude Desktop, … — detected from ancestor processes) and `window_status` (idle/busy/waiting). |
+| `cli_session_tools(cli_session_id, include_tool_names=false)` | MCP servers connected to that session with tool counts (or names), built-in tools, and servers that failed to connect. Rebuilt from the transcript's `api-request-shape` + accumulated `deferred_tools_delta` (changes after `recorded_at` are unknown). |
+| `read_cli_session(cli_session_id, last_n=30, include_tool_output=false)` | Recent flow of a session (instructions, answers, tool summaries) + `state_hint` (working / waiting_for_user / idle). |
+| `send_to_session(message, target?, expect_cwd?, wait_seconds=45, wait_reply_seconds=40)` | Send a message to an **open window**. **A person picks the receiving window** (see [Choosing the receiving window](#choosing-the-receiving-window)). Returns the receiving window's answer as `reply`. |
+| `get_reply(cli_session_id, wait_seconds=45)` | The answer a window wrote to the last message sent with `send_to_session` (or to its first instruction, for windows opened with `open_cli_window`). Waits for the end of the turn. |
+| `suggest_window_setup(prompt)` | Before opening a window: working-folder candidates (folders named in the prompt → recent session folders → git repos under `~/Projects`, labeled with recent session names) and a suggested window name, for the client to confirm with the user. |
+| `open_cli_window(prompt, cwd, name?, permission_mode?, model?, placement="tab")` | Open a **new terminal tab on the user's screen** (`"tab"`: attaches to the most recently used Ptyxis window, or a new window if none; `"window"`: always a new window; falls back to gnome-terminal without ptyxis) running interactive `claude` with the first instruction. Returns `session_id` and `target_label` for `send_to_session`, plus the first `reply`. |
+| `self_check()` | Checks whether the Claude Code internal formats this server relies on still match: ok / degraded / broken, and what that affects. |
 
-- 작업은 분리 프로세스로 돌고 결과는 `~/.local/state/claude-cli-mcp/tasks/<id>/` 에 남는다 → Desktop 타임아웃·재시작 뒤에도 `get_task` 로 받는다.
-- 비대화 모드라 승인 프롬프트가 없다. 허용 안 된 도구는 거부되니 `permission_mode`·`allowed_tools` 로 연다. `bypassPermissions` 는 일부러 막았다.
-- `cost_usd` 는 CLI 가 내는 API 환산치다. Max 구독이면 실제 청구가 아니라 사용량 한도를 쓴다.
-- Desktop 에는 자체 Code 세션용 내장 `list_sessions`·`get_session` 이 있다. 이름 충돌을 피하려고 `_cli_` 를 붙였다. `read_cli_session` 은 내장 도구의 `local_<uuid>` ID 도 받아 `cliSessionId` 로 바꿔 읽는다(UUID 앞 8자 이상도 됨).
-- 모든 도구 호출(이름·원본 인자·오류)을 인자 검사 앞에서 stderr 로 남긴다. 세션 ID 인자 이름이 `session_id` 가 아니라 `cli_session_id` 인 것은 Desktop 이 `session_id` 이름을 따로 다루기 때문(12-10 Desktop 호출이 인자 없이 실패한 일) → `~/.config/Claude/logs/mcp-server-claude-cli.log`.
-- 열린 창 판정은 Claude Code 가 실행 중 쓰는 `~/.claude/sessions/<pid>.json` 을 읽고, `/proc/<pid>/stat` 시작 시각이 `procStart` 와 같을 때만 열린 것으로 친다(죽은 등록·pid 재사용 제외).
-- 세션 읽기는 `~/.claude/projects/*/<session_id>.jsonl` 을 읽는 것뿐(쓰기 없음). 서브에이전트 내부는 뺀다. 도구 출력은 비밀이 섞일 수 있어 기본으로 뺀다.
-- 터미널 세션을 Desktop 에서 이어 시키려면 `run_task(resume_session_id=<그 id>)`. 그 세션이 터미널에서 아직 열려 있으면 두 곳이 같은 기록에 이어 쓰게 되니, 터미널 쪽이 멈춘 뒤에 쓸 것.
-- `send_to_session` 은 Claude Code 세션 간 메시지(SendMessage)를 쓴다. 보조 세션 `claude -p`(기본 haiku, `CLAUDE_CLI_MCP_SEND_MODEL`)를 `dontAsk`·`--tools ListAgents SendMessage`·`--strict-mcp-config`·`--no-session-persistence` 로 한 번 돌린다(12-10 실측 약 4초, API 환산 약 $0.005). 받는 쪽은 권한 상승을 거부하도록 Claude Code 가 안내문을 붙인다. 같은 이름의 열린 창이 둘이면 거부.
-- 받을 창 확인(12-10): Claude Desktop 은 이 서버에 elicitation 을 선언하지 않고(실측 `local-agent-mode-claude-cli`: roots·MCP Apps 만), '항상 허용' 이면 도구 승인 창도 안 뜬다(실측: 확인 없이 전송됨). 그래서 **서버가 바탕화면 확인 창을 직접 띄운다** — 모델이 대신 누를 수 없다. Desktop 은 서버를 `DISPLAY`·`WAYLAND_DISPLAY` 없이 띄우므로 `/run/user/<uid>/wayland-*`·`/tmp/.X11-unix/X0`·세션 버스를 찾아 넣는다. 응답 제한 `CLAUDE_CLI_MCP_CONFIRM_TIMEOUT`(기본 55초, 클라이언트 도구 타임아웃보다 짧게). zenity 4.2.1 은 `--timeout` 이 있으면 '보내지 않음' 에도 종료 코드 5(시간 초과)를 돌려준다(12-10 실측) — 그래서 종료 코드가 아니라 **걸린 시간**으로 거절과 무응답을 가른다(종료 코드·걸린 시간은 로그 `native_dialog`). `CLAUDE_CLI_MCP_CONFIRM=client-approval` 이면 바탕화면 확인 창을 띄우지 않고, 도구 설명·서버 지시문이 **받을 창이 분명하지 않을 때(① 아직 연락한 창 없음 ② 사용자가 '다른 세션' ③ 맞는 창이 여럿 ④ 사용자가 고르겠다) 클라이언트 선택 모달로 사용자에게 고르게 하고, 그 밖엔 직전에 연락한 창으로 바로 보내라**고 지시한다(12-10 오너 승인)(Claude Desktop 은 `list_cli_sessions` 결과로 대화 화면 선택 모달을 띄운다 — 12-10 실측). 서버는 `target`·`target_label` 이 같은 창인지만 검사하고, 모달이 떴는지는 확인할 수 없다(클라이언트 모델이 지시를 따르는 데 달림). 같은 규칙을 **서버 지시문(initialize 의 `instructions`)**에도 넣는다 — 도구 설명은 그 도구를 고를 때 읽히지만 서버 지시문은 클라이언트가 처음부터 기본 지시에 넣는다(모드마다 문구가 다름). **현재 이 기계의 Desktop 설정은 이 모드**(오너 결정 12-10: 두 번 확인 대신 Desktop 모달만).
-- 창 설명(`target_label`)은 사람이 알아볼 단서로만 만든다: 창 이름 · 앱 · 작업 폴더 · **그 창에 마지막으로 직접 친 지시**. 세션 ID 는 창 화면에 안 보여 사람용 단서가 아니므로 설명·확인 창 어디에도 보이지 않는다(겹치면 'n번째' 번호). 검사는 바뀌지 않는 앞부분(이름·앱·폴더)만 대조 — 마지막 지시가 그사이 바뀌어도 통과, 상태(idle/busy)는 설명에서 뺐다.
-- 첫 도구 호출 때 클라이언트 이름·능력을 로그(`client`)에 남긴다.
-- 소켓(`cc-socks/<pid>.sock`) 직접 전송은 **하지 않는다**(12-10 판단). 받는 쪽이 발신 프로세스(pid·시작 시각)를 확인하고 세션마다 인증 키(`~/.claude/sessions/<pid>.<hash>.key`, 0600)를 게시하는 구조라, 직접 보내려면 Claude Code 세션을 흉내 내야 한다. 형식도 비공개이고 실행 파일 안 로직은 바로 읽을 수 없다.
-- 기본 cwd 는 `~/Projects`(`CLAUDE_CLI_MCP_CWD` 로 변경).
+## How it behaves
 
-## 등록 (Claude Desktop, Linux)
+- **Tasks survive restarts.** Tasks run as detached processes and results are written to `~/.local/state/claude-cli-mcp/tasks/<id>/`, so `get_task` still works after a client timeout or server restart.
+- **Permissions.** `run_task` is non-interactive, so there are no approval prompts: tools that aren't allowed are denied. Open them up with `permission_mode` and `allowed_tools`, within the server's [security policy](#security-policy). `bypassPermissions` is deliberately blocked (also in `open_cli_window`).
+- **Cost.** `cost_usd` is the CLI's API-equivalent figure. On a Max subscription it counts against usage limits rather than being billed.
+- **Session IDs.** Tool arguments are named `cli_session_id` (not `session_id`) because Claude Desktop treats an argument named `session_id` specially. `read_cli_session` also accepts Desktop's `local_<uuid>` IDs and UUID prefixes of 8+ characters.
+- **Read-only access to Claude Code data.** Sessions are read from `~/.claude/projects/*/<session_id>.jsonl`; nothing is written there. Subagent internals are skipped. Tool output is excluded by default because it may contain secrets.
+- **Open-window detection** reads `~/.claude/sessions/<pid>.json` (written by running Claude Code) and treats a window as open only if `/proc/<pid>/stat`'s start time matches `procStart` (filters out stale entries and pid reuse). This is Linux-specific.
+- **Continuing a terminal session from Desktop:** `run_task(resume_session_id=<id>)`. If that session is still open in a terminal, both would append to the same transcript — only do this after the terminal side has stopped.
+- **Logging.** Every tool call (name, raw arguments, errors) is logged to stderr before argument validation, as well as the client's name and capabilities on the first call. Claude Desktop keeps this in `~/.config/Claude/logs/mcp-server-claude-cli.log`.
+- **Default working directory** is `~/Projects` (change with `CLAUDE_CLI_MCP_CWD`).
 
-`~/.config/Claude/claude_desktop_config.json`:
+## Security policy
+
+Whoever can call this server's tools can make Claude Code act on this machine, so the server limits what a client may ask for. These checks run before anything is started; a refusal explains what was blocked, why, and which environment variable lifts it.
+
+**Working folders** (`run_task`'s `cwd`, including the default, and `open_cli_window`'s `cwd`) must be inside the allowed roots: your home folder by default, or the folders listed in `CLAUDE_CLI_MCP_ALLOWED_ROOTS`. The path is fully resolved first, so a symlink or `..` inside an allowed root that leads outside it is refused, while one that stays inside is allowed.
+
+**`allowed_tools` rules** that would amount to an unrestricted shell or filesystem-wide writes are refused by default. Each item is also split on commas/whitespace outside parentheses (as `--allowedTools` does), so a broad rule can't hide inside an item like `"Read,Bash"`.
+
+| Refused by default | Examples | Lifted by |
+|---|---|---|
+| Bash with no pattern, or a pattern that is only wildcards | `Bash`, `Bash(*)`, `Bash(:*)`, `Bash()` | `CLAUDE_CLI_MCP_ALLOW_UNRESTRICTED_BASH=1` |
+| Bash pattern starting with a wildcard | `Bash(* --help)` | same |
+| A shell or interpreter on its own or with an execute-string flag (`-c`, `-e`, …): sh, bash, zsh, fish, dash, ksh, csh, tcsh, busybox, python/python3/python2, node, deno, bun, perl, ruby, php, lua, osascript, npx, uvx, pipx | `Bash(bash -c:*)`, `Bash(python:*)`, `Bash(node -e *)` | same |
+| A command wrapper with any wildcard: env, sudo, doas, su, pkexec, runuser, xargs, eval, exec, command, builtin, nohup, timeout, nice, ionice, setsid, stdbuf, script, watch, flock, systemd-run, chroot, unshare, nsenter, firejail, time, strace, ltrace, parallel | `Bash(sudo:*)`, `Bash(env FOO=1:*)`, `Bash(timeout 10 *)` | same |
+| A wildcard tool name (could match Bash and everything else) | `*`, `B*` | same |
+| Edit / Write / MultiEdit / NotebookEdit over the whole filesystem or home | `Edit(//**)`, `Edit(/**)`, `Edit(**)`, `Write(~/**)` | `CLAUDE_CLI_MCP_ALLOW_BROAD_WRITE=1` |
+
+Still allowed: scoped rules such as `Bash(git log:*)`, `Bash(npm test)`, `Bash(python -m pytest:*)`, `Bash(bash scripts/build.sh)`, exact wrapper commands without wildcards (`Bash(sudo apt list)`), path-scoped writes like `Edit(src/**)`, and bare `Edit`/`Write` (Claude Code applies its own working-directory scoping to those). Read-only and MCP tool rules are not restricted. Note that some allowed rules still run project-defined code (e.g. `Bash(npm run *)` runs any script in `package.json`).
+
+The lift variables must be exactly `1`, and are read from the server's environment (e.g. the `env` block of your MCP client config), so only whoever configures the server can relax the policy — not the client model.
+
+## Sending messages to open windows
+
+`send_to_session` uses Claude Code's inter-session messaging (`SendMessage`). It runs one short helper `claude -p` session (haiku by default, `CLAUDE_CLI_MCP_SEND_MODEL`) with `dontAsk`, `--tools ListAgents SendMessage`, `--strict-mcp-config` and `--no-session-persistence` — about 4 seconds and roughly $0.005 API-equivalent per message. Claude Code adds a notice on the receiving side telling it to refuse privilege escalation. If two open windows share the same name, sending is refused.
+
+Delivery is verified by matching the body against the receiving window's transcript (`delivered`).
+
+The server does **not** write to Claude Code's peer sockets (`cc-socks/<pid>.sock`) directly: the receiver verifies the sending process and each session publishes its own auth key, so sending directly would mean impersonating a Claude Code session, and the format is private.
+
+### Choosing the receiving window
+
+By default (`CLAUDE_CLI_MCP_CONFIRM=auto`) a person confirms the receiving window, and the model cannot do it for them:
+
+1. If the client supports MCP elicitation forms, a dropdown appears in the chat.
+2. Otherwise the server shows a **desktop dialog** (zenity) listing open windows by name, app, folder and the last instruction typed in each, with the suggested window preselected. Session IDs are never shown to people — they are kept in a hidden column.
+3. If neither is possible, nothing is sent.
+
+The message is sent only when the user presses **Send**. Otherwise `outcome` says why: `declined_by_user` (don't resend), `no_response` (no answer within `CLAUDE_CLI_MCP_CONFIRM_TIMEOUT`, default 55 s — ask the user first) or `dialog_failed`.
+
+With `CLAUDE_CLI_MCP_CONFIRM=client-approval` no desktop dialog is shown. Instead, the tool description and the server instructions tell the client model to let the user pick the window through the client's own selection UI whenever the target is unclear (no window contacted yet, the user says "another window", several windows match, or the user wants to choose), and otherwise to send to the window it last contacted. The server then only checks that `target` and `target_label` refer to the same open window; it cannot verify that a picker was actually shown.
+
+Window descriptions (`target_label`) contain only things a person can recognize: window name · app · working folder · the most recent instruction typed in that window or message received from another session, plus "· working" / "· awaiting confirmation" when relevant. Matching only compares the stable leading part (name, app, folder), so a changed last instruction or status doesn't cause a refusal.
+
+### Getting replies
+
+The helper session exits after delivering, so a `SendMessage` reply from the receiving window would go nowhere. Instead:
+
+- A one-line note is appended to every message: reply in this window, not with SendMessage — the sender reads it from this window's transcript.
+- After delivery, `send_to_session` waits up to `wait_reply_seconds` (default 40, max 120) and collects what the receiving window wrote after the message, until the end of the turn (`system`/`turn_duration`) or until the user types something new in that window.
+- If it isn't finished in time: `reply_status=still_working` plus the partial answer; fetch the rest with `get_reply`.
+- If the receiving window stops on a permission prompt, its registry entry switches to `status: "waiting"`. `send_to_session` and `get_reply` then return `reply_status: "waiting_for_user"` with `waiting_for`, and tell the client to ask the user to approve or deny in that window (never to send the approval itself).
+- If the receiving window is busy, the result carries a `busy_note`: the message is handled after the current work, so the reply may be late.
+
+## Opening new windows
+
+`open_cli_window` launches the terminal with `bash -lic 'exec "$@"' … claude …`, so the environment matches a person opening a terminal and typing `claude` (PATH from `~/.bashrc`, e.g. node from fnm, which SessionStart hooks may need). The first instruction is passed as a positional argument, never spliced into a shell string. The working folder must be an existing folder inside the allowed roots (see [Security policy](#security-policy)).
+
+The session ID is fixed up front with `--session-id`, and the tool waits for the window to register before returning. The first instruction is recorded as typed input, so the reply is anchored on it. Opened windows and their first instructions are remembered in `~/.local/state/claude-cli-mcp/opened_windows.json` (latest 200), so `get_reply` on a window that hasn't been sent a message returns the answer to its first instruction.
+
+## Installation
+
+### Requirements
+
+| Requirement | Needed for | Notes |
+|---|---|---|
+| **Linux** | everything | Open-window detection, task liveness checks and host detection read `/proc`. macOS and Windows are not supported yet. |
+| **Claude Code CLI**, logged in | everything | `claude` must be on `PATH` (or at `~/.local/bin/claude`). Run `claude` once and log in; tasks use that login. |
+| **[uv](https://docs.astral.sh/uv/)** | running the server | Python ≥ 3.12 is fetched by uv if needed. |
+| **zenity** + a graphical session (Wayland or X11) | `send_to_session` with the default `CLAUDE_CLI_MCP_CONFIRM=auto` | Shows the desktop dialog for choosing the receiving window. Not needed with `client-approval`, or if your client supports elicitation forms. |
+| **notify-send** (libnotify) | optional: `desktop` completion notifications | Only if `CLAUDE_CLI_MCP_NOTIFY` includes `desktop`. |
+| **Ptyxis** or **GNOME Terminal** | `open_cli_window` | Other terminals are not supported yet. `bash` is used as the login shell for new windows. |
+
+The other tools (`run_task`, `get_task`, `list_cli_sessions`, `read_cli_session`, `cli_session_tools`, `self_check`, …) only need Linux, the Claude Code CLI and uv.
+
+### Get the server
+
+Run straight from GitHub with `uvx` (nothing to clone):
+
+```sh
+uvx --from git+https://github.com/ngenieer/claude-cli-mcp claude-cli-mcp
+```
+
+Or clone it and run from the checkout:
+
+```sh
+git clone https://github.com/ngenieer/claude-cli-mcp <path-to-repo>
+uv run --directory <path-to-repo> claude-cli-mcp
+```
+
+The server speaks MCP over stdio, so normally your MCP client starts it — see below. Started by hand, it just waits for input.
+
+### Register with Claude Desktop (Linux)
+
+Edit `~/.config/Claude/claude_desktop_config.json`:
 
 ```json
-"mcpServers": {
-  "claude-cli": {
-    "command": "/home/manny/.local/bin/uv",
-    "args": ["run", "--directory", "/home/manny/Projects/claude-cli-mcp", "server.py"]
+{
+  "mcpServers": {
+    "claude-cli": {
+      "command": "<path-to-uvx>",
+      "args": ["--from", "git+https://github.com/ngenieer/claude-cli-mcp", "claude-cli-mcp"],
+      "env": {
+        "CLAUDE_CLI_MCP_CWD": "<your-projects-folder>"
+      }
+    }
   }
 }
 ```
 
-의존성은 `mcp==1.30.0` 고정(`uv.lock`).
+Or, from a local checkout:
 
-## 형식이 깨졌을 때
+```json
+{
+  "mcpServers": {
+    "claude-cli": {
+      "command": "<path-to-uv>",
+      "args": ["run", "--directory", "<path-to-repo>", "claude-cli-mcp"]
+    }
+  }
+}
+```
 
-세션 기록(jsonl)·창 등록(`~/.claude/sessions/<pid>.json`)은 공개 규격이 아니라 Claude Code 업데이트로 바뀔 수 있다.
-코드를 스스로 고치지는 않고, **알아채고 · 조용히 틀리지 않고 · 대체 경로가 있으면 돌아간다.**
+Use absolute paths for `command` (find them with `which uv` / `which uvx`, e.g. `~/.local/bin/uv` written out in full): Desktop starts servers with a short `PATH`. Restart Claude Desktop afterwards. Server logs go to `~/.config/Claude/logs/mcp-server-claude-cli.log`.
 
-| 깨진 곳 | 감지 | 동작 |
+### Register with Claude Code
+
+```sh
+claude mcp add claude-cli -- uvx --from git+https://github.com/ngenieer/claude-cli-mcp claude-cli-mcp
+# or from a local checkout:
+claude mcp add claude-cli -- uv run --directory <path-to-repo> claude-cli-mcp
+```
+
+Add `--scope user` to make it available in every project, and `-e NAME=value` to set environment variables.
+
+### Environment variables
+
+| Variable | Default | Meaning |
 |---|---|---|
-| 세션 기록이 통째로 낯섦(user/assistant 기록 0, content 모양 80%↑ 낯섦) | `_transcript_check` → broken | `read_cli_session` 오류로 거부, 목록에 `format_warning` |
-| 세션 기록 일부 낯섦(못 읽는 줄 5%↑, content·timestamp 20%↑) | degraded | 결과에 `format_warning` 을 붙여 반환 |
-| 창 등록 형식(필수 `pid`·`sessionId`·`procStart`) | 대화형 claude 가 도는데 쓸 만한 등록 0 → broken | 공식 `ListAgents` 로 열린 창 조회(보조 세션, 30초 캐시), 제목이 유일하게 맞는 기록과 짝지음. 짝 못 지은 창은 `session_id` 없이 표시, 이름으로만 전송(도착 대조 불가) |
-| 메시지 전달 | 받는 창 기록과 본문 대조 | `delivered=false` |
+| `CLAUDE_CLI_MCP_CWD` | `~/Projects` | Default working directory for `run_task`, and the base folder `suggest_window_setup` scans for git repos. Must be inside the allowed roots. |
+| `CLAUDE_CLI_MCP_ALLOWED_ROOTS` | your home folder | Folders that `run_task` and `open_cli_window` may run in, separated by `:` (`os.pathsep`). Symlinks and `..` are resolved before checking. |
+| `CLAUDE_CLI_MCP_ALLOW_UNRESTRICTED_BASH` | unset | Set to `1` to allow `allowed_tools` rules that open an unrestricted shell (`Bash`, `Bash(*)`, `Bash(python:*)`, `Bash(sudo:*)`, …). |
+| `CLAUDE_CLI_MCP_ALLOW_BROAD_WRITE` | unset | Set to `1` to allow write rules over the whole filesystem or home (`Edit(//**)`, `Write(~/**)`, …). |
+| `CLAUDE_CLI_MCP_STATE` | `~/.local/state/claude-cli-mcp` | Where task results (`tasks/<id>/`) and `opened_windows.json` are stored. |
+| `CLAUDE_CLI_MCP_CONFIRM` | `auto` | How the receiving window for `send_to_session` is confirmed. `auto`: client elicitation form if supported, otherwise the desktop dialog. `native`: same as `auto`. `client-approval`: no desktop dialog; rely on the client's own selection UI (the server only checks that `target` and `target_label` match). Any other value: send only via an elicitation form, otherwise refuse. |
+| `CLAUDE_CLI_MCP_CONFIRM_TIMEOUT` | `55` | Seconds the desktop dialog waits before counting as `no_response`. Keep it below your client's tool-call timeout. |
+| `CLAUDE_CLI_MCP_SEND_MODEL` | `haiku` | Model for the short helper session that relays messages (and the `ListAgents` fallback). |
+| `CLAUDE_CLI_MCP_PROJECTS_DIR` | `~/.claude/projects` | Where Claude Code session transcripts are read from. |
+| `CLAUDE_CLI_MCP_REGISTRY_DIR` | `~/.claude/sessions` | Where Claude Code's running-window registry is read from. |
+| `CLAUDE_CLI_MCP_NOTIFY` | unset (off) | Completion-notification backends, comma-separated: `desktop`, `ntfy`, `telegram`, `webhook`. See [Completion notifications](#completion-notifications). |
+| `CLAUDE_CLI_MCP_NOTIFY_TIMEOUT` | `3600` | Seconds to watch one piece of work before giving up with a `still running` notice (10 s – 7 days). |
+| `CLAUDE_CLI_MCP_NOTIFY_MAX_WATCHES` | `20` | Maximum number of watches running at once (1–500). |
+| `CLAUDE_CLI_MCP_NOTIFY_INCLUDE_TEXT` | `1` | `0` = send only state, window name and duration — no instruction or answer text. |
+| `CLAUDE_CLI_MCP_NTFY_URL` | `https://ntfy.sh` | ntfy server. |
+| `CLAUDE_CLI_MCP_NTFY_TOPIC` | — | ntfy topic (required for `ntfy`). |
+| `CLAUDE_CLI_MCP_NTFY_TOKEN` | — | ntfy access token (optional). |
+| `CLAUDE_CLI_MCP_TELEGRAM_TOKEN` | — | Telegram bot token (required for `telegram`). |
+| `CLAUDE_CLI_MCP_TELEGRAM_CHAT_ID` | — | Chat to send to (required for `telegram`). |
+| `CLAUDE_CLI_MCP_WEBHOOK_URL` | — | Webhook URL (required for `webhook`). |
+| `CLAUDE_CLI_MCP_WEBHOOK_TOKEN` | — | Sent as `Authorization: Bearer <token>` (optional). |
+| `CLAUDE_CLI_MCP_NO_FALLBACK` | unset | If set, never use the `ListAgents` fallback when the registry format is broken (used by the tests). |
 
-서버가 뜰 때 `self_check` 를 한 번 돌려 로그에 남긴다(`startup_self_check`). `KNOWN_GOOD_CLI_VERSION` 은 형식을 마지막으로 실물 대조한 버전.
+Dependencies are pinned to `mcp==1.30.0` (`uv.lock`).
 
-회귀 시험(실제 ~/.claude 안 건드림, 보조 세션 안 띄움): `.venv/bin/python tests/test_format_guard.py`
+## License
 
-## 답장 받기 (12-10)
+Not decided yet. No license file is included for now.
 
-보조 세션(`claude -p`)은 전달 뒤 끝나므로 받는 창이 SendMessage 로 답하면 아무 데도 안 간다. 그래서:
-- 보내는 본문 끝에 안내 한 줄을 붙인다: "답은 SendMessage 로 보내지 말고 이 창에 적어라 — 보낸 쪽이 이 창 기록에서 읽는다."
-- `send_to_session` 은 전달 뒤 `wait_reply_seconds`(기본 40, 최대 120) 동안 받는 창 기록에서 그 메시지 뒤의 답을 모아 `reply` 로 돌려준다. 턴 끝 표시는 `system`/`turn_duration`(2.1.341 실측), 사용자가 그 창에 새 지시를 치면 거기서 끊는다.
-- 시간 안에 안 끝나면 `reply_status=still_working` + 지금까지의 답, 나머지는 `get_reply` 로.
+## Completion notifications
 
-## 창 설명의 최근 입력·작업 중 표시 (12-10)
+The server can push a short notice when work handed over through it finishes, so you don't have to keep the client open:
 
-- `list_cli_sessions` 의 `last_prompt`(사람이 친 것)와 창 설명(`target_label`)이 같은 함수·같은 범위(기록 끝 4MB)를 쓴다. 전엔 256KB/4MB 로 달라 도구 출력이 큰 창에서 `last_prompt` 가 null 이었다.
-- 다른 세션에서 받은 메시지를 `last_received`(본문·시각·보낸 이름, 전달 안내 문구 뺌)로 따로 준다. 창 설명엔 사람이 친 것과 받은 것 중 더 최근 것을 "마지막 지시 “…”" / "받은 메시지 “…”" 로 붙인다.
-- 창이 작업 중(`busy`)이면 설명 끝에 "· 작업 중", 그 창에 보내면 결과에 `busy_note`(작업이 끝난 뒤 처리되니 답이 늦을 수 있음 → `get_reply`).
-- 창 대조는 바뀌지 않는 앞부분(이름·앱·폴더)만 보므로 최근 입력·상태가 바뀌어도 거부되지 않는다.
+- `run_task` — when the task is done, failed or cancelled;
+- `send_to_session` — when the receiving window finishes answering that message;
+- `open_cli_window` — when the window finishes answering its first instruction.
 
-## 확인 대기 구분 (12-11 실측)
+Instructions you type yourself in a terminal are never watched. Each notice has the window name (for `run_task`: `run_task in <folder>`), the start of the instruction, the first line of the answer (or error) and how long it took. Notices are also sent when a window **stops for a permission prompt** (`needs your confirmation` — once each time it starts waiting), when the user **types a new instruction** before the answer finished (`was interrupted`), when the **window closes** first, and when the watch **times out** (`still running`).
 
-받는 창이 권한 확인을 띄우면 창 등록(`~/.claude/sessions/<pid>.json`)이 `status: "waiting"`, `waitingFor: "permission prompt"` 로 바뀐다(평소 `idle`, 작업 중 `busy`). 기록(jsonl)에는 승인 전까지 도구 요청조차 안 적혀 기록만으론 '작업 중' 과 구분이 안 된다. 그래서:
-- `send_to_session`·`get_reply` 는 답을 기다리다 그 창이 `waiting` 이면 바로 멈추고 `reply_status: "waiting_for_user"` + `waiting_for` 를 돌려준다(사용자에게 그 창에서 승인·거절하라고 알리라는 안내, 승인을 대신 보내지 말라는 안내 포함).
-- 창 설명 끝에 "· 확인 대기", 그런 창에 보내면 `busy_note`.
-- `open_cli_window` 도 창이 열린 뒤 첫 지시의 답을 `wait_reply_seconds`(기본 40, 최대 50) 동안 기다려 `reply` 로 준다. 첫 지시는 명령줄 인자로 들어가 '사람이 친 입력' 으로 기록되므로 peer 메시지가 아니라 그 입력을 기준으로 찾는다. 연 창과 첫 지시는 `~/.local/state/claude-cli-mcp/opened_windows.json`(최근 200개)에 남겨, 보낸 메시지가 없는 창에 `get_reply` 하면 첫 지시의 답을 준다.
-- 새 창은 `bash -lic 'exec "$@"' … claude …` 로 띄운다: 사람이 터미널을 열어 `claude` 를 친 것과 같은 환경(~/.bashrc 의 PATH — fnm 의 node 등)이 되게. 직접 띄우면 SessionStart 훅이 `node: not found` 로 실패했다(12-11). 첫 지시는 셸 문자열에 끼우지 않고 위치 인자로 넘긴다.
+The feature is off until `CLAUDE_CLI_MCP_NOTIFY` names at least one backend. Several can be combined, e.g. `CLAUDE_CLI_MCP_NOTIFY=desktop,ntfy`:
+
+| Backend | Settings | What is sent |
+|---|---|---|
+| `desktop` | — (needs `notify-send` and a graphical session) | A desktop notification; critical urgency for failures, confirmations and closed windows. |
+| `ntfy` | `CLAUDE_CLI_MCP_NTFY_TOPIC` (required), `CLAUDE_CLI_MCP_NTFY_URL` (default `https://ntfy.sh`), `CLAUDE_CLI_MCP_NTFY_TOKEN` (optional, sent as `Authorization: Bearer`) | A JSON publish (`topic`, `title`, `message`, `priority`, `tags`) to the server root. |
+| `telegram` | `CLAUDE_CLI_MCP_TELEGRAM_TOKEN`, `CLAUDE_CLI_MCP_TELEGRAM_CHAT_ID` | `sendMessage` from your bot to that chat. |
+| `webhook` | `CLAUDE_CLI_MCP_WEBHOOK_URL`, `CLAUDE_CLI_MCP_WEBHOOK_TOKEN` (optional, `Authorization: Bearer`) | A JSON POST: `event`, `state`, `source`, `id`, `window`, `elapsed_s`, `title`, `message`, and (unless text is off) `instruction`, `answer_first_line`. |
+
+A backend with missing settings is skipped (and logged as `notify_config`); one failing backend doesn't stop the others. Tokens, chat IDs, topics and URLs are never written to the log — only the backend name and an outcome such as `ok`, `http 200` or `error URLError`.
+
+Per call, pass `notify=false` to `run_task`, `send_to_session` or `open_cli_window` to skip the notice. When notifications are configured, those tools' results gain a `notify` key (`watching; will notify via …`, `off (notify=false)` or `not watching: … watches already active`); nothing else in the results changes, and with the feature off the results are exactly as before.
+
+**Privacy:** with text included, the instruction and the first line of the answer leave the machine through ntfy, Telegram or your webhook. On the public `ntfy.sh`, anyone who knows the topic name can read it — use a long random topic, an access token, or your own ntfy server, or set `CLAUDE_CLI_MCP_NOTIFY_INCLUDE_TEXT=0` to send only the state, window name and duration.
+
+**Limits:**
+
+- Watches live in the server process only. If the server stops or restarts (e.g. the client is closed), running watches end silently and no notice is sent for them; nothing is persisted or resumed.
+- Each watch gives up after `CLAUDE_CLI_MCP_NOTIFY_TIMEOUT` seconds (default 3600) with a `still running` notice.
+- At most `CLAUDE_CLI_MCP_NOTIFY_MAX_WATCHES` watches run at once (default 20); beyond that, new work is not watched (the result's `notify` key says so).
+- Completion is read from the window's transcript and window registry every 5 seconds, so notices can lag by a few seconds, and they depend on the same internal formats as the rest of the server.
+- A notice is sent even if the answer already came back within the tool call.
+
+## When the formats break
+
+Session transcripts (jsonl) and the window registry (`~/.claude/sessions/<pid>.json`) are not public specifications and can change with a Claude Code update.
+The server does not fix itself; it **notices, never fails silently, and uses a fallback where one exists.**
+
+| What breaks | Detection | Behavior |
+|---|---|---|
+| Transcript entirely unfamiliar (no user/assistant records, or 80%+ unfamiliar content shapes) | `_transcript_check` → broken | `read_cli_session` refuses with an error; listings get a `format_warning` |
+| Transcript partly unfamiliar (5%+ unreadable lines, 20%+ unfamiliar content or timestamps) | degraded | Results are returned with a `format_warning` |
+| Window registry format (required `pid`, `sessionId`, `procStart`) | interactive claude is running but there are 0 usable registrations → broken | Open windows are looked up through the official `ListAgents` (helper session, 30 s cache) and paired with a transcript whose title matches uniquely. Unpaired windows are shown without a `session_id` and can only be messaged by name (no delivery check). |
+| Message delivery | Body matched against the receiving window's transcript | `delivered=false` |
+
+On startup the server runs `self_check` once and logs it (`startup_self_check`). `KNOWN_GOOD_CLI_VERSION` is the Claude Code version the formats were last verified against.
+
+## Tests
+
+Neither test touches the real `~/.claude` or starts Claude Code:
+
+```sh
+.venv/bin/python tests/test_format_guard.py   # transcript/registry format detection
+.venv/bin/python tests/test_policy.py         # working-folder roots and allowed_tools policy
+.venv/bin/python tests/test_notify.py         # completion notifications (no network: HTTP and notify-send are stubbed)
+```
