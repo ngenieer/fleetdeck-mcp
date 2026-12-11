@@ -1431,7 +1431,8 @@
      "issues": [],
      "registry_files": 1,
      "valid": 1,
-     "interactive_claude_procs": "<volatile>"
+     "interactive_claude_procs": "<volatile>",
+     "unregistered_claude_procs": "<volatile>"
     },
     "transcripts": {
      "status": "ok",

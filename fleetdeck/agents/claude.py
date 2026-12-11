@@ -369,10 +369,28 @@ def _host_app(pid: int) -> str | None:
         return None
 
 
+_PROC = Path("/proc")  # replaced in tests by a fake /proc tree
+_CLAUDE_EXE = re.compile(r"^(claude|\d+\.\d+\.\d+)$")  # native install: …/claude or …/versions/<x.y.z>
+_CLAUDE_RUNTIMES = {"node", "nodejs", "bun"}  # npm / bun installs run Claude Code on a JS runtime
+
+
+def _is_claude_exe(d: Path) -> bool:
+    """Whether the process's executable is Claude Code itself (native binary, or the JS runtime of an npm/bun install).
+    A script run by another interpreter (python, sh, …) is not, even if it is named claude — a shebang script's process
+    name is the script's file name (12-11: 25 leftover test fakes named claude were counted as Claude Code windows)."""
+    try:
+        name = Path(os.readlink(d / "exe")).name
+    except OSError:
+        return False  # gone, or another user's process
+    name = name.removesuffix(" (deleted)")  # the binary was replaced by an update while running
+    return bool(_CLAUDE_EXE.match(name)) or name in _CLAUDE_RUNTIMES
+
+
 def _interactive_claude_pids() -> list[int]:
-    """Interactive claude processes running now (excluding -p/--print and mcp serve)."""
+    """Interactive Claude Code processes running now (excluding -p/--print, mcp serve, and scripts that are only
+    named claude)."""
     pids = []
-    for d in Path("/proc").iterdir():
+    for d in _PROC.iterdir():
         if not d.name.isdigit():
             continue
         try:
@@ -383,8 +401,51 @@ def _interactive_claude_pids() -> list[int]:
             continue
         if any(a in (b"-p", b"--print") for a in argv) or argv[1:3] == [b"mcp", b"serve"]:
             continue
+        if not _is_claude_exe(d):
+            continue
         pids.append(int(d.name))
     return pids
+
+
+_UNREGISTERED_NOTE = {
+    "desktop_internal": "a Claude Desktop Code-tab session; these normally register — it may still be starting",
+    "sdk": "driven over stream-json by an app or IDE; such sessions may not register as a window",
+    "interactive": "a Claude Code window with no registration: still starting, started by a version without the "
+                   "registry, or its registration file was removed",
+}
+
+
+def _unregistered_claude_procs(live: list[int]) -> list[dict]:
+    """Interactive Claude Code processes with no live registry entry: pid, start time, working folder, host app and a
+    kind (desktop_internal / sdk / interactive). Only flag names are looked at — never argument values."""
+    registered = {v.get("pid") for v in _open_sessions_registry().values()}
+    try:
+        btime = next(int(ln.split()[1]) for ln in (_PROC / "stat").read_text().splitlines() if ln.startswith("btime "))
+    except (OSError, StopIteration, ValueError):
+        btime = None
+    hz = os.sysconf("SC_CLK_TCK")
+    home = str(Path.home())
+    out = []
+    for pid in sorted(set(live) - registered):
+        d = _PROC / str(pid)
+        try:
+            ticks = int((d / "stat").read_text().rsplit(")", 1)[1].split()[19])
+            flags = {a.split(b"=", 1)[0] for a in (d / "cmdline").read_bytes().split(b"\0")[1:] if a.startswith(b"--")}
+        except (OSError, IndexError, ValueError):
+            continue  # ended meanwhile
+        try:
+            cwd = os.readlink(d / "cwd")
+        except OSError:
+            cwd = None
+        host = _host_app(pid)
+        kind = ("desktop_internal" if host == "Claude Desktop"
+                else "sdk" if flags & {b"--input-format", b"--output-format", b"--sdk-url"} else "interactive")
+        out.append({"pid": pid,
+                    "started_at": (datetime.fromtimestamp(btime + ticks / hz).isoformat(timespec="seconds")
+                                   if btime is not None else None),
+                    "cwd": cwd.replace(home, "~", 1) if cwd else None, "host": host, "kind": kind,
+                    "note": _UNREGISTERED_NOTE[kind]})
+    return out
 
 
 _REQUIRED_REG = ("pid", "sessionId", "procStart")
@@ -418,7 +479,8 @@ def _registry_health() -> dict:
     else:
         status = "degraded" if issues else "ok"
     return {"status": status, "issues": issues, "registry_files": len(files),
-            "valid": valid, "interactive_claude_procs": len(live)}
+            "valid": valid, "interactive_claude_procs": len(live),
+            "unregistered_claude_procs": _unregistered_claude_procs(live)}
 
 
 _FALLBACK_CACHE: dict = {"at": 0.0, "opened": {}, "unmatched": []}
