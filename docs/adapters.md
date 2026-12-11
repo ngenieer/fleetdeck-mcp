@@ -1,7 +1,7 @@
 # Agent adapters — design
 
-Status: **accepted for step 1** (owner decisions of 2026-12-11 are recorded in §0; step 1 — package split with no
-behavior change — is in progress on `adapter-phase1`). Written 2026-12-11 against Claude Code 2.1.345, Codex CLI 0.141.0,
+Status: **step 1 done** (ba1d3a2, merged to main) — the package split with no behavior change. Owner decisions of
+2026-12-11 are recorded in §0; what comes next is tracked in [ROADMAP.md](../ROADMAP.md). Written 2026-12-11 against Claude Code 2.1.345, Codex CLI 0.141.0,
 Gemini CLI 0.41.2. Line numbers in §3 refer to `fleetdeck_mcp.py` at commit `d9de6ec` (3,099 lines, single module,
 14 MCP tools) — the last single-module version.
 
@@ -286,7 +286,7 @@ socket the user didn't configure.
 
 Each step keeps all tool names, arguments and result keys, and the full test suite (plus live tests) green.
 
-1. **Package layout, no behavior change** (in progress). `fleetdeck_mcp.py` → package `fleetdeck/` with `tools.py`,
+1. **Package layout, no behavior change** — **done** (ba1d3a2, merged). `fleetdeck_mcp.py` → package `fleetdeck/` with `tools.py`,
    `policy.py`, `notify.py`, `terminals.py`, `agents/claude.py`, `state.py`. `fleetdeck_mcp.py` stays as a thin module
    re-exporting `main` (the `fleetdeck-mcp` script and the `server.py` shim keep working). No Protocol or dataclasses
    yet — pure moves, reviewed as moves. Rules for the split:

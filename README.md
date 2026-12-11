@@ -7,6 +7,8 @@ Under the hood it runs `claude -p <prompt> --output-format json` (it uses your C
 
 It can also read Claude Code session transcripts, send messages to Claude Code windows that are already open, and open new visible Claude Code windows.
 
+What's planned, undecided or put off: [ROADMAP.md](ROADMAP.md).
+
 > **Unofficial.** This is an independent community tool, not made, endorsed or supported by Anthropic. It relies on Claude Code's **private, undocumented internals** — session files, the transcript format and the inbox socket message format — so a Claude Code update can break it at any time.
 > "Claude" and "Claude Code" are trademarks of Anthropic, PBC.
 
