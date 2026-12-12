@@ -67,11 +67,30 @@ The later steps (abstract permission levels, session → agent routing, conforma
 | Item | Status | Background |
 |---|---|---|
 | macOS support (`/proc` is used for open-window detection, task liveness and host detection) | deferred | [README: Requirements](README.md#requirements) |
-| HTTP transport (authentication required) | deferred | non-goal of [docs/adapters.md](docs/adapters.md) |
+| HTTP transport (authentication required) | deferred | non-goal of [docs/adapters.md](docs/adapters.md); the use case and its risk are in [§8](#8-relation-to-claudes-new-projects-beta) |
 | tmux input as a delivery fallback for agents without a message channel — only for windows fleetdeck launched, off by default | deferred | [docs/adapters.md §0 (D2)](docs/adapters.md#0-decisions-owner-2026-12-11), [§6](docs/adapters.md#6-tmux-input-for-agents-without-a-delivery-channel) |
 | Rename the state folder `~/.local/state/claude-cli-mcp` to `~/.local/state/fleetdeck`, moving existing task results and opened-window records | deferred | [README: Environment variables](README.md#environment-variables) (`FLEETDECK_STATE`) |
 
-## 8. Done (12-11, 12-12)
+## 8. Relation to Claude's new Projects (beta)
+
+Checked 12-12. Where each kind of Claude conversation runs, and whether it can reach fleetdeck:
+
+- **Classic project chat** — runs in the cloud, but calls fleetdeck directly through the Claude Desktop app's
+  connection to the local MCP server.
+- **New-project Remote Control thread** (runs on the local machine) — a local Claude Code session, so fleetdeck works
+  there (confirmed by the owner).
+- **New-project cloud thread** — runs on a cloud VM (hostname `vm`). Adding a local folder in the thread settings does
+  not change that; it still runs in the cloud. It can't call fleetdeck, and since it leaves no session record and no
+  inbox socket on the local machine, it doesn't appear in `list_cli_sessions`/`deck_status` and can't be a
+  `send_to_session` target (tested).
+
+| Item | Status | Background |
+|---|---|---|
+| Reach a cloud thread through a local Remote Control thread used as a relay: the cloud thread hands the work over, the Remote Control thread calls fleetdeck | todo | works today with no extra exposure; nothing to build, only to document as the recommended path |
+| Run fleetdeck as an HTTP MCP server, expose it through a tunnel and register it as a claude.ai custom connector, so cloud threads call it without the Desktop app. **High risk:** it effectively opens a public command-execution entry point to this machine, so it needs strong authentication and a narrower tool set. It also needs an always-on process and tunnel, and opening new windows still needs a graphical session | decision needed | depends on "HTTP transport" in [§7](#7-optional); today the server is stdio only (`mcp.run()` in `main`, [fleetdeck/tools.py](fleetdeck/tools.py)) |
+| Test again if new Projects gets an option to run a thread locally | todo | the cloud-thread findings above |
+
+## 9. Done (12-11, 12-12)
 
 - English translation of the code, docs and tool descriptions
 - Install entry point (`fleetdeck-mcp`), MIT license

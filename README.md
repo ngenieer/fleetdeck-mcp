@@ -12,11 +12,13 @@ What's planned, undecided or put off: [ROADMAP.md](ROADMAP.md).
 > **Unofficial.** This is an independent community tool, not made, endorsed or supported by Anthropic. It relies on Claude Code's **private, undocumented internals** — session files, the transcript format and the inbox socket message format — so a Claude Code update can break it at any time.
 > "Claude" and "Claude Code" are trademarks of Anthropic, PBC.
 
-**What it is.** fleetdeck is not a hub where agents talk among themselves. It lets *one* conversation outside Claude Code — a regular chat in Claude Desktop, or any other MCP client — direct several local Claude Code sessions. Nothing is installed in the receiving sessions: messages go through the session-to-session inbox socket that Claude Code already has built in.
+**What it is.** You talk the work through with one AI; Claude Code receives a refined instruction, not your first draft. fleetdeck is not a hub where agents talk among themselves. It lets *one* conversation outside Claude Code — a regular chat in Claude Desktop, or any other MCP client — direct several local Claude Code sessions. Nothing is installed in the receiving sessions: messages go through the session-to-session inbox socket that Claude Code already has built in.
 
 ### How this differs from the Code tab and Remote Control
 
 The Claude app's Code tab and Remote Control let you step *into* one Claude Code session and drive it directly, from your phone or the web. fleetdeck works from the other side: from a single conversation it looks across your local sessions, hands out work and collects the results. The two work well together — e.g. open a window with fleetdeck using `remote_control=true`, then follow that window on your phone.
+
+Cloud threads in Claude's new Projects (beta) run on a cloud VM, not on your machine, so they can't call fleetdeck and don't show up as sessions it can see or message; a project's Remote Control thread, which runs locally, can (details in [ROADMAP.md §8](ROADMAP.md#8-relation-to-claudes-new-projects-beta)).
 
 | | Code tab / Remote Control (official) | fleetdeck |
 |---|---|---|
