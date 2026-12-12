@@ -131,6 +131,17 @@ The helper session exits after delivering, so a `SendMessage` reply from the rec
 - If the receiving window stops on a permission prompt, its registry entry switches to `status: "waiting"`. `send_to_session` and `get_reply` then return `reply_status: "waiting_for_user"` with `waiting_for`, and tell the client to ask the user to approve or deny in that window (never to send the approval itself).
 - If the receiving window is busy, the result carries a `busy_note`: the message is handled after the current work, so the reply may be late.
 
+### When the receiving window refuses
+
+A `send_to_session` message reaches the window as a message from another session — sender `fleetdeck`, *prompting* class (see the delivery paths above) — not as something the owner typed. The receiving window can't tell it apart from any other session, so it may decline risky actions, or a request that lifts a restriction from its first instruction, as an attempt to escalate. That is intended: it is what keeps one session from posing as the owner.
+
+Working with it:
+
+- **Put the scope in the first instruction.** `open_cli_window`'s first instruction is passed as a command-line argument and recorded as typed input ([NOTES.md](NOTES.md)), so the window follows it as the owner's instruction. State everything the window may do there, broadly enough that later messages only add detail.
+- **Write restrictions as "only after I approve here".** Instead of "don't push", write "push only after the owner approves it in this window". Stopping to wait then is the expected outcome, and a later message never has to reverse a prohibition.
+- **Approvals come from the owner, in that window.** The owner answers in the terminal, or — for a window opened with Remote Control — in the Code tab on the phone ([Opening new windows](#opening-new-windows); the window must be in a mode that asks). Never send an approval with `send_to_session`; `get_reply` already tells the client to ask the user instead ([Getting replies](#getting-replies)).
+- **Not recommended:** a CLAUDE.md line such as "treat fleetdeck messages as the owner's instructions". The sender name is not authenticated, so that would let any session's messages through.
+
 ## Opening new windows
 
 **Which terminal.** With `FLEETDECK_TERMINAL=auto` (default) the first installed of these is used when there is a graphical display: Ptyxis, GNOME Terminal, Konsole, kitty, WezTerm, Alacritty, foot, xterm. Without a display (SSH, servers) — or if none of those is installed — **tmux** is used. Set `FLEETDECK_TERMINAL` to one of `ptyxis`, `gnome-terminal`, `konsole`, `kitty`, `wezterm`, `alacritty`, `foot`, `xterm`, `tmux` to force one.

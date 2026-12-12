@@ -52,6 +52,7 @@ The later steps (abstract permission levels, session → agent routing, conforma
 | Confirmation dialogs without zenity: `kdialog` (KDE) or `yad` as alternatives | todo | [README: Choosing the receiving window](README.md#choosing-the-receiving-window) |
 | Option to limit which sessions can be read (`read_cli_session`, `list_cli_sessions`, …) to sessions whose folder is inside the allowed roots | todo | [README: Security policy](README.md#security-policy) |
 | Option to turn off or redact prompts in the server log (tool calls are logged with their raw arguments) | todo | `_LoggedFastMCP` in [fleetdeck/tools.py](fleetdeck/tools.py) |
+| `deck_status`: for windows in `waiting_for_user` / `waiting_for_approval`, also return a hint to approve in that window directly, with where to find it (tab, or Remote Control name). The server still never sends an approval itself | todo | [README: When the receiving window refuses](README.md#when-the-receiving-window-refuses), [docs/adapters.md §6 rule 7](docs/adapters.md#6-tmux-input-for-agents-without-a-delivery-channel) |
 | Document what `run_task(resume_session_id=…)` can reach: any session on the machine, not only ones inside the allowed roots | todo | [README: How it behaves](README.md#how-it-behaves) |
 
 ## 6. Release
