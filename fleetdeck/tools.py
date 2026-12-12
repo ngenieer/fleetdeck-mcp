@@ -816,8 +816,8 @@ def open_cli_window(
       can't use it, the window still opens, just without Remote Control.
     - Result: session_id and target_label (pass as-is to send_to_session), opened (whether the window registration was confirmed), reply,
       remote_control (whether it was requested). When it opened as a tab, tab_note says where it is (an existing window's new
-      tab, earlier sessions in the other tabs, sometimes an estimated tab number) — pass that on to the user, because the
-      terminal may not come to the front by itself."""
+      tab, earlier sessions in the other tabs, how to switch tabs, an estimated tab number only when the
+      tabs could be counted reliably) — pass that on to the user, because the terminal may not come to the front by itself."""
     if not prompt or not prompt.strip():
         raise ValueError("prompt is empty")
     if len(prompt) > 4000:
@@ -875,8 +875,9 @@ def open_cli_window(
             raise ValueError(f"tmux couldn't open the window: {(r.stderr or r.stdout).strip()[:300]}")
         tmux_target = (r.stdout or "").strip().splitlines()[-1] if (r.stdout or "").strip() else None
     else:
-        subprocess.Popen(run_argv, cwd=str(wd), env=env, stdin=subprocess.DEVNULL,
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        proc = subprocess.Popen(run_argv, cwd=str(wd), env=env, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        terminals._reap_in_background(proc)  # e.g. `ptyxis --tab` exits at once; don't leave it a zombie
     # no prompt in the log: the first instruction is replaced in the logged argv
     state._log("open_window", sid=sid, at=time.strftime("%Y-%m-%dT%H:%M:%S%z"), cwd=str(wd), name=nm, mode=permission_mode,
                adapter=adapter, as_tab=as_tab, terminal_was_running=was_running, launch=launch, layout=layout,

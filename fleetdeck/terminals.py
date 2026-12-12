@@ -190,11 +190,40 @@ def _activate_service(name: str, env: dict) -> bool:
     return r.returncode == 0
 
 
+def _ptys_held(pid: int | str, proc_root: str = "/proc") -> int | None:
+    """How many pseudo-terminal masters (/dev/ptmx, /dev/pts/ptmx) process `pid` holds open, or None if its file
+    descriptors can't be read. A terminal holds one per tab, whether or not the tab's program still runs."""
+    try:
+        fds = os.listdir(f"{proc_root}/{pid}/fd")
+    except OSError:
+        return None
+    n = 0
+    for fd in fds:
+        try:
+            if os.readlink(f"{proc_root}/{pid}/fd/{fd}") in ("/dev/ptmx", "/dev/pts/ptmx"):
+                n += 1
+        except OSError:
+            continue
+    return n
+
+
+def _parent_pid(pid: int | str, proc_root: str = "/proc") -> str | None:
+    try:
+        stat = Path(f"{proc_root}/{pid}/stat").read_text()
+    except OSError:
+        return None
+    fields = stat.rsplit(")", 1)[-1].split()  # after "(comm)", which may contain spaces
+    return fields[1] if len(fields) > 1 else None
+
+
 def _ptyxis_layout(env: dict) -> dict:
     """Best effort, read-only: how many Ptyxis windows and tabs exist right now, and where new tabs go.
-    → {"windows": int|None, "tabs": int|None, "new_tab_position": str|None}. Tabs are counted as the live child
-    processes of Ptyxis's terminal agent, so a tab is only counted while its program runs."""
-    out: dict = {"windows": None, "tabs": None, "new_tab_position": None}
+    → {"windows", "agents", "tabs", "tab_ptys", "new_tab_position"}; any of them None when it couldn't be read.
+    Tabs are counted two ways that must agree before a tab number is given (_ptyxis_tab_number): the child processes
+    of Ptyxis's terminal agent ("tabs"; a tab whose program ended isn't seen) and the pseudo-terminals held by the
+    Ptyxis process that owns the agent ("tab_ptys"; one per open tab). Systemd's ptyxis-spawn-*.scope units are not
+    used: a scope outlives its tab while anything started in it (e.g. an ssh-agent) keeps running (seen 12-12)."""
+    out: dict = {"windows": None, "agents": None, "tabs": None, "tab_ptys": None, "new_tab_position": None}
     try:
         r = subprocess.run(["gdbus", "introspect", "--session", "--dest", "org.gnome.Ptyxis",
                             "--object-path", "/org/gnome/Ptyxis/window"], env=env, capture_output=True, text=True, timeout=5)
@@ -202,9 +231,13 @@ def _ptyxis_layout(env: dict) -> dict:
             out["windows"] = len(re.findall(r"^\s+node \S+ \{", r.stdout, re.M))
         agents = subprocess.run(["pgrep", "-x", "-u", str(os.getuid()), "ptyxis-agent"], capture_output=True,
                                 text=True, timeout=5).stdout.split()
+        out["agents"] = len(agents)
         if len(agents) == 1:
             kids = subprocess.run(["pgrep", "-P", agents[0]], capture_output=True, text=True, timeout=5).stdout.split()
             out["tabs"] = len(kids)
+            owner = _parent_pid(agents[0])
+            if owner:
+                out["tab_ptys"] = _ptys_held(owner)
         r = subprocess.run(["gsettings", "get", "org.gnome.Ptyxis", "new-tab-position"], env=env,
                            capture_output=True, text=True, timeout=5)
         if r.returncode == 0:
@@ -214,31 +247,57 @@ def _ptyxis_layout(env: dict) -> dict:
     return out
 
 
+def _ptyxis_tab_number(layout: dict | None) -> int | None:
+    """The new tab's number, only when it is certain enough: one Ptyxis window, new tabs placed last, one terminal
+    agent, and the agent's child processes agree with the pseudo-terminals Ptyxis holds (so no tab is uncounted,
+    e.g. one kept open after its program ended, or one in another Ptyxis). Otherwise None — then no number is shown.
+    A tab the user dragged elsewhere still makes it wrong, so it is shown as an estimate."""
+    if not layout or layout.get("windows") != 1 or layout.get("new_tab_position") != "last":
+        return None
+    tabs, ptys = layout.get("tabs"), layout.get("tab_ptys")
+    if layout.get("agents") != 1 or tabs is None or ptys is None or tabs != ptys:
+        return None
+    return tabs + 1  # tabs counted before this one was added
+
+
 _TERMINAL_LABEL = {"ptyxis": "Ptyxis", "gnome-terminal": "GNOME Terminal", "konsole": "Konsole", "wezterm": "WezTerm",
                    "tmux": "tmux"}
 
+# Ctrl+PageUp/PageDown is not listed for Ptyxis: inside a Claude Code tab, Claude Code takes those keys itself.
+_TAB_KEYS = {"ptyxis": "Switch tabs with Alt+1…9 (Alt+0 = tab 10), or Ctrl+Shift+O to see all tabs and pick one "
+                       "(Ctrl+PageUp/PageDown don't work while a Claude Code tab has focus — it uses those keys).",
+             "gnome-terminal": "Switch tabs with Alt+1…9, or by clicking the tab bar (Ctrl+PageUp/PageDown don't work "
+                               "while a Claude Code tab has focus — it uses those keys)."}
+
 
 def _tab_note(adapter: str, layout: dict | None, short: bool = False) -> str:
-    """Where a session opened as a tab can be found. A tab number is given only for Ptyxis with exactly one window
-    and new tabs placed last, and is marked as an estimate. short=True: one sentence, for notifications."""
+    """Where a session opened as a tab can be found. A tab number is given only when _ptyxis_tab_number is sure
+    enough, and is marked as an estimate. short=True: one sentence, for notifications."""
     if adapter == "tmux":
         if short:
             return "Opened as a new window of the running tmux session."
         return ("Opened as a new window of the running tmux session; earlier sessions are in its other windows "
                 "(Ctrl-b n / Ctrl-b p, or Ctrl-b w for a list).")
     label = _TERMINAL_LABEL.get(adapter, adapter)
-    n = None
-    if adapter == "ptyxis" and layout and layout.get("windows") == 1 and layout.get("new_tab_position") == "last" \
-            and layout.get("tabs") is not None:
-        n = layout["tabs"] + 1  # tabs counted before this one was added
+    n = _ptyxis_tab_number(layout) if adapter == "ptyxis" else None
     where = (f"tab {n} (estimated{', Alt+' + str(n % 10) if n <= 10 else ''})" if n else "a new tab")
     if short:
-        return f"Opened as {where} of the existing {label} window; earlier sessions are in the other tabs."
-    keys = (" Switch with Ctrl+PageUp/PageDown or Alt+1…9; Ctrl+Shift+O shows all tabs." if adapter == "ptyxis"
-            else " Switch with Ctrl+PageUp/PageDown.")
-    return (f"Opened as {where} of the existing {label} window; earlier sessions are in the other tabs.{keys} "
+        hint = " (Alt+number or Ctrl+Shift+O to switch)" if adapter == "ptyxis" and not n else ""
+        return f"Opened as {where} of the existing {label} window{hint}; earlier sessions are in the other tabs."
+    keys = _TAB_KEYS.get(adapter, "Switch with the tab bar or the terminal's tab shortcuts.")
+    return (f"Opened as {where} of the existing {label} window; earlier sessions are in the other tabs. {keys} "
             "If the terminal wasn't in front, the desktop may not raise it (it can show a \"ready\" notice instead): "
             "click that notice or the terminal in the dock.")
+
+
+def _reap_in_background(proc) -> None:
+    """Wait for a launched process in a daemon thread so it doesn't stay a zombie after it exits (e.g. the
+    `ptyxis --tab` client, which hands the tab to the running service and exits at once; seen 12-12). Never blocks
+    the caller; a terminal that runs as long as its window just keeps one idle thread until it closes."""
+    if not hasattr(proc, "wait"):
+        return
+    import threading
+    threading.Thread(target=proc.wait, name=f"fleetdeck-reap-{getattr(proc, 'pid', '?')}", daemon=True).start()
 
 
 def _custom_terminal_argv(template: str, wd: str, title: str, cmd: list[str]) -> list[str]:

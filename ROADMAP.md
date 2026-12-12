@@ -16,6 +16,7 @@ Status:
 | Item | Status | Background |
 |---|---|---|
 | Reword the stale-code note in `self_check.server_code`: it still says "server.py changed on disk", but the fingerprint now covers every file of the `fleetdeck` package plus `fleetdeck_mcp.py` | todo | `_code_freshness` in [fleetdeck/state.py](fleetdeck/state.py); the snapshot normalizes this block, so [tests/snapshots/tools.json](tests/snapshots/tools.json) doesn't change |
+| Reap finished `run_task` processes even if nobody asks for their status: today a finished task stays a zombie of the server until `get_task`/`list_tasks`/`deck_status` polls it (`_procs` in [fleetdeck/agents/claude.py](fleetdeck/agents/claude.py)); the terminal launch path is already reaped | todo | found while fixing the launcher zombie (12-12) |
 | Remove (or make meaningful) the `_window_state` monkeypatch in [tests/test_fresh_window.py](tests/test_fresh_window.py): the code path under test never calls it (already so before the package split) | todo | found by the patch-poisoning check during step 1 |
 
 ## 2. Adapter phase 2
@@ -40,6 +41,7 @@ The later steps (abstract permission levels, session → agent routing, conforma
 | Item | Status | Background |
 |---|---|---|
 | Socket delivery to a receiver in `bypassPermissions` mode: measure whether it holds the message (currently from the docs only). Needs the owner to decide whether a disposable session may accept the bypass dialog for this | decision needed | [NOTES.md, 12-11 receivers that refuse or hold messages](NOTES.md#12-11--receivers-that-refuse-or-hold-messages-tested-on-disposable-sessions) |
+| Ptyxis tab number with tabs the user opened by hand (bash) next to fleetdeck's: check on a real desktop that the counts agree and the number is right, or that it is left out. On 12-12 the old count (agent children only) said 1 while 3 bash tabs were reported open; why the agent didn't show them wasn't found | todo | [README: Finding a tab](README.md#opening-new-windows) |
 | Open windows for real with Konsole, kitty, WezTerm, Alacritty, foot and xterm (argv is unit-tested; only Ptyxis has been used for real) | todo | [README: Opening new windows](README.md#opening-new-windows) |
 | tmux on a machine with no display (SSH/headless): open, message, close | todo | [README: Opening new windows](README.md#opening-new-windows) |
 
@@ -69,7 +71,7 @@ The later steps (abstract permission levels, session → agent routing, conforma
 | tmux input as a delivery fallback for agents without a message channel — only for windows fleetdeck launched, off by default | deferred | [docs/adapters.md §0 (D2)](docs/adapters.md#0-decisions-owner-2026-12-11), [§6](docs/adapters.md#6-tmux-input-for-agents-without-a-delivery-channel) |
 | Rename the state folder `~/.local/state/claude-cli-mcp` to `~/.local/state/fleetdeck`, moving existing task results and opened-window records | deferred | [README: Environment variables](README.md#environment-variables) (`FLEETDECK_STATE`) |
 
-## 8. Done (12-11)
+## 8. Done (12-11, 12-12)
 
 - English translation of the code, docs and tool descriptions
 - Install entry point (`fleetdeck-mcp`), MIT license
@@ -84,3 +86,5 @@ The later steps (abstract permission levels, session → agent routing, conforma
 - `self_check`: effective settings with their source (`config`); only Claude Code's own executable counted, unregistered processes listed
 - Adapter step 1: package split with no behavior change (snapshot test of all 14 tools)
 - Snapshot-test process and temp-folder leaks fixed, with a leak check
+- (12-12) Terminal launch: session environment, own scope, Ptyxis D-Bus activation, tab hint
+- (12-12) Tab hint: number only when the agent's children and Ptyxis's pseudo-terminals agree; Alt+number / Ctrl+Shift+O instead of Ctrl+PageUp/PageDown; the launcher process is reaped (no zombie)

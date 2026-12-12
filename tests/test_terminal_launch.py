@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 import pytest
@@ -68,18 +69,94 @@ def test_scope_argv(monkeypatch):
 
 
 # --- where the tab is ------------------------------------------------------------------------------------------------
+ONE = {"windows": 1, "agents": 1, "tabs": 2, "tab_ptys": 2, "new_tab_position": "last"}
+
+
 def test_tab_note():
-    one = {"windows": 1, "tabs": 2, "new_tab_position": "last"}
-    n = terminals._tab_note("ptyxis", one)
-    assert "tab 3 (estimated, Alt+3)" in n and "earlier sessions are in the other tabs" in n and "Ctrl+Shift+O" in n
-    assert terminals._tab_note("ptyxis", one, short=True) == \
+    n = terminals._tab_note("ptyxis", ONE)
+    assert "tab 3 (estimated, Alt+3)" in n and "earlier sessions are in the other tabs" in n
+    assert "Alt+1…9" in n and "Ctrl+Shift+O" in n
+    assert "Switch with Ctrl+PageUp" not in n and "don't work while a Claude Code tab has focus" in n, \
+        "Claude Code takes Ctrl+PageUp/PageDown, so they aren't offered as the way to switch"
+    assert terminals._tab_note("ptyxis", ONE, short=True) == \
         "Opened as tab 3 (estimated, Alt+3) of the existing Ptyxis window; earlier sessions are in the other tabs."
-    assert "tab 10 (estimated, Alt+0)" in terminals._tab_note("ptyxis", {**one, "tabs": 9})
-    assert "tab 12 (estimated)" in terminals._tab_note("ptyxis", {**one, "tabs": 11})
-    for layout in ({**one, "windows": 2}, {**one, "new_tab_position": "next"}, {**one, "tabs": None}, None):
-        assert "Opened as a new tab of the existing Ptyxis window" in terminals._tab_note("ptyxis", layout), layout
+    assert "tab 10 (estimated, Alt+0)" in terminals._tab_note("ptyxis", {**ONE, "tabs": 9, "tab_ptys": 9})
+    assert "tab 12 (estimated)" in terminals._tab_note("ptyxis", {**ONE, "tabs": 11, "tab_ptys": 11})
+    for layout in ({**ONE, "windows": 2}, {**ONE, "tab_ptys": 5}, None):
+        n = terminals._tab_note("ptyxis", layout)
+        assert "Opened as a new tab of the existing Ptyxis window" in n and "estimated" not in n, layout
+        assert "Alt+1…9" in n and "Ctrl+Shift+O" in n, "without a number, the keys to find it are still given"
+        short = terminals._tab_note("ptyxis", layout, short=True)
+        assert "Alt+number or Ctrl+Shift+O" in short and "tab " not in short.split("existing")[0].replace("new tab", ""), short
     assert "GNOME Terminal" in terminals._tab_note("gnome-terminal", None)
+    assert "estimated" not in terminals._tab_note("gnome-terminal", ONE), "numbers are only worked out for Ptyxis"
     assert "tmux" in terminals._tab_note("tmux", None) and "Ctrl-b" not in terminals._tab_note("tmux", None, short=True)
+
+
+def test_tab_number_only_when_the_counts_agree():
+    assert terminals._ptyxis_tab_number(ONE) == 3
+    # the 12-12 case: tabs Ptyxis holds that the agent's children don't show → no number rather than a wrong one
+    for bad in ({**ONE, "tab_ptys": 5}, {**ONE, "tab_ptys": None}, {**ONE, "tabs": None}, {**ONE, "agents": 2},
+                {**ONE, "agents": None}, {**ONE, "windows": 2}, {**ONE, "windows": None},
+                {**ONE, "new_tab_position": "next"}, {}, None):
+        assert terminals._ptyxis_tab_number(bad) is None, bad
+
+
+def test_ptys_held_and_parent_pid():
+    root = Path(tempfile.mkdtemp(prefix="ccm-proc-", dir=TMP))
+    fd = root / "42" / "fd"
+    fd.mkdir(parents=True)
+    for i, target in enumerate(["/dev/ptmx", "/dev/pts/ptmx", "/dev/pts/3", "/dev/null", "/dev/ptmx"]):
+        (fd / str(i)).symlink_to(target)
+    assert terminals._ptys_held(42, str(root)) == 3, "only pseudo-terminal masters count, not the pts slaves"
+    assert terminals._ptys_held(43, str(root)) is None, "unreadable → None, not 0"
+    (root / "42" / "stat").write_text("42 (ptyxis agent) x) S 4100 42 42 0 -1 4194560\n")
+    assert terminals._parent_pid(42, str(root)) == "4100", "comm may contain spaces and ')'"
+    assert terminals._parent_pid(43, str(root)) is None
+    assert terminals._ptys_held(os.getpid()) is not None and terminals._parent_pid(os.getpid()) == str(os.getppid())
+
+
+def test_ptyxis_layout_probe(monkeypatch):
+    outputs = {"gdbus": "node /org/gnome/Ptyxis/window {\n  node 1 {\n  };\n};\n", "ptyxis-agent": "500\n",
+               "-P": "601\n602\n", "gsettings": "'last'\n"}
+
+    def run(argv, **kw):
+        key = next(k for k in outputs if k in argv or argv[0] == k)
+        return subprocess.CompletedProcess(argv, 0, stdout=outputs[key], stderr="")
+    monkeypatch.setattr(terminals.subprocess, "run", run)
+    monkeypatch.setattr(terminals, "_parent_pid", lambda pid: "400" if pid == "500" else None)
+    monkeypatch.setattr(terminals, "_ptys_held", lambda pid: 5 if pid == "400" else None)
+    lay = terminals._ptyxis_layout({})
+    assert lay == {"windows": 1, "agents": 1, "tabs": 2, "tab_ptys": 5, "new_tab_position": "last"}
+    assert terminals._ptyxis_tab_number(lay) is None, "3 tabs without a running agent child → don't guess"
+    monkeypatch.setattr(terminals, "_ptys_held", lambda pid: 2)
+    assert terminals._ptyxis_tab_number(terminals._ptyxis_layout({})) == 3
+
+
+def test_reap_in_background_leaves_no_zombie():
+    p = subprocess.Popen([sys.executable, "-c", "pass"])
+    terminals._reap_in_background(p)
+    deadline = time.time() + 10
+    while p.returncode is None and time.time() < deadline:
+        time.sleep(0.05)
+    assert p.returncode == 0, "the background thread waited for it"
+    assert not Path(f"/proc/{p.pid}").exists() or "Z" not in Path(f"/proc/{p.pid}/stat").read_text().rsplit(")", 1)[-1].split()[:1]
+    terminals._reap_in_background(None)  # a stubbed Popen that returns nothing is ignored
+
+
+def test_reap_does_not_block():
+    p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        t0 = time.time()
+        terminals._reap_in_background(p)
+        assert time.time() - t0 < 1, "returns at once while the process keeps running"
+        assert p.poll() is None
+    finally:
+        p.kill()
+        deadline = time.time() + 10
+        while p.returncode is None and time.time() < deadline:
+            time.sleep(0.05)
+    assert p.returncode is not None
 
 
 def test_notice_shows_where():
@@ -100,13 +177,24 @@ def launch(monkeypatch):
     monkeypatch.setattr(terminals, "_tab_host_running", lambda adapter: rec["running"])
     monkeypatch.setattr(terminals, "_activate_service",
                         lambda name, env: rec["activated"].append((name, env)) or rec["activate_ok"])
-    monkeypatch.setattr(terminals, "_ptyxis_layout", lambda env: {"windows": 1, "tabs": 3, "new_tab_position": "last"})
+    monkeypatch.setattr(terminals, "_ptyxis_layout",
+                        lambda env: {"windows": 1, "agents": 1, "tabs": 3, "tab_ptys": 3, "new_tab_position": "last"})
     monkeypatch.setattr(terminals.shutil, "which", lambda b: "/usr/bin/" + b)
     monkeypatch.setattr(claude, "_open_sessions_registry", lambda: {})
     monkeypatch.setattr(state, "_opened_save", lambda *a, **kw: None)
     monkeypatch.setattr(notify, "_start_watch", lambda *a: None)
     monkeypatch.setattr(state, "_log", lambda event, **kw: rec["log"].append((event, kw)))
-    monkeypatch.setattr(tools.subprocess, "Popen", lambda argv, **kw: rec["popen"].append((argv, kw)))
+    rec["waited"] = []
+
+    class FakeProc:
+        def __init__(self, argv, **kw):
+            rec["popen"].append((argv, kw))
+            self.pid = 4242
+
+        def wait(self):
+            rec["waited"].append(self.pid)
+            return 0
+    monkeypatch.setattr(tools.subprocess, "Popen", FakeProc)
     return rec
 
 
@@ -146,6 +234,15 @@ def test_ptyxis_running_opens_a_tab_and_says_where(launch):
     assert "tab 4 (estimated, Alt+4)" in r["tab_note"]
     log = next(kw for e, kw in launch["log"] if e == "open_window")
     assert log["as_tab"] is True and log["terminal_was_running"] is True and log["layout"]["tabs"] == 3
+
+
+def test_launched_process_is_reaped(launch):
+    launch["running"] = True
+    _open()
+    deadline = time.time() + 5
+    while not launch["waited"] and time.time() < deadline:
+        time.sleep(0.02)
+    assert launch["waited"] == [4242], "the short-lived ptyxis client is waited for, so it can't stay a zombie"
 
 
 def test_window_placement_has_no_tab_note(launch):
