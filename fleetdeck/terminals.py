@@ -40,6 +40,12 @@ def _proc_running(proc: str) -> bool:
     return subprocess.run(["pgrep", "-x", "-u", str(os.getuid()), proc], capture_output=True).returncode == 0
 
 
+def _tab_host_running(adapter: str) -> bool | None:
+    """Whether the process that lets `adapter` add a tab to an existing window runs now; None if it has no tabs."""
+    proc = _TERMINAL_TAB_PROC.get(adapter)
+    return _proc_running(proc) if proc else None
+
+
 def _tmux_has_server() -> bool:
     return subprocess.run(["tmux", "list-sessions"], capture_output=True).returncode == 0
 
@@ -103,6 +109,136 @@ def _terminal_argv(adapter: str, wd: str, title: str, cmd: list[str], placement:
         return ["tmux", "new-session", "-d", "-P", "-F", _TMUX_ID_FMT, "-s", _tmux_session_name(title), "-n", title, "-c", wd,
                 *cmd], False
     raise ValueError(f"unknown terminal adapter {adapter!r} (known: {', '.join(TERMINAL_ADAPTERS)})")
+
+
+# ── Launch environment ────────────────────────────────────────────────────────
+# The MCP client (e.g. Claude Desktop) starts this server with its own environment: no LANG, XDG_*, input-method or
+# SSH agent variables, plus this server's venv and FLEETDECK_* settings. A terminal launched from here — and, for
+# Ptyxis/Konsole/WezTerm/tmux, every later window the user opens in that same terminal process — would inherit it
+# (seen 12-12: a Ptyxis started by fleetdeck became the user's only Ptyxis, with the venv in PATH and no
+# SSH_AUTH_SOCK in every new shell). So terminals get the user session's environment instead.
+
+_SERVER_ONLY_PREFIXES = ("FLEETDECK_", "UV_", "VIRTUAL_ENV")
+
+
+def _session_env() -> dict | None:
+    """The systemd user manager's environment (what apps started from the desktop get), or None when there is no
+    reachable user manager (CI, containers, non-systemd systems)."""
+    if not shutil.which("systemctl"):
+        return None
+    try:
+        r = subprocess.run(["systemctl", "--user", "show-environment"], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode != 0:
+        return None
+    out = {}
+    for line in r.stdout.splitlines():
+        k, sep, v = line.partition("=")
+        if not sep or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
+            continue
+        if v.startswith("$'") and v.endswith("'"):  # systemd's C-style quoting for values with special characters
+            try:
+                v = v[2:-1].encode("latin-1", "backslashreplace").decode("unicode_escape")
+            except UnicodeDecodeError:
+                continue
+        out[k] = v
+    return out
+
+
+def _terminal_env(base: dict, session: dict | None) -> dict:
+    """Environment for a launched terminal: `base` (this server's, with the display variables filled in), plus any
+    variable the user session has that `base` lacks, minus this server's own settings (FLEETDECK_*, UV_*,
+    VIRTUAL_ENV*) and minus the server's venv in PATH."""
+    env = dict(base)
+    for k, v in (session or {}).items():
+        env.setdefault(k, v)
+    venv_bins = {str(Path(p) / "bin") for p in (base.get("VIRTUAL_ENV"), os.environ.get("VIRTUAL_ENV")) if p}
+    for k in [k for k in env if k.startswith(_SERVER_ONLY_PREFIXES)]:
+        del env[k]
+    if venv_bins and env.get("PATH"):
+        env["PATH"] = os.pathsep.join(p for p in env["PATH"].split(os.pathsep) if p.rstrip("/") not in venv_bins)
+    return env
+
+
+def _scope_argv(argv: list[str], sid: str, session: dict | None) -> list[str]:
+    """Run the terminal in its own transient systemd user scope, so it isn't part of the MCP client's scope (closing
+    or restarting the client would otherwise take every tab of a terminal started from here with it).
+    Only when a user manager answered (session is not None); FLEETDECK_TERMINAL_SCOPE=0 turns it off.
+    `systemd-run --scope` runs the command in the foreground with the caller's environment."""
+    if session is None or os.environ.get("FLEETDECK_TERMINAL_SCOPE", "1") == "0" or not shutil.which("systemd-run"):
+        return argv
+    return ["systemd-run", "--user", "--scope", "--collect", "--quiet",
+            f"--unit=fleetdeck-term-{sid[:8]}-{os.getpid()}", "--", *argv]
+
+
+# D-Bus name of terminals that run one service process for all their windows. Starting that process through D-Bus
+# activation (instead of as a child of this server) is how the desktop starts it: own scope, session environment.
+_TERMINAL_DBUS_SERVICE = {"ptyxis": "org.gnome.Ptyxis"}
+
+
+def _activate_service(name: str, env: dict) -> bool:
+    """Ask the session bus to start `name` (StartServiceByName; a no-op if it already runs). True on success."""
+    if not shutil.which("gdbus"):
+        return False
+    try:
+        r = subprocess.run(["gdbus", "call", "--session", "--dest", "org.freedesktop.DBus",
+                            "--object-path", "/org/freedesktop/DBus", "--method", "org.freedesktop.DBus.StartServiceByName",
+                            name, "0"], env=env, capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return r.returncode == 0
+
+
+def _ptyxis_layout(env: dict) -> dict:
+    """Best effort, read-only: how many Ptyxis windows and tabs exist right now, and where new tabs go.
+    → {"windows": int|None, "tabs": int|None, "new_tab_position": str|None}. Tabs are counted as the live child
+    processes of Ptyxis's terminal agent, so a tab is only counted while its program runs."""
+    out: dict = {"windows": None, "tabs": None, "new_tab_position": None}
+    try:
+        r = subprocess.run(["gdbus", "introspect", "--session", "--dest", "org.gnome.Ptyxis",
+                            "--object-path", "/org/gnome/Ptyxis/window"], env=env, capture_output=True, text=True, timeout=5)
+        if r.returncode == 0:
+            out["windows"] = len(re.findall(r"^\s+node \S+ \{", r.stdout, re.M))
+        agents = subprocess.run(["pgrep", "-x", "-u", str(os.getuid()), "ptyxis-agent"], capture_output=True,
+                                text=True, timeout=5).stdout.split()
+        if len(agents) == 1:
+            kids = subprocess.run(["pgrep", "-P", agents[0]], capture_output=True, text=True, timeout=5).stdout.split()
+            out["tabs"] = len(kids)
+        r = subprocess.run(["gsettings", "get", "org.gnome.Ptyxis", "new-tab-position"], env=env,
+                           capture_output=True, text=True, timeout=5)
+        if r.returncode == 0:
+            out["new_tab_position"] = r.stdout.strip().strip("'")
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return out
+
+
+_TERMINAL_LABEL = {"ptyxis": "Ptyxis", "gnome-terminal": "GNOME Terminal", "konsole": "Konsole", "wezterm": "WezTerm",
+                   "tmux": "tmux"}
+
+
+def _tab_note(adapter: str, layout: dict | None, short: bool = False) -> str:
+    """Where a session opened as a tab can be found. A tab number is given only for Ptyxis with exactly one window
+    and new tabs placed last, and is marked as an estimate. short=True: one sentence, for notifications."""
+    if adapter == "tmux":
+        if short:
+            return "Opened as a new window of the running tmux session."
+        return ("Opened as a new window of the running tmux session; earlier sessions are in its other windows "
+                "(Ctrl-b n / Ctrl-b p, or Ctrl-b w for a list).")
+    label = _TERMINAL_LABEL.get(adapter, adapter)
+    n = None
+    if adapter == "ptyxis" and layout and layout.get("windows") == 1 and layout.get("new_tab_position") == "last" \
+            and layout.get("tabs") is not None:
+        n = layout["tabs"] + 1  # tabs counted before this one was added
+    where = (f"tab {n} (estimated{', Alt+' + str(n % 10) if n <= 10 else ''})" if n else "a new tab")
+    if short:
+        return f"Opened as {where} of the existing {label} window; earlier sessions are in the other tabs."
+    keys = (" Switch with Ctrl+PageUp/PageDown or Alt+1…9; Ctrl+Shift+O shows all tabs." if adapter == "ptyxis"
+            else " Switch with Ctrl+PageUp/PageDown.")
+    return (f"Opened as {where} of the existing {label} window; earlier sessions are in the other tabs.{keys} "
+            "If the terminal wasn't in front, the desktop may not raise it (it can show a \"ready\" notice instead): "
+            "click that notice or the terminal in the dock.")
 
 
 def _custom_terminal_argv(template: str, wd: str, title: str, cmd: list[str]) -> list[str]:

@@ -3,7 +3,8 @@
 - `claude --version`                     → prints a fixed version.
 - `claude -p <prompt> --output-format json …` → prints a fixed result JSON (sleeps first if the prompt contains SLOW).
 - `claude --session-id <id> --name <n> … -- <prompt>` (interactive) → behaves like an idle Claude Code window:
-  writes a transcript (the prompt, a fixed answer, a turn end), registers itself in $FLEETDECK_REGISTRY_DIR with an
+  writes a transcript (the prompt, a fixed answer, a turn end), registers itself in $FLEETDECK_REGISTRY_DIR (default ~/.claude/sessions — a
+  window launched through a terminal doesn't get FLEETDECK_* variables) with an
   inbox socket, answers every socket message the same way, and on SIGTERM removes its registration and exits.
 Only the record shapes fleetdeck reads are written. Timestamps are real; the snapshot test normalizes them."""
 import json
@@ -37,7 +38,7 @@ def _interactive(argv: list[str]) -> None:
     name = argv[argv.index("--name") + 1]
     prompt = argv[argv.index("--") + 1]
     cwd = os.getcwd()
-    proj = Path(os.environ["FLEETDECK_PROJECTS_DIR"]) / cwd.replace("/", "-").replace(".", "-")
+    proj = Path(os.environ.get("FLEETDECK_PROJECTS_DIR") or Path(os.environ["HOME"]) / ".claude/projects") / cwd.replace("/", "-").replace(".", "-")
     proj.mkdir(parents=True, exist_ok=True)
     transcript = proj / f"{sid}.jsonl"
     lock = threading.Lock()
@@ -81,7 +82,7 @@ def _interactive(argv: list[str]) -> None:
     threading.Thread(target=serve, daemon=True).start()
 
     stat = Path("/proc/self/stat").read_text()
-    reg = Path(os.environ["FLEETDECK_REGISTRY_DIR"]) / f"{os.getpid()}.json"
+    reg = Path(os.environ.get("FLEETDECK_REGISTRY_DIR") or Path(os.environ["HOME"]) / ".claude/sessions") / f"{os.getpid()}.json"
     reg.parent.mkdir(parents=True, exist_ok=True)
     reg.write_text(json.dumps({
         "pid": os.getpid(), "sessionId": sid, "procStart": stat.rsplit(")", 1)[1].split()[19], "name": name,

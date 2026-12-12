@@ -43,6 +43,9 @@ def stubs(monkeypatch):
     monkeypatch.setattr(notify, "_start_watch", lambda *a: None)
     monkeypatch.setattr(terminals, "_pick_terminal", lambda env: "ptyxis")
     monkeypatch.setattr(policy, "_native_env", lambda: {"WAYLAND_DISPLAY": "wayland-0"})
+    monkeypatch.setattr(terminals, "_session_env", lambda: None)  # no real systemd / D-Bus / Ptyxis probes
+    monkeypatch.setattr(terminals, "_tab_host_running", lambda adapter: False)
+    monkeypatch.setattr(terminals, "_activate_service", lambda name, env: False)
     monkeypatch.setattr(claude.time, "sleep", lambda s, _real=time.sleep: _real(min(s, 0.1)))
 
 

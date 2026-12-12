@@ -815,7 +815,9 @@ def open_cli_window(
       sets FLEETDECK_REMOTE_CONTROL=1. Needs a Pro/Max/Ultra/Team/Enterprise login (not an API key); if the account
       can't use it, the window still opens, just without Remote Control.
     - Result: session_id and target_label (pass as-is to send_to_session), opened (whether the window registration was confirmed), reply,
-      remote_control (whether it was requested)."""
+      remote_control (whether it was requested). When it opened as a tab, tab_note says where it is (an existing window's new
+      tab, earlier sessions in the other tabs, sometimes an estimated tab number) — pass that on to the user, because the
+      terminal may not come to the front by itself."""
     if not prompt or not prompt.strip():
         raise ValueError("prompt is empty")
     if len(prompt) > 4000:
@@ -848,23 +850,43 @@ def open_cli_window(
         cl.append(f"--remote-control={nm}")  # "=" form: the name is optional for this flag, so never leave it to parsing
     cl += ["--", prompt]
     cl = terminals._shell_wrap(cl)
+    session_env = terminals._session_env()
+    env = terminals._terminal_env(env, session_env)
+    was_running = None if adapter == "custom" else terminals._tab_host_running(adapter)
+    launch = "direct"
+    service = terminals._TERMINAL_DBUS_SERVICE.get(adapter)
+    if service and not was_running and terminals._activate_service(service, env):
+        launch = "dbus-activated"  # the desktop's way: the service process gets its own scope and the session env
+    layout = None
     if adapter == "custom":
         term, as_tab = terminals._custom_terminal_argv(os.environ["FLEETDECK_TERMINAL_CMD"], str(wd), nm, cl), False
     else:
-        term, as_tab = terminals._terminal_argv(adapter, str(wd), nm, cl, placement)
+        # decided from the state *before* any activation: a freshly activated service has no window to add a tab to
+        term, as_tab = terminals._terminal_argv(adapter, str(wd), nm, cl, placement, running=lambda p: bool(was_running))
+        if as_tab and adapter == "ptyxis":
+            layout = terminals._ptyxis_layout(env)  # counted before the new tab exists
+    run_argv = terminals._scope_argv(term, sid, session_env)
+    if run_argv is not term and launch == "direct":
+        launch = "scope"
     tmux_target = None
     if adapter == "tmux":  # returns at once; run it to see errors (e.g. a duplicate session name)
-        r = subprocess.run(term, cwd=str(wd), env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+        r = subprocess.run(run_argv, cwd=str(wd), env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
         if r.returncode != 0:
             raise ValueError(f"tmux couldn't open the window: {(r.stderr or r.stdout).strip()[:300]}")
         tmux_target = (r.stdout or "").strip().splitlines()[-1] if (r.stdout or "").strip() else None
     else:
-        subprocess.Popen(term, cwd=str(wd), env=env, stdin=subprocess.DEVNULL,
+        subprocess.Popen(run_argv, cwd=str(wd), env=env, stdin=subprocess.DEVNULL,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-    state._log("open_window", sid=sid, cwd=str(wd), name=nm, mode=permission_mode, term=term[0], adapter=adapter)
+    # no prompt in the log: the first instruction is replaced in the logged argv
+    state._log("open_window", sid=sid, at=time.strftime("%Y-%m-%dT%H:%M:%S%z"), cwd=str(wd), name=nm, mode=permission_mode,
+               adapter=adapter, as_tab=as_tab, terminal_was_running=was_running, launch=launch, layout=layout,
+               argv=["<prompt>" if a == prompt else a for a in run_argv])
+    tab_note = terminals._tab_note(adapter, layout) if as_tab else None
     launched = time.time()
     watch = notifications._start_watch(f"open:{sid}", "open_cli_window",
-                         lambda dl: notifications._watch_window(sid, "open_cli_window", nm, prompt, None, launched, prompt, dl), notify)
+                         lambda dl: notifications._watch_window(sid, "open_cli_window", nm, prompt, None, launched, prompt, dl,
+                                                                where=terminals._tab_note(adapter, layout, short=True)
+                                                                if as_tab else None), notify)
     try:
         state._opened_save(sid, prompt, terminal=adapter, tmux_target=tmux_target)
     except OSError as e:
@@ -884,6 +906,8 @@ def open_cli_window(
     if rc:
         out["remote_control_note"] = (f'Find it as "{nm}" in the Claude app\'s Code tab or at claude.ai/code. '
                                       "The window shows \"/rc active\" once connected.")
+    if tab_note:
+        out["tab_note"] = tab_note
     if adapter == "tmux":
         out["attach_command"] = ("tmux attach" if as_tab else f"tmux attach -t {terminals._tmux_session_name(nm)}")
     if watch:

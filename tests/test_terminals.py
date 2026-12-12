@@ -153,7 +153,8 @@ def test_remote_control():
     # (module that defines the name, name) → stub; each is looked up through that module at call time
     stubs = {(terminals, "_pick_terminal"): lambda env: "ptyxis", (terminals, "_proc_running"): lambda p: False,
              (claude, "_open_sessions_registry"): lambda: {}, (state, "_opened_save"): lambda *a, **kw: None,
-             (notify, "_start_watch"): lambda *a: None, (policy, "_native_env"): lambda: {"WAYLAND_DISPLAY": "wayland-0"}}
+             (notify, "_start_watch"): lambda *a: None, (policy, "_native_env"): lambda: {"WAYLAND_DISPLAY": "wayland-0"},
+             (terminals, "_session_env"): lambda: None, (terminals, "_activate_service"): lambda name, env: False}
     saved = {k: getattr(*k) for k in stubs}
     real_popen = tools.subprocess.Popen
     for (mod, k), v in stubs.items():

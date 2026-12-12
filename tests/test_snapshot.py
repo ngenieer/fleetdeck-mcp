@@ -45,6 +45,7 @@ os.environ.update({
     "FLEETDECK_TERMINAL_CMD": f"{TERM} {{cmd}}",
     "FLEETDECK_SHELL": "none",
     "FLEETDECK_NO_FALLBACK": "1",
+    "FLEETDECK_TERMINAL_SCOPE": "0",  # don't put the fake terminal in a real systemd scope
 })
 for m in [m for m in sys.modules if m == "fleetdeck_mcp" or m == "fleetdeck" or m.startswith("fleetdeck.")]:
     del sys.modules[m]  # a fresh server module for this file (paths are read at import)

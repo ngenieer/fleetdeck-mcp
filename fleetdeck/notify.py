@@ -92,6 +92,8 @@ def _format_event(ev: dict, include_text: bool) -> tuple[str, str]:
         lines.append(f"Instruction: {_short(ev['instruction'], 80)}")
     if include_text and ev.get("answer"):
         lines.append(f"{'Error' if st == 'failed' else 'Answer'}: {_first_line(ev['answer'])}")
+    if ev.get("where") and st not in ("window_closed", "timeout"):
+        lines.append(_short(ev["where"], 200))
     if st == "interrupted":
         lines.append("A new instruction was typed in that window before the answer finished.")
     elif st == "window_closed":
@@ -203,11 +205,13 @@ def _watch_task(task_id: str, deadline: float, poll: float = _NOTIFY_POLL):
 
 
 def _watch_window(sid: str, source: str, window: str, instruction: str, body: str | None, since_ts: float,
-                  typed: str | None, deadline: float, poll: float = _NOTIFY_POLL):
+                  typed: str | None, deadline: float, poll: float = _NOTIFY_POLL, where: str | None = None):
     """Yield events for one message/first instruction in a window: waiting_for_user (each time it starts waiting),
     then exactly one end event: done / interrupted / window_closed / timeout. Reuses _reply_scan; the transcript is
     only re-read when it has grown."""
     base = {"source": source, "id": sid, "window": window, "instruction": instruction}
+    if where:
+        base["where"] = where  # where the window can be found (e.g. which terminal tab), shown in the notice
     seen_open = was_waiting = False
     last_size, r = -1, {"found": False}
     while True:
