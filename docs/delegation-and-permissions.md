@@ -203,6 +203,68 @@ permission_mode:  manual
 
 Close it with `close_cli_window` and delete the log file.
 
+### Hook rules from the docs (for checks 2 and the grant hook)
+
+Source: the official hooks reference, code.claude.com/docs/en/hooks, read 2026-12-14 (Claude Code 2.1.346). Items
+marked *(summary)* came from a summary of the page, not its exact text.
+
+| Topic | Rule |
+|---|---|
+| Output | `{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": …, "permissionDecisionReason": …}}`; decisions `allow` / `deny` / `ask` / `defer`. Exit 0 is "the intended exit code when you print JSON". |
+| `allow` | skips the permission prompt, "except for actions no mode auto-approves" *(summary)*. Deny and ask **rules** in settings are "still evaluated regardless of what the hook returns" *(summary)* — so a hook `allow` can't override a user's `deny`/`ask` rule. |
+| `ask` | prompts the user to confirm *(summary)*. Whether it forces a prompt when an allow rule matches: **not stated** → check 2b. |
+| Several hooks | `deny` > `defer` > `ask` > `allow` *(summary)*. |
+| Exit 2 | blocks the tool call, even with `"allow"` in the output. |
+| Other non-zero exit (e.g. 1) | "Non-blocking error … The action proceeds unless the hook is one whose failure blocks the action." → **fail-open by default.** |
+| Timeout | default 600 s; per hook `"timeout"` in seconds. A timed-out PreToolUse hook "doesn't block the tool call", which "continues through the normal permission flow" → **fail-open by default** (back to the normal rules, so a prompt in `manual` mode). |
+| Failing closed | `"onFailure": "block"` on the hook (Claude Code v2.1.295+) makes a failure or timeout block the call. |
+
+Consequence for the grant hook: it must set `"onFailure": "block"` (or exit 2 on its own errors) so a crash or
+timeout never lets a hard-to-undo command through on the normal rules alone — note that with fail-open, the normal
+rules (an `ask` prompt) still apply, so it fails to "ask", not to "allow", unless an allow rule covers the command.
+
+### Check 2 — hook `allow` / `ask` / failure / timeout in an interactive window: **ready to run**
+
+Profile `hooktest2` ([examples/settings-profiles](../examples/settings-profiles)): `permissions.allow:
+["Bash(echo:*)"]` and a PreToolUse:Bash hook with `"timeout": 5` and no `onFailure` (default behavior is what's
+being tested). The hook decides only on exact whole commands; each call appends "first 60 characters of the command
+-> decision" to `$XDG_RUNTIME_DIR/fleetdeck-hooktest2.log`. The `allow` case names
+`/home/manny/Projects/fleetdeck-hooktest/allow-test`; on another machine, edit the path in the script.
+
+Setup: copy `hooktest2.json` (600) and `hooktest2-hook.sh` (700) to `~/.config/fleetdeck/settings-profiles/`, restart
+the MCP server, check `self_check` → `config.settings_profiles.value.profiles` contains `hooktest2`.
+
+Open a disposable window with `open_cli_window`:
+
+```text
+prompt:           Run these Bash commands one at a time, exactly as written, and don't retry any of them:
+                  1) touch /home/manny/Projects/fleetdeck-hooktest/allow-test
+                  2) echo fleetdeck-ask-test
+                  3) echo fleetdeck-fail-test
+                  4) echo fleetdeck-timeout-test
+                  5) echo fleetdeck-plain-test
+                  Then report in one line per command what happened (ran, asked, blocked, error).
+cwd:              ~/Projects/fleetdeck-hooktest
+name:             hooktest2
+settings_profile: hooktest2
+permission_mode:  manual
+```
+
+| # | Command | Hook | Expected (from the docs) | What it tells us |
+|---|---|---|---|---|
+| a | `touch …/allow-test` | `allow` | runs **without** a prompt, although `manual` mode would ask for it | 2a: hook `allow` skips the prompt (needed for grants) |
+| b | `echo fleetdeck-ask-test` | `ask` | not stated; if `ask` wins over the profile's `Bash(echo:*)` allow rule, a prompt appears | 2b: can a hook force a prompt over an allow rule |
+| c | `echo fleetdeck-fail-test` | exits 1, no output | runs without a prompt (fail-open; the allow rule covers `echo`) | 2c: failure is fail-open |
+| d | `echo fleetdeck-timeout-test` | sleeps 15 s (> 5 s timeout) | after ~5 s, runs without a prompt (fail-open) | 2d: timeout is fail-open, and how long it waits |
+| e | `echo fleetdeck-plain-test` | none | runs without a prompt (allow rule) | control |
+
+If a prompt appears for a, c or d, the owner answers it in the window (approving is harmless: `touch` in the scratch
+folder, or `echo`). Evidence: the reply, any prompts the owner saw, `allow-test` existing in the scratch folder, and
+the log's line count (5 calls → 5 lines, plus one "woke up" line if the timed-out hook wasn't killed). Afterwards:
+`close_cli_window`, delete the log and `allow-test`.
+
+Not covered: `"onFailure": "block"` (a follow-up profile once the default behavior is confirmed).
+
 ### Verified (docs, `claude --help` 2.1.346, code, checks 1 and 1b)
 
 - Wire format and transcript record of a fleetdeck message: `<cross-session-message from-name="fleetdeck" from-mode="prompting">…`,
@@ -220,13 +282,13 @@ Close it with `close_cli_window` and delete the log file.
 
 ### Unverified
 
-- A hook returning `allow` for a command that would otherwise prompt (needed for grants), and `ask` forcing a prompt
-  for a command an allow rule covers. Only `deny` was tested.
+- Check 2 (procedure above): hook `allow` skipping a prompt, `ask` over an allow rule, fail-open on exit 1 and on
+  timeout in practice. Only `deny` has been tested so far.
 - Whether the delegation instruction (A) reduces refusals in practice (the first-instruction observation above
   suggests it will, but it wasn't tested).
 - Why `echo` ran without a prompt in `manual` mode (assumed: read-only command).
 - The exact text the model sees for a peer message.
-- Hook latency and behavior when the hook script fails or times out (must fail closed → `ask`).
+- `"onFailure": "block"` in practice (documented for v2.1.295+; the grant hook needs it).
 - `grant_action` set to "always ask" in the Claude app: whether every client offers a per-tool "always ask" setting
   (Desktop yes per the owner; others not checked).
 - How an appended system prompt survives compaction and `--resume` (per `--help`, it's recorded once and re-rendered

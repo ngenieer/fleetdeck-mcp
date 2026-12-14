@@ -55,11 +55,13 @@ def test_good_profile_loads_unchanged():
     assert policy._load_settings_profile("good") == data
 
 
-def test_example_hooktest_profile_is_accepted():
-    shutil.copy(REPO / "examples/settings-profiles/hooktest.json", PROFILES / "hooktest.json")
-    (PROFILES / "hooktest.json").chmod(0o600)
-    data = policy._load_settings_profile("hooktest")
-    assert set(data) == {"hooks"} and data["hooks"]["PreToolUse"][0]["matcher"] == "Bash"
+@pytest.mark.parametrize("name", ["hooktest", "hooktest2"])
+def test_example_profiles_are_accepted(name):
+    shutil.copy(REPO / f"examples/settings-profiles/{name}.json", PROFILES / f"{name}.json")
+    (PROFILES / f"{name}.json").chmod(0o600)
+    data = policy._load_settings_profile(name)
+    assert data["hooks"]["PreToolUse"][0]["matcher"] == "Bash"
+    assert (REPO / f"examples/settings-profiles/{name}-hook.sh").stat().st_mode & 0o111, "the hook script is executable"
 
 
 @pytest.mark.parametrize("name", ["../x", "a/b", "UPPER", "", "-lead", "x" * 41, "has space", "dot.name"])
