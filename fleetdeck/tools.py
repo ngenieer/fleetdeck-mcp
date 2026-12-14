@@ -786,6 +786,7 @@ def open_cli_window(
     wait_reply_seconds: int = 40,
     notify: bool = True,
     remote_control: bool | None = None,
+    settings_profile: str | None = None,
 ) -> dict:
     """Open a new terminal tab (or window) on the user's screen and start interactive Claude Code with a first instruction.
     Unlike run_task, which runs in the background with no screen and returns only the result, a window opened with this tool
@@ -814,6 +815,9 @@ def open_cli_window(
       user can follow and drive it from the Claude mobile app's Code tab or claude.ai/code. Default: off, or on when the server
       sets FLEETDECK_REMOTE_CONTROL=1. Needs a Pro/Max/Ultra/Team/Enterprise login (not an API key); if the account
       can't use it, the window still opens, just without Remote Control.
+    - settings_profile: (optional) name of a Claude Code settings profile the user set up for this server (e.g. hooks,
+      extra permission rules), passed to the window with --settings. Only names of existing profiles are accepted —
+      self_check's config.settings_profiles lists them; settings can't be passed directly. Omit for the usual settings.
     - Result: session_id and target_label (pass as-is to send_to_session), opened (whether the window registration was confirmed), reply,
       remote_control (whether it was requested). When it opened as a tab, tab_note says where it is (an existing window's new
       tab, earlier sessions in the other tabs, how to switch tabs, an estimated tab number only when the
@@ -830,6 +834,7 @@ def open_cli_window(
     if model and not _MODEL_RE.match(model):
         raise ValueError("invalid model name")
     wd = policy._check_cwd(cwd)
+    profile = policy._load_settings_profile(settings_profile) if settings_profile else None
     nm = state._norm(name or "")[:_NAME_MAX] if name else ""
     nm = _unique_name(nm) if nm else _suggest_name(prompt)
     if placement not in ("tab", "window"):
@@ -848,6 +853,10 @@ def open_cli_window(
     rc = claude._remote_control_wanted(remote_control)
     if rc:
         cl.append(f"--remote-control={nm}")  # "=" form: the name is optional for this flag, so never leave it to parsing
+    settings_arg = None
+    if profile is not None:
+        settings_arg = json.dumps(profile, separators=(",", ":"))  # inline JSON, one argument, no file written
+        cl += ["--settings", settings_arg]
     cl += ["--", prompt]
     cl = terminals._shell_wrap(cl)
     session_env = terminals._session_env()
@@ -881,7 +890,9 @@ def open_cli_window(
     # no prompt in the log: the first instruction is replaced in the logged argv
     state._log("open_window", sid=sid, at=time.strftime("%Y-%m-%dT%H:%M:%S%z"), cwd=str(wd), name=nm, mode=permission_mode,
                adapter=adapter, as_tab=as_tab, terminal_was_running=was_running, launch=launch, layout=layout,
-               argv=["<prompt>" if a == prompt else a for a in run_argv])
+               settings_profile=settings_profile,
+               argv=["<prompt>" if a == prompt else f"<settings:{settings_profile}>" if a == settings_arg else a
+                     for a in run_argv])
     tab_note = terminals._tab_note(adapter, layout) if as_tab else None
     launched = time.time()
     watch = notifications._start_watch(f"open:{sid}", "open_cli_window",
@@ -904,6 +915,8 @@ def open_cli_window(
            "permission_mode": permission_mode or "(user's usual setting)",
            "terminal_adapter": adapter,
            "remote_control": rc}
+    if settings_profile:
+        out["settings_profile"] = settings_profile
     if rc:
         out["remote_control_note"] = (f'Find it as "{nm}" in the Claude app\'s Code tab or at claude.ai/code. '
                                       "The window shows \"/rc active\" once connected.")
@@ -953,6 +966,7 @@ def _config_report() -> dict:
         "send_model": state._setting(state.SEND_MODEL, "SEND_MODEL"),
         "allow_unrestricted_bash": state._setting(os.environ.get(state.ENV_PREFIX + "ALLOW_UNRESTRICTED_BASH") == "1", "ALLOW_UNRESTRICTED_BASH"),
         "allow_broad_write": state._setting(os.environ.get(state.ENV_PREFIX + "ALLOW_BROAD_WRITE") == "1", "ALLOW_BROAD_WRITE"),
+        "settings_profiles": state._setting(policy._list_settings_profiles(), "SETTINGS_PROFILES"),
         "state_dir": state._setting(str(state.STATE_DIR.parent), "STATE"),
         "notify": {
             "backends": state._setting(nc["backends"], "NOTIFY"),

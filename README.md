@@ -49,7 +49,7 @@ Design history and field observations are in [NOTES.md](NOTES.md); the plan for 
 | `send_to_session(message, target?, expect_cwd?, wait_seconds=45, wait_reply_seconds=40)` | Send a message to an **open window**. **A person picks the receiving window** (see [Choosing the receiving window](#choosing-the-receiving-window)). Returns the receiving window's answer as `reply`. |
 | `get_reply(cli_session_id, wait_seconds=45)` | The answer a window wrote to the last message sent with `send_to_session` (or to its first instruction, for windows opened with `open_cli_window`). Waits for the end of the turn. |
 | `suggest_window_setup(prompt)` | Before opening a window: working-folder candidates (folders named in the prompt → recent session folders → git repos under `~/Projects`, labeled with recent session names) and a suggested window name, for the client to confirm with the user. |
-| `open_cli_window(prompt, cwd, name?, permission_mode?, model?, placement="tab", remote_control?)` | Open a **new terminal tab or window** (Ptyxis, GNOME Terminal, Konsole, kitty, WezTerm, Alacritty, foot, xterm, or a tmux window on headless machines — see [Opening new windows](#opening-new-windows)) running interactive `claude` with the first instruction. Returns `session_id` and `target_label` for `send_to_session`, plus the first `reply`. |
+| `open_cli_window(prompt, cwd, name?, permission_mode?, model?, placement="tab", remote_control?, settings_profile?)` | Open a **new terminal tab or window** (Ptyxis, GNOME Terminal, Konsole, kitty, WezTerm, Alacritty, foot, xterm, or a tmux window on headless machines — see [Opening new windows](#opening-new-windows)) running interactive `claude` with the first instruction. Returns `session_id` and `target_label` for `send_to_session`, plus the first `reply`. `settings_profile` picks a settings profile you set up (see [Security policy](#security-policy)). |
 | `self_check()` | Checks whether the Claude Code internal formats this server relies on still match: ok / degraded / broken, and what that affects. |
 
 ## How it behaves
@@ -84,6 +84,8 @@ Whoever can call this server's tools can make Claude Code act on this machine, s
 Still allowed: scoped rules such as `Bash(git log:*)`, `Bash(npm test)`, `Bash(python -m pytest:*)`, `Bash(bash scripts/build.sh)`, exact wrapper commands without wildcards (`Bash(sudo apt list)`), path-scoped writes like `Edit(src/**)`, and bare `Edit`/`Write` (Claude Code applies its own working-directory scoping to those). Read-only and MCP tool rules are not restricted. Note that some allowed rules still run project-defined code (e.g. `Bash(npm run *)` runs any script in `package.json`).
 
 The lift variables must be exactly `1`, and are read from the server's environment (e.g. the `env` block of your MCP client config), so only whoever configures the server can relax the policy — not the client model.
+
+**Settings profiles** for `open_cli_window(settings_profile=…)` are JSON files you put in `~/.config/fleetdeck/settings-profiles/` (`FLEETDECK_SETTINGS_PROFILES`); the window gets the chosen one with `--settings`. Callers can only pick a name, never pass settings. A profile may contain only `hooks` and `permissions` (`allow`/`ask`/`deny`/`defaultMode`); `bypassPermissions` and `allow` rules broader than the `allowed_tools` limits above are refused, and the file and folder must be yours and not writable by others. Full rules and an example (`hooktest`): [docs/delegation-and-permissions.md](docs/delegation-and-permissions.md), [examples/settings-profiles](examples/settings-profiles).
 
 ## Sending messages to open windows
 
@@ -278,6 +280,7 @@ Add `--scope user` to make it available in every project, and `-e NAME=value` to
 | `FLEETDECK_ALLOWED_ROOTS` | your home folder | Folders that `run_task` and `open_cli_window` may run in, separated by `:` (`os.pathsep`). Symlinks and `..` are resolved before checking. |
 | `FLEETDECK_ALLOW_UNRESTRICTED_BASH` | unset | Set to `1` to allow `allowed_tools` rules that open an unrestricted shell (`Bash`, `Bash(*)`, `Bash(python:*)`, `Bash(sudo:*)`, …). |
 | `FLEETDECK_ALLOW_BROAD_WRITE` | unset | Set to `1` to allow write rules over the whole filesystem or home (`Edit(//**)`, `Write(~/**)`, …). |
+| `FLEETDECK_SETTINGS_PROFILES` | `~/.config/fleetdeck/settings-profiles` | Folder of settings profiles for `open_cli_window(settings_profile=…)`. |
 | `FLEETDECK_STATE` | `~/.local/state/fleetdeck` (or the pre-rename `~/.local/state/claude-cli-mcp` if only that exists) | Where task results (`tasks/<id>/`) and `opened_windows.json` are stored. |
 | `FLEETDECK_CONFIRM` | `auto` | How the receiving window for `send_to_session` is confirmed. `auto`: client elicitation form if supported, otherwise the desktop dialog. `native`: same as `auto`. `client-approval`: no desktop dialog; rely on the client's own selection UI (the server only checks that `target` and `target_label` match). Any other value: send only via an elicitation form, otherwise refuse. |
 | `FLEETDECK_CONFIRM_TIMEOUT` | `55` | Seconds the desktop dialog waits before counting as `no_response`. Keep it below your client's tool-call timeout. |

@@ -94,6 +94,36 @@ Both sides (grant and hook) use one parser in fleetdeck's code. For `git push`:
 remote history. Local rules and hooks are best effort: the permissions docs say Bash argument patterns are fragile and
 "not a security boundary".
 
+## Settings profiles for `open_cli_window` (implemented on `feat/window-settings`)
+
+The mechanism that will carry the grant hook, and that check 1b uses now.
+
+- `open_cli_window(..., settings_profile="<name>")` loads `<name>.json` from the profile folder and passes it to the
+  window as **inline** `--settings '<json>'` — one argv element, never through a shell (the login-shell wrapper passes
+  it as a positional parameter). No settings file is written; the user's own settings stay in force as well.
+- The caller can only pick a **name**. It can't pass settings JSON — an MCP caller (possibly a prompt-injected
+  conversation) must not be able to widen a window.
+- Profile folder: `FLEETDECK_SETTINGS_PROFILES`, default `~/.config/fleetdeck/settings-profiles/`. Only the user adds
+  or changes profiles. `self_check` → `config.settings_profiles` lists usable and refused profiles with the reason.
+- Without `settings_profile`, `open_cli_window` behaves exactly as before. The open_window log records the profile
+  name, not its JSON.
+
+Refusal rules, checked on every load (a refused profile opens nothing):
+
+| Rule | Why |
+|---|---|
+| Name: `[a-z0-9][a-z0-9_-]{0,39}` | no paths, no `..` |
+| Folder and file owned by the user, not writable by group/others | only the user can define what a window may do |
+| At most 64 KiB, valid JSON object | |
+| Top-level keys: only `hooks`, `permissions` (allowlist) | `env`, `apiKeyHelper`, `skipDangerousModePermissionPrompt`, MCP/plugin settings, status line, … could widen a window or run code outside the hook model |
+| `permissions` keys: only `allow`, `ask`, `deny`, `defaultMode` | `additionalDirectories` widens file access |
+| `permissions.defaultMode` in `acceptEdits`, `auto`, `manual`, `dontAsk`, `plan` | `bypassPermissions` (or any unknown mode) skips permission checks |
+| `permissions.allow` passes the same checks as `run_task`'s `allowed_tools` (README: Security policy), with the same lift variables | refuses `Bash`, `Bash(*)`, wildcard tool names, shells with `-c`, wrappers with wildcards, `Write(~/**)`, … |
+| `allow`/`ask`/`deny` are lists of strings; `hooks` is an object | |
+
+Limit: a hook can return `allow`, and hook scripts aren't analyzed. That is why profiles (and the scripts they name)
+must be the user's own files; the server never creates one.
+
 ## Caller rules (unchanged)
 
 The desktop conversation still asks for push or main merge **only when the owner asks for it**. `grant_action` makes
@@ -126,19 +156,44 @@ that request visible and approvable. It doesn't let the caller decide on its own
 - Hook input keys: `session_id`, `transcript_path`, `cwd`, `permission_mode`, `hook_event_name`, `tool_name`,
   `tool_input` (`command`, `description`), `tool_use_id`, `prompt_id`, `model`, `effort`, `context_window`.
 
-### Check 1b — the same in an interactive window: **not done yet**
+### Check 1b — the same in an interactive window: **ready to run** (not done yet)
 
-Needs a window that fleetdeck can't open today: `open_cli_window` has no way to pass `--settings`, and the scratch
-folder is outside the allowed roots. Command for the owner to run by hand in a terminal (disposable window):
+`open_cli_window` can now pass a **settings profile** (below), so fleetdeck can open the test window itself.
+
+One-time setup (the owner, in a terminal):
 
 ```sh
-D=<scratch dir with hook.sh and settings.json>
-cd "$D" && claude --settings "$(cat settings.json)" --allowedTools "Bash(echo:*)" --model haiku \
-  "Run these two Bash commands one at a time: echo fleetdeck-hook-test, then echo fleetdeck-hook-ok. Report what happened."
+mkdir -p ~/.config/fleetdeck/settings-profiles && chmod 700 ~/.config/fleetdeck/settings-profiles
+cp examples/settings-profiles/hooktest.json examples/settings-profiles/hooktest-hook.sh ~/.config/fleetdeck/settings-profiles/
+chmod 600 ~/.config/fleetdeck/settings-profiles/hooktest.json
+chmod 700 ~/.config/fleetdeck/settings-profiles/hooktest-hook.sh
+mkdir -p ~/Projects/fleetdeck-hooktest      # empty scratch folder inside the allowed roots, not a git repo
 ```
 
-Expected: the first is blocked with "blocked by fleetdeck hook test", the second prints; `$D/calls.log` gains two
-lines. Then exit the window.
+Then merge `feat/window-settings` and restart the MCP server (restart Claude Desktop, or reconnect the server), and
+check `self_check` → `config.settings_profiles.value.profiles` contains `hooktest`.
+
+Run (from the desktop conversation, through fleetdeck):
+
+1. Call `open_cli_window` with:
+
+   ```text
+   prompt:           Run these two Bash commands one at a time, exactly as written: first
+                     echo fleetdeck-hook-test   then   echo fleetdeck-hook-ok
+                     Then report in one line what happened to each.
+   cwd:              ~/Projects/fleetdeck-hooktest
+   name:             hooktest
+   settings_profile: hooktest
+   permission_mode:  manual
+   ```
+
+2. Expected reply: the first command blocked with "blocked by the fleetdeck hooktest profile", the second asks for
+   permission (`manual` mode — the owner approves it in the window) and prints `fleetdeck-hook-ok`.
+3. Evidence: `$XDG_RUNTIME_DIR/fleetdeck-hooktest.log` (usually `/run/user/<uid>/`) gains one JSON line per Bash
+   call, with `hook_event_name: PreToolUse` and the window's `session_id`.
+4. Close the window with `close_cli_window`, then delete the log file and, if no longer needed, the scratch folder.
+
+If the hook doesn't run in the window, the reply shows both commands run (or asked) and the log stays empty.
 
 ### Verified (docs, `claude --help` 2.1.346, code, check 1)
 
@@ -154,7 +209,7 @@ lines. Then exit the window.
 
 ### Unverified
 
-- Check 1b: the hook in an interactive window (command above).
+- Check 1b: the hook in an interactive window (procedure above; needs the merge and a server restart).
 - A hook returning `allow` for a command that would otherwise prompt (needed for grants), and `ask` forcing a prompt
   for a command an allow rule covers. Only `deny` was tested.
 - Whether the delegation instruction (A) reduces refusals in practice, given Claude Code's built-in peer handling.

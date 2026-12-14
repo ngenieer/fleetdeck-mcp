@@ -5,6 +5,7 @@ human confirmation (desktop dialogs, client selection forms) and which windows m
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -154,6 +155,114 @@ def _check_allowed_tools(items: list[str] | None) -> list[str]:
             "The server operator can lift a restriction by setting the named environment variable to 1 "
             "in the server's environment (e.g. the \"env\" block of the MCP client config) and restarting it.")
     return items
+
+
+# ---------------------------------------------------------------------------
+# Settings profiles for open_cli_window: named Claude Code settings the server's user wrote in advance
+# (docs/delegation-and-permissions.md). A caller only picks a name; it can never pass settings of its own.
+# ---------------------------------------------------------------------------
+
+_PROFILE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
+_PROFILE_MAX_BYTES = 64 * 1024
+# Only these keys may appear. Everything else (env, apiKeyHelper, additionalDirectories, statusLine, MCP and plugin
+# settings, skipDangerousModePermissionPrompt, …) is refused: an allowlist, so unknown keys can't widen a window.
+_PROFILE_KEYS = {"hooks", "permissions"}
+_PROFILE_PERMISSION_KEYS = {"allow", "ask", "deny", "defaultMode"}
+
+
+def _settings_profiles_dir() -> Path:
+    """FLEETDECK_SETTINGS_PROFILES, default ~/.config/fleetdeck/settings-profiles. Read on every call."""
+    raw = os.environ.get("FLEETDECK_SETTINGS_PROFILES", "").strip()
+    return Path(os.path.expanduser(raw)) if raw else Path.home() / ".config/fleetdeck/settings-profiles"
+
+
+def _owner_only_problem(p: Path) -> str | None:
+    """The profile (and its folder) must belong to this user and not be writable by group/others, so only the
+    user can add or change what a window may do."""
+    try:
+        st = p.stat()
+    except OSError as e:
+        return f"can't read {p}: {e.strerror}"
+    if st.st_uid != os.getuid():
+        return f"{p} is not owned by this user"
+    if st.st_mode & 0o022:
+        return f"{p} is writable by group or others (chmod go-w)"
+    return None
+
+
+def _settings_profile_problems(data) -> list[str]:
+    """Why a settings profile can't be used; empty when it's acceptable."""
+    if not isinstance(data, dict):
+        return ["the file must hold a JSON object"]
+    problems = [f"key {k!r} is not allowed (allowed: {', '.join(sorted(_PROFILE_KEYS))})"
+                for k in data if k not in _PROFILE_KEYS]
+    hooks = data.get("hooks")
+    if hooks is not None and not isinstance(hooks, dict):
+        problems.append("'hooks' must be an object")
+    perms = data.get("permissions")
+    if perms is None:
+        return problems
+    if not isinstance(perms, dict):
+        return problems + ["'permissions' must be an object"]
+    problems += [f"permissions.{k} is not allowed (allowed: {', '.join(sorted(_PROFILE_PERMISSION_KEYS))})"
+                 for k in perms if k not in _PROFILE_PERMISSION_KEYS]
+    mode = perms.get("defaultMode")
+    if mode is not None and mode not in ALLOWED_MODES:
+        problems.append(f"permissions.defaultMode {mode!r} is not allowed (allowed: {', '.join(sorted(ALLOWED_MODES))}; "
+                        "modes that skip permission checks are never accepted)")
+    for k in ("allow", "ask", "deny"):
+        v = perms.get(k)
+        if v is not None and not (isinstance(v, list) and all(isinstance(x, str) for x in v)):
+            problems.append(f"permissions.{k} must be a list of strings")
+    allow = perms.get("allow")
+    if isinstance(allow, list) and all(isinstance(x, str) for x in allow):
+        try:
+            _check_allowed_tools(allow)  # the same limits as run_task's allowed_tools, with the same env lifts
+        except ValueError as e:
+            problems += ["permissions.allow: " + line[2:] for line in str(e).splitlines() if line.startswith("- ")]
+    return problems
+
+
+def _load_settings_profile(name: str) -> dict:
+    """Load and check the named profile. Returns the settings dict to pass with --settings; raises ValueError."""
+    if not isinstance(name, str) or not _PROFILE_NAME_RE.match(name):
+        raise ValueError("settings_profile must be a profile name: lowercase letters, digits, '-' or '_' (max 40)")
+    folder = _settings_profiles_dir()
+    path = folder / f"{name}.json"
+    if not path.is_file():
+        avail = sorted(_list_settings_profiles()["profiles"])
+        raise ValueError(f"No settings profile {name!r} in {folder}. Available: {', '.join(avail) or 'none'}. "
+                         "Profiles are added by the user, as files in that folder; callers can't create them.")
+    for p in (folder, path):
+        if (why := _owner_only_problem(p)):
+            raise ValueError(f"settings profile {name!r} refused: {why}")
+    if path.stat().st_size > _PROFILE_MAX_BYTES:
+        raise ValueError(f"settings profile {name!r} refused: larger than {_PROFILE_MAX_BYTES} bytes")
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError) as e:
+        raise ValueError(f"settings profile {name!r} refused: not valid JSON ({type(e).__name__})") from None
+    problems = _settings_profile_problems(data)
+    if problems:
+        raise ValueError(f"settings profile {name!r} refused by this server's policy:\n- " + "\n- ".join(problems))
+    return data
+
+
+def _list_settings_profiles() -> dict:
+    """Profile names in the folder, split into usable and refused (with the reason). For self_check."""
+    folder = _settings_profiles_dir()
+    out: dict = {"dir": str(folder), "profiles": [], "refused": {}}
+    if not folder.is_dir():
+        return out
+    for f in sorted(folder.glob("*.json")):
+        if not _PROFILE_NAME_RE.match(f.stem):
+            continue
+        try:
+            _load_settings_profile(f.stem)
+            out["profiles"].append(f.stem)
+        except ValueError as e:
+            out["refused"][f.stem] = str(e).split(":", 1)[-1].strip()[:300]
+    return out
 
 
 def _native_env() -> dict:
