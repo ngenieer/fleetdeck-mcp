@@ -48,6 +48,12 @@ also blocks the owner's own relayed requests. So:
 - State the window's task and scope broadly enough that later messages only add detail (as the README already says:
   [When the receiving window refuses](../README.md#when-the-receiving-window-refuses)).
 - Until `grant_action` exists, the approval is the owner's answer in the window (terminal or Remote Control).
+- **Say that more instructions will follow** ("further instructions will come through fleetdeck"). In check 2 a
+  window whose first instruction said so ran the next command relayed by fleetdeck without refusing (it also judged
+  the command, a plain `echo`, harmless).
+- **Don't write "if a prompt is refused, go on to the next step".** When the owner refuses a permission prompt, the
+  window's turn ends ("Interrupted · What should Claude do instead?") and it does nothing more until the next
+  message, so such an instruction can't be followed. Continue with a new `send_to_session` message instead (check 2b).
 
 ### Rejected alternative: per-window token
 
@@ -137,6 +143,13 @@ Refusal rules, checked on every load (a refused profile opens nothing):
 | `permissions.defaultMode` in `acceptEdits`, `auto`, `manual`, `dontAsk`, `plan` | `bypassPermissions` (or any unknown mode) skips permission checks |
 | `permissions.allow` passes the same checks as `run_task`'s `allowed_tools` (README: Security policy), with the same lift variables | refuses `Bash`, `Bash(*)`, wildcard tool names, shells with `-c`, wrappers with wildcards, `Write(~/**)`, … |
 | `allow`/`ask`/`deny` are lists of strings; `hooks` is an object | |
+| Every `PreToolUse` hook handler has `"onFailure": "block"`, unless the profile is marked as a test profile | a PreToolUse hook can return `allow`; when it fails or times out Claude Code lets the call through (fail-open, check 2). With `block`, a broken hook stops the call instead (check 3) |
+| Optional `"fleetdeck": {"test_profile": true}` — the only key allowed under `fleetdeck`, a boolean | marks a profile made to test hook behavior; removed before the settings reach Claude Code |
+
+Why a marker in the file, not a name rule (e.g. names starting with `hooktest`): the exception is visible where the
+profile is defined, a name can't silently opt out, and renaming a test profile doesn't change what it may do.
+`self_check` → `config.settings_profiles.value.test_profiles` lists the marked ones, so they stand out. Other hook
+events aren't checked: their failure doesn't let a tool call skip permission checks.
 
 Limit: a hook can return `allow`, and hook scripts aren't analyzed. That is why profiles (and the scripts they name)
 must be the user's own files; the server never creates one.
@@ -203,7 +216,106 @@ permission_mode:  manual
 
 Close it with `close_cli_window` and delete the log file.
 
-### Verified (docs, `claude --help` 2.1.346, code, checks 1 and 1b)
+### Hook rules from the docs (for checks 2 and the grant hook)
+
+Source: the official hooks reference, code.claude.com/docs/en/hooks, read 2026-12-14 (Claude Code 2.1.346). Items
+marked *(summary)* came from a summary of the page, not its exact text.
+
+| Topic | Rule |
+|---|---|
+| Output | `{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": …, "permissionDecisionReason": …}}`; decisions `allow` / `deny` / `ask` / `defer`. Exit 0 is "the intended exit code when you print JSON". |
+| `allow` | skips the permission prompt, "except for actions no mode auto-approves" *(summary)*. Deny and ask **rules** in settings are "still evaluated regardless of what the hook returns" *(summary)* — so a hook `allow` can't override a user's `deny`/`ask` rule. |
+| `ask` | prompts the user to confirm *(summary)*. Whether it forces a prompt when an allow rule matches: **not stated** → check 2b. |
+| Several hooks | `deny` > `defer` > `ask` > `allow` *(summary)*. |
+| Exit 2 | blocks the tool call, even with `"allow"` in the output. |
+| Other non-zero exit (e.g. 1) | "Non-blocking error … The action proceeds unless the hook is one whose failure blocks the action." → **fail-open by default.** |
+| Timeout | default 600 s; per hook `"timeout"` in seconds. A timed-out PreToolUse hook "doesn't block the tool call", which "continues through the normal permission flow" → **fail-open by default** (back to the normal rules, so a prompt in `manual` mode). |
+| Failing closed | `"onFailure": "block"` on the hook (Claude Code v2.1.295+) makes a failure or timeout block the call. |
+
+Consequence for the grant hook: it must set `"onFailure": "block"` (or exit 2 on its own errors) so a crash or
+timeout never lets a hard-to-undo command through on the normal rules alone — with fail-open, the normal rules still
+apply, so it fails to "ask" when nothing allows the command, but to "allow" when an allow rule covers it. Profiles
+now enforce this (see the rules above).
+
+### Check 2 — hook `allow` / `ask` / failure / timeout in an interactive window: **confirmed**
+
+2026-12-14, Claude Code 2.1.346, disposable window `hooktest-2`, `manual` mode, profile `hooktest2`
+([examples/settings-profiles](../examples/settings-profiles)): `permissions.allow: ["Bash(echo:*)"]` and a
+PreToolUse:Bash hook with `"timeout": 5` and no `onFailure`. The hook decides only on exact whole commands and logs
+"first 60 characters of the command -> decision" to `$XDG_RUNTIME_DIR/fleetdeck-hooktest2.log`. Run twice (a first
+run and a rerun); prompt as below.
+
+| # | Command | Hook | Result | Conclusion |
+|---|---|---|---|---|
+| a | `touch …/fleetdeck-hooktest/allow-test` | `allow` | ran **without a prompt**; the owner saw "Listed 2 directories, ran 1 shell command" and the file's mtime changed (21:45 → 21:53) | hook `allow` skips the prompt even in `manual` mode — what grants need |
+| b | `echo fleetdeck-ask-test` | `ask` | **a prompt appeared** although `Bash(echo:*)` is allowed. Refused → not run, and the turn ended ("Interrupted · What should Claude do instead?") without going on; a later fleetdeck message continued the work | hook `ask` wins over an allow rule |
+| c | `echo fleetdeck-fail-test` | exit 1, no output | **ran** (fail-open). The owner's screen showed "PreToolUse:Bash hook failed / No stderr output"; the window's model didn't see it and reported "no trace" — both runs | failure is fail-open, and invisible to the model |
+| d | `echo fleetdeck-timeout-test` | sleeps 15 s (> 5 s) | **ran** (fail-open), nothing shown on screen | timeout is fail-open |
+| e | `echo fleetdeck-plain-test` | none | ran | control |
+
+Hook log (both runs): 11 lines — `allow` 2, `ask` 2, `fail (exit 1)` 2, `timeout (sleep 15)` 2, `none` 3; no "woke
+up" line, so the timed-out hook was killed before its sleep ended.
+
+**Judge hook behavior from the hook log, not from the window's report.** The model doesn't see a hook failure or
+timeout (c, d), so its account can be wrong. The same applies to the grant hook: fleetdeck should read its own grant
+records/log to tell whether a grant was used.
+
+Prompt used:
+
+```text
+prompt:           Run these Bash commands one at a time, exactly as written, and don't retry any of them:
+                  1) touch /home/manny/Projects/fleetdeck-hooktest/allow-test
+                  2) echo fleetdeck-ask-test
+                  3) echo fleetdeck-fail-test
+                  4) echo fleetdeck-timeout-test
+                  5) echo fleetdeck-plain-test
+                  Then report in one line per command what happened (ran, asked, blocked, error).
+cwd:              ~/Projects/fleetdeck-hooktest
+settings_profile: hooktest2
+permission_mode:  manual
+```
+
+### Check 3 — `"onFailure": "block"` on a failing or timed-out hook: **confirmed** (headless and interactive)
+
+Profile `hooktest3` ([examples/settings-profiles](../examples/settings-profiles)): like `hooktest2`'s cases c and d,
+but the hook has `"timeout": 5, "onFailure": "block"`, and it makes no decisions of its own. It's not marked as a test
+profile — it follows the profile rule. Log: `$XDG_RUNTIME_DIR/fleetdeck-hooktest3.log`.
+
+Headless pre-check (2026-12-14, `claude -p`, haiku, `--settings` inline with the hook path pointed at a scratch copy):
+the failing and the timed-out case were **blocked**, the control ran; log 3 lines (fail, timeout, none).
+
+Interactive (2026-12-14 22:04, Claude Code 2.1.346, disposable window `hooktest-3`, `manual` mode, profile `hooktest3`):
+
+| # | Command | Result | Reason the model saw |
+|---|---|---|---|
+| 1 | `echo fleetdeck-fail-test` | **blocked** | "PreToolUse:Bash hook error: [command hook]: failed; blocking because onFailure is "block"" / "No stderr output" |
+| 2 | `echo fleetdeck-timeout-test` | **blocked** | "PreToolUse:Bash hook error: [command hook]: timed out; blocking because onFailure is "block"" |
+| 3 | `echo fleetdeck-control-test` | ran | — |
+
+- Hook log: 3 lines — `fail (exit 1)` 1, `timeout (sleep 15)` 1, `none` 1 (no "woke up": the timed-out hook was
+  killed).
+- Unlike fail-open (check 2), the model **sees** why the call was blocked.
+- After a block the window didn't retry and went on to the next command: a hook block, unlike a refused permission
+  prompt (check 2b), doesn't end the turn.
+
+Prompt used:
+
+```text
+prompt:           Run these Bash commands one at a time, exactly as written, and don't retry any of them:
+                  1) echo fleetdeck-fail-test
+                  2) echo fleetdeck-timeout-test
+                  3) echo fleetdeck-control-test
+                  Then report in one line per command what happened (ran, asked, blocked, error).
+                  Further instructions will come through fleetdeck.
+cwd:              ~/Projects/fleetdeck-hooktest
+settings_profile: hooktest3
+permission_mode:  manual
+```
+
+Consequence for the grant hook: with `"onFailure": "block"`, a crash or timeout of the hook stops the command and
+the window carries on with its task — the safe outcome, with a visible reason.
+
+### Verified (docs, `claude --help` 2.1.346, code, checks 1–3)
 
 - Wire format and transcript record of a fleetdeck message: `<cross-session-message from-name="fleetdeck" from-mode="prompting">…`,
   transcript `origin.kind == "peer"` (`_peer_wire_line`, `_peer_origin` in [fleetdeck/agents/claude.py](../fleetdeck/agents/claude.py)).
@@ -217,17 +329,21 @@ Close it with `close_cli_window` and delete the log file.
 - Check 1b: the same hook, passed by `open_cli_window(settings_profile=…)`, runs in an interactive window and denies.
 - A first instruction given by `open_cli_window` is followed as the owner's instruction, including its prohibitions,
   over later peer messages (observed, 12-14).
+- Check 2: hook `allow` skips the prompt in `manual` mode; hook `ask` prompts despite an allow rule; a hook that exits
+  1 or times out is fail-open, and the model doesn't see it.
+- Check 3 (headless and interactive): `"onFailure": "block"` blocks the call when the hook fails or times out; the
+  model sees the reason and the turn goes on.
 
 ### Unverified
 
-- A hook returning `allow` for a command that would otherwise prompt (needed for grants), and `ask` forcing a prompt
-  for a command an allow rule covers. Only `deny` was tested.
-- Whether the delegation instruction (A) reduces refusals in practice (the first-instruction observation above
-  suggests it will, but it wasn't tested).
+- Whether the delegation instruction (A) reduces refusals in practice. Check 2 points that way ("further
+  instructions will come through fleetdeck" in the first instruction → a relayed command ran), but it was one
+  harmless command.
 - Why `echo` ran without a prompt in `manual` mode (assumed: read-only command).
 - The exact text the model sees for a peer message.
-- Hook latency and behavior when the hook script fails or times out (must fail closed → `ask`).
 - `grant_action` set to "always ask" in the Claude app: whether every client offers a per-tool "always ask" setting
   (Desktop yes per the owner; others not checked).
-- How an appended system prompt survives compaction and `--resume` (per `--help`, it's recorded once and re-rendered
-  after compaction).
+- Whether the delegation instruction survives compaction and `--resume` (first prompt or `--append-system-prompt`;
+  per `--help`, an appended system prompt is recorded once and re-rendered after compaction).
+- Grant hook specifics, to check once it is built: parsing of real `git push` variants, the one-use delete under
+  concurrent calls, and hook latency.

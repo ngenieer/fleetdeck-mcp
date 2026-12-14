@@ -1,10 +1,16 @@
 {
+  "fleetdeck": {
+    "test_profile": true
+  },
   "hooks": {
     "PreToolUse": [
       {
         "matcher": "Bash",
         "hooks": [
-          {"type": "command", "command": "\"$HOME/.config/fleetdeck/settings-profiles/hooktest-hook.sh\""}
+          {
+            "type": "command",
+            "command": "\"$HOME/.config/fleetdeck/settings-profiles/hooktest-hook.sh\""
+          }
         ]
       }
     ]

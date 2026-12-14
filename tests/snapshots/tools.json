@@ -1534,6 +1534,7 @@
       "value": {
        "dir": "<HOME>/.config/fleetdeck/settings-profiles",
        "profiles": [],
+       "test_profiles": [],
        "refused": {}
       },
       "from": "default"

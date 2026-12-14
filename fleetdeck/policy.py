@@ -166,8 +166,12 @@ _PROFILE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 _PROFILE_MAX_BYTES = 64 * 1024
 # Only these keys may appear. Everything else (env, apiKeyHelper, additionalDirectories, statusLine, MCP and plugin
 # settings, skipDangerousModePermissionPrompt, …) is refused: an allowlist, so unknown keys can't widen a window.
-_PROFILE_KEYS = {"hooks", "permissions"}
+_PROFILE_KEYS = {"hooks", "permissions", "fleetdeck"}
 _PROFILE_PERMISSION_KEYS = {"allow", "ask", "deny", "defaultMode"}
+# "fleetdeck" holds fleetdeck's own notes about the profile and is removed before the settings reach Claude Code.
+# Its only key, test_profile: true, marks a profile made for testing hook behavior: such a profile may have
+# PreToolUse hooks without "onFailure": "block" (see _pretooluse_problems).
+_PROFILE_META_KEYS = {"test_profile"}
 
 
 def _settings_profiles_dir() -> Path:
@@ -190,15 +194,47 @@ def _owner_only_problem(p: Path) -> str | None:
     return None
 
 
+def _pretooluse_problems(entries, *, test: bool) -> list[str]:
+    """A PreToolUse hook can return allow/ask/deny. Claude Code lets the tool call go ahead when such a hook fails
+    (non-zero exit other than 2) or times out — fail-open, confirmed in check 2. So every PreToolUse hook must say
+    "onFailure": "block", unless the profile is marked as a test profile."""
+    if entries is None:
+        return []
+    if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
+        return ["hooks.PreToolUse must be a list of objects"]
+    problems: list[str] = []
+    for i, entry in enumerate(entries):
+        handlers = entry.get("hooks")
+        if not isinstance(handlers, list) or not all(isinstance(h, dict) for h in handlers):
+            problems.append(f"hooks.PreToolUse[{i}].hooks must be a list of objects")
+            continue
+        for j, h in enumerate(handlers):
+            if h.get("onFailure") != "block" and not test:
+                problems.append(f"hooks.PreToolUse[{i}].hooks[{j}] has no \"onFailure\": \"block\" — a PreToolUse hook "
+                                "that fails or times out would let the tool call through (mark test profiles with "
+                                "\"fleetdeck\": {\"test_profile\": true})")
+    return problems
+
+
 def _settings_profile_problems(data) -> list[str]:
     """Why a settings profile can't be used; empty when it's acceptable."""
     if not isinstance(data, dict):
         return ["the file must hold a JSON object"]
     problems = [f"key {k!r} is not allowed (allowed: {', '.join(sorted(_PROFILE_KEYS))})"
                 for k in data if k not in _PROFILE_KEYS]
+    meta = data.get("fleetdeck", {})
+    if not isinstance(meta, dict):
+        problems.append("'fleetdeck' must be an object")
+        meta = {}
+    problems += [f"fleetdeck.{k} is not allowed (allowed: {', '.join(sorted(_PROFILE_META_KEYS))})"
+                 for k in meta if k not in _PROFILE_META_KEYS]
+    if "test_profile" in meta and not isinstance(meta["test_profile"], bool):
+        problems.append("fleetdeck.test_profile must be true or false")
     hooks = data.get("hooks")
     if hooks is not None and not isinstance(hooks, dict):
         problems.append("'hooks' must be an object")
+    elif hooks:
+        problems += _pretooluse_problems(hooks.get("PreToolUse"), test=meta.get("test_profile") is True)
     perms = data.get("permissions")
     if perms is None:
         return problems
@@ -245,13 +281,22 @@ def _load_settings_profile(name: str) -> dict:
     problems = _settings_profile_problems(data)
     if problems:
         raise ValueError(f"settings profile {name!r} refused by this server's policy:\n- " + "\n- ".join(problems))
-    return data
+    return {k: v for k, v in data.items() if k != "fleetdeck"}  # fleetdeck's notes don't go to Claude Code
+
+
+def _is_test_profile(name: str) -> bool:
+    try:
+        data = json.loads((_settings_profiles_dir() / f"{name}.json").read_text())
+        return isinstance(data, dict) and isinstance(data.get("fleetdeck"), dict) and data["fleetdeck"].get("test_profile") is True
+    except (OSError, ValueError):
+        return False
 
 
 def _list_settings_profiles() -> dict:
-    """Profile names in the folder, split into usable and refused (with the reason). For self_check."""
+    """Profile names in the folder, split into usable and refused (with the reason), and which usable ones are
+    marked as test profiles. For self_check."""
     folder = _settings_profiles_dir()
-    out: dict = {"dir": str(folder), "profiles": [], "refused": {}}
+    out: dict = {"dir": str(folder), "profiles": [], "test_profiles": [], "refused": {}}
     if not folder.is_dir():
         return out
     for f in sorted(folder.glob("*.json")):
@@ -260,6 +305,8 @@ def _list_settings_profiles() -> dict:
         try:
             _load_settings_profile(f.stem)
             out["profiles"].append(f.stem)
+            if _is_test_profile(f.stem):
+                out["test_profiles"].append(f.stem)
         except ValueError as e:
             out["refused"][f.stem] = str(e).split(":", 1)[-1].strip()[:300]
     return out
