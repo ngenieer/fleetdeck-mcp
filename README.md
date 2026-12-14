@@ -50,7 +50,7 @@ Design history and field observations are in [NOTES.md](NOTES.md); the plan for 
 | `get_reply(cli_session_id, wait_seconds=45)` | The answer a window wrote to the last message sent with `send_to_session` (or to its first instruction, for windows opened with `open_cli_window`). Waits for the end of the turn. |
 | `suggest_window_setup(prompt)` | Before opening a window: working-folder candidates (folders named in the prompt → recent session folders → git repos under `~/Projects`, labeled with recent session names) and a suggested window name, for the client to confirm with the user. |
 | `open_cli_window(prompt, cwd, name?, permission_mode?, model?, placement="tab", remote_control?, settings_profile?)` | Open a **new terminal tab or window** (Ptyxis, GNOME Terminal, Konsole, kitty, WezTerm, Alacritty, foot, xterm, or a tmux window on headless machines — see [Opening new windows](#opening-new-windows)) running interactive `claude` with the first instruction. Returns `session_id` and `target_label` for `send_to_session`, plus the first `reply`. `settings_profile` picks a settings profile you set up (see [Security policy](#security-policy)). |
-| `self_check()` | Checks whether the Claude Code internal formats this server relies on still match: ok / degraded / broken, and what that affects. |
+| `self_check()` | Checks whether the Claude Code internal formats this server relies on still match: ok / degraded / broken, and what that affects. Also shows what the calling MCP client declared (`client`: name, protocol version, capabilities such as elicitation). |
 
 ## How it behaves
 
