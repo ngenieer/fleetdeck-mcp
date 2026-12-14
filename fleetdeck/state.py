@@ -98,11 +98,14 @@ def _norm(t: str) -> str:
 #  3) if neither is possible, don't send.
 # With FLEETDECK_CONFIRM=client-approval, 2) is replaced by a target_label check + the client's approval UI (no guarantee of confirmation).
 CONFIRM_MODE = os.environ.get("FLEETDECK_CONFIRM", "auto")
-# How grant_action has the owner approve a grant (docs/grant-action.md, G6/Q10): client-approval (default) relies on the
-# client's tool-approval prompt — set grant_action to "always ask" in the client; elicitation requires a confirmation
-# form through the client (refused if the client can't show one); auto uses the form when the client declares it.
-GRANT_CONFIRM_MODES = ("client-approval", "auto", "elicitation")
-GRANT_CONFIRM = os.environ.get("FLEETDECK_GRANT_CONFIRM", "client-approval")
+# How grant_action has the owner approve a grant (docs/grant-action.md, G15/G16): off (default) writes no grants — the
+# owner approves pushes in the window's own prompt; client-approval relies on the client's tool-approval prompt, which a
+# client in auto mode skips without the server knowing; elicitation requires a confirmation form through the client;
+# auto uses the form when the client declares it, else client-approval. out-of-band (phone confirmation) is reserved and
+# refused until it is built.
+GRANT_CONFIRM_MODES = ("off", "client-approval", "auto", "elicitation")
+GRANT_CONFIRM_RESERVED = ("out-of-band",)
+GRANT_CONFIRM = os.environ.get("FLEETDECK_GRANT_CONFIRM", "off")
 NATIVE_TIMEOUT = int(os.environ.get("FLEETDECK_CONFIRM_TIMEOUT", "55"))  # keep below the client's tool timeout
 
 

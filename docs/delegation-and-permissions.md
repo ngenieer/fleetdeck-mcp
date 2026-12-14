@@ -77,6 +77,10 @@ tests): [grant-action.md](grant-action.md).
 1. The owner asks, in the desktop conversation, for e.g. "push branch X of window W".
 2. The conversation calls **`grant_action(window, command)`**. The owner sets this tool to **"always ask"** in the
    Claude app, so every call shows them the window and the command. **That approval is the owner's authentication.**
+   *Update 2026-12-14 (window test):* this assumption failed — a conversation in auto mode called `grant_action` with
+   no prompt, and the server can't detect that. Grants are now **off by default**; the owner approves in the window's
+   own prompt, and phone confirmation outside the conversation is the next step
+   ([grant-action.md G16, G17, §9.4, §11](grant-action.md#94-window-test-result--done-2026-12-14)).
 3. On approval, fleetdeck parses the command into its fields (below) and writes a grant record:
    window (session id + pid/start time), parsed action, created_at, expires_at (TTL, e.g. 10 min), uses = 1.
 4. fleetdeck relays the request to the window with `send_to_session` as usual.
@@ -344,8 +348,8 @@ the window carries on with its task — the safe outcome, with a visible reason.
   harmless command.
 - Why `echo` ran without a prompt in `manual` mode (assumed: read-only command).
 - The exact text the model sees for a peer message.
-- `grant_action` set to "always ask" in the Claude app: whether every client offers a per-tool "always ask" setting
-  (Desktop yes per the owner; others not checked).
+- ~~`grant_action` set to "always ask" in the Claude app~~ — answered 2026-12-14: not reliable; a client in auto mode
+  skips it (grant-action.md §9.4). Grants default to off.
 - Whether the delegation instruction survives compaction and `--resume` (first prompt or `--append-system-prompt`;
   per `--help`, an appended system prompt is recorded once and re-rendered after compaction).
 - Grant hook specifics, to check once it is built: parsing of real `git push` variants, the one-use delete under

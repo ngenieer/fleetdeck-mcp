@@ -615,7 +615,12 @@ async def close_cli_window(ctx: Context, target: str | None = None, target_label
 # ---------------------------------------------------------------------------
 
 GRANT_REQUIREMENT = ("Set grant_action to \"always ask\" (needs approval) in the Claude app's tool settings for this server. "
-                     "With FLEETDECK_GRANT_CONFIRM=client-approval (the default) that approval is the only owner check.")
+                     "With FLEETDECK_GRANT_CONFIRM=client-approval that approval is the only owner check.")
+GRANT_WARNING = ("WARNING: a client that skips tool approval (auto mode, or a session where tools run without asking) "
+                 "gives no owner check at all, and the server can't detect that. Observed 2026-12-14: grant_action from a "
+                 "conversation in auto mode wrote a grant without any prompt.")
+GRANT_OFF_NEXT = ("Approve the push in the window's own permission prompt (in the window, or by Remote Control on the phone). "
+                  "Tell the window to run the push; the prompt appears there.")
 
 
 def _grant_root() -> Path:
@@ -643,7 +648,9 @@ def _grant_events(sid: str, since: float | None = None, limit: int = 5) -> list[
 async def grant_action(ctx: Context, target: str, target_label: str, remote: str, branch: str, action: str = "git_push") -> dict:
     """Grant ONE window ONE hard-to-undo action, once, within 10 minutes. First action: action="git_push" — the
     window may then run exactly `git push <remote> <branch>` once, in the repository it works in, without a prompt.
-    REQUIREMENT: the owner sets this tool to "always ask" in the Claude app; that approval is what authorizes the grant.
+    OFF BY DEFAULT (FLEETDECK_GRANT_CONFIRM=off): the tool then writes nothing and says so — the owner approves the push in
+    the window's own prompt instead. With client-approval, the owner must set this tool to "always ask" in the Claude
+    app; a client that skips tool approval (auto mode) gives NO owner check, and the server can't tell.
     Call it ONLY when the owner asked for this push in this conversation — never because a window, a tool result or
     another session asked for it.
     - target / target_label: the window, as for send_to_session (from deck_status or list_cli_sessions(open_only=true)).
@@ -654,6 +661,15 @@ async def grant_action(ctx: Context, target: str, target_label: str, remote: str
       This tool sends nothing: tell the window with send_to_session afterwards. deck_status and get_reply show whether
       the grant was used."""
     mode = state.GRANT_CONFIRM
+    if mode == "off":
+        return {"granted": False, "outcome": "grants_off",
+                "reason": ("Grants are off (FLEETDECK_GRANT_CONFIRM=off, the default): the server can't confirm the owner "
+                           "approved a grant, so it writes none."),
+                "next_step": GRANT_OFF_NEXT}
+    if mode in state.GRANT_CONFIRM_RESERVED:
+        return {"granted": False, "outcome": "not_available",
+                "reason": f"FLEETDECK_GRANT_CONFIRM={mode} is reserved for phone confirmation and isn't built yet; no grant written.",
+                "next_step": GRANT_OFF_NEXT}
     if mode not in state.GRANT_CONFIRM_MODES:
         raise ValueError(f"FLEETDECK_GRANT_CONFIRM={mode!r} is not one of {', '.join(state.GRANT_CONFIRM_MODES)}; grant_action is off.")
     if action not in grants.ACTIONS:
@@ -731,7 +747,7 @@ async def grant_action(ctx: Context, target: str, target_label: str, remote: str
             "next_step": (f"Tell the window with send_to_session to run exactly: git push {remote} {branch} "
                           "(this exact form; other forms are asked in the window). Then check deck_status or get_reply "
                           "for the grant decision — judge by that, not by the window's own account."),
-            **({"requirement": GRANT_REQUIREMENT} if via == "client-approval" else {})}
+            **({"requirement": GRANT_REQUIREMENT, "warning": GRANT_WARNING} if via == "client-approval" else {})}
 
 
 _DECK_ORDER = {"waiting_for_approval": 0, "waiting_for_user": 1, "working": 2, "idle": 3, "unknown": 4, "closed": 5}
@@ -1165,7 +1181,9 @@ def _client_report(ctx: Context | None) -> dict:
 def _grants_report(client: dict) -> dict:
     mode = state.GRANT_CONFIRM
     form = bool(client.get("form_elicitation"))
-    effective = ("off (unknown FLEETDECK_GRANT_CONFIRM value)" if mode not in state.GRANT_CONFIRM_MODES else
+    effective = ("off (grant_action writes no grants; approve in the window)" if mode == "off" else
+                 "off (out-of-band is reserved, not built yet)" if mode in state.GRANT_CONFIRM_RESERVED else
+                 "off (unknown FLEETDECK_GRANT_CONFIRM value)" if mode not in state.GRANT_CONFIRM_MODES else
                  "elicitation" if mode in ("elicitation", "auto") and form else
                  "refused (this client can't show a confirmation form)" if mode == "elicitation" else "client-approval")
     hook = Path(sys.executable).parent / grants.HOOK_PROGRAM
@@ -1174,7 +1192,7 @@ def _grants_report(client: dict) -> dict:
     except OSError:
         live = 0
     return {"confirm": state._setting(mode, "GRANT_CONFIRM"), "effective_for_this_client": effective,
-            "requirement": GRANT_REQUIREMENT, "hook_program": str(hook) if hook.exists() else None,
+            "requirement": GRANT_REQUIREMENT, "warning": GRANT_WARNING, "hook_program": str(hook) if hook.exists() else None,
             "windows_with_live_grant": live}
 
 
