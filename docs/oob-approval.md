@@ -389,6 +389,28 @@ button, timeout, closing when the phone answers), lock detection on other deskto
 client can send callback data that doesn't match the message's buttons (the nonce and `message_id` checks cover it
 either way), and two fleetdeck servers polling the same bot (expected: 409 for one of them, retried).
 
+## 16a. Channel roadmap (owner, 2026-12-15)
+
+| Channel | Status | Why |
+|---|---|---|
+| Telegram bot | **first version** (built) | inline buttons, outbound long polling, no inbound port |
+| Desktop dialog (zenity) | **first version** (built) | shown by the server itself; reachability only (D10) |
+| Slack (Socket Mode) | next candidate | buttons; events over an outbound WebSocket, no inbound port |
+| Discord (gateway) | next candidate | buttons; events over an outbound gateway connection, no inbound port |
+| Passkey (WebAuthn) approval page | for higher assurance later | a signature from the owner's device instead of a chat account; needs the page reachable only on a private network (e.g. Tailscale) |
+| Matrix | considered, on hold | approval by reaction instead of a button |
+| ntfy | on hold | the reply topic must be kept secret |
+| Pushover | on hold | no Deny button |
+| One-time code typed back | on hold | the code passes through the conversation: room for social engineering |
+| KakaoTalk | on hold | needs a business channel and an inbound server |
+| Email, Signal | on hold | no buttons |
+
+Adding a channel: **partly ready.** The request store, the limits and the single decision path
+(`ApprovalService.decide` in `fleetdeck/approvals.py`) don't depend on the channel, and the desktop channel already
+plugs in as an object (`DesktopChannel`: status / show / close). The phone side is still Telegram-specific inside
+`ApprovalService` (`_send_phone`, the poller, `handle_update`); a Slack or Discord channel first needs that extracted
+into the same kind of object (send, receive answers → `decide`, tidy up).
+
 ## 17. Setting up the approval bot
 
 Do these steps yourself; fleetdeck never creates the file.
