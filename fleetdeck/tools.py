@@ -791,6 +791,8 @@ def _deck_row(sid: str, v: dict | None, f: Path | None, now: float, watched: set
         "reply_first_line": scan.get("reply_first_line"),
         "remote_control": bool(entry and entry.get("bridgeSessionId")),
         "fleetdeck_watch": sid in watched,
+        # only when the last turn was cut off by a refused permission prompt or Esc
+        **({"turn_ended": scan["turn_ended"]} if scan.get("turn_ended") else {}),
         **_deck_grant(sid),
     }
 

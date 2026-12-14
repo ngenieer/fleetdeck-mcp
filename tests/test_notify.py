@@ -33,7 +33,7 @@ for k in NOTIFY_VARS:
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 for _m in [m for m in sys.modules if m in ("fleetdeck", "fleetdeck_mcp") or m.startswith("fleetdeck.")]:
     del sys.modules[_m]  # each test file gets its own server module (paths are read at import)
-from fleetdeck import notify, state, tools  # noqa: E402
+from fleetdeck import notify, policy, state, tools  # noqa: E402
 from fleetdeck.agents import claude  # noqa: E402
 
 ENV = dict(os.environ)  # restored by conftest while this file's tests run
@@ -254,6 +254,70 @@ def test_watching_a_window():
     MISSING = "55555555-5555-5555-5555-555555555555"
     g = notify._watch_window(MISSING, "open_cli_window", "new", "x", None, TS0, "x", time.time() + 0.2, poll=0.02)
     check("a window whose transcript doesn't exist yet is waited for (then times out)", next(g)["state"] == "timeout")
+
+
+# --- a turn cut off by a refused permission prompt or Esc (no turn_duration record; 2.1.346, 12-14) ----------------
+TOOL_USE = {"type": "assistant", "timestamp": iso(TS0 + 2),
+            "message": {"content": [{"type": "text", "text": "Pushing now."},
+                                    {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "git push origin main"}}]}}
+REJECTED = {"type": "user", "timestamp": iso(TS0 + 3), "toolDenialKind": "user-rejected", "toolUseResult": "User rejected tool use",
+            "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "is_error": True,
+                                     "content": "The user doesn't want to proceed with this tool use."}]}}
+REFUSED_MARK = {"type": "user", "timestamp": iso(TS0 + 3),
+                "message": {"content": [{"type": "text", "text": "[Request interrupted by user for tool use]"}]}}
+ESC_MARK = {"type": "user", "timestamp": iso(TS0 + 3),
+            "message": {"content": [{"type": "text", "text": "[Request interrupted by user]"}]}}
+
+
+def test_refused_prompt_ends_the_watch():
+    registry.clear()
+    write(PEER, TOOL_USE, REJECTED, REFUSED_MARK)
+    ev = next(watch(deadline_in=1.0))
+    check("refused prompt → prompt_refused (not a timeout)", ev["state"] == "prompt_refused" and ev["answer"] == "Pushing now.")
+    title, body = notify._format_event(ev, True)
+    check("the notice says the prompt was refused", "prompt refused" in title and "refused in that window" in body)
+
+    write(PEER, ANSWER, ESC_MARK)
+    ev = next(watch(deadline_in=1.0))
+    check("Esc → interrupted, marked as such", ev["state"] == "interrupted" and ev["ended_by"] == "interrupted"
+          and "(Esc)" in notify._format_event(ev, True)[1])
+
+    write(PEER, TOOL_USE, REJECTED)
+    check("a rejected tool result alone (marker not written yet) doesn't end the turn",
+          next(watch(deadline_in=0.2))["state"] == "timeout")
+
+    write(PEER, {**ESC_MARK, "isSidechain": True})
+    check("a sidechain marker is ignored", next(watch(deadline_in=0.2))["state"] == "timeout")
+
+
+def test_refused_prompt_frees_close_and_is_reported():
+    sent.clear()
+    set_env(NOTIFY="webhook", WEBHOOK_URL="https://hooks3.local/x")
+    registry.clear()
+    registry[SID] = {"window_status": "idle"}
+    write(PEER, TOOL_USE, REJECTED, REFUSED_MARK)
+    key = f"msg:{SID}:1"
+    status = notify._start_watch(key, "send_to_session", lambda dl: watch(deadline_in=5.0), True)
+    check("the watch starts", status.startswith("watching"))
+    for _ in range(300):
+        if key not in state._watches:
+            break
+        time.sleep(0.01)
+    check("the watch ends by itself after a refused prompt", key not in state._watches)
+    check("close_cli_window no longer refuses with 'still watching'",
+          policy._close_refusal({"sid": SID}, {"status": "idle"}, False, {SID: {}}) is None)
+    payload = json.loads(sent[-1].data)
+    check("the webhook carries state prompt_refused", payload["state"] == "prompt_refused")
+
+    r = claude._wait_reply(SID, BODY, TS0, 2)
+    check("get_reply: done, with turn_ended and a note not to retry",
+          r["reply_status"] == "done" and r["turn_ended"] == "prompt_refused" and "Don't retry" in r["reply_note"])
+    scan = claude._deck_scan(F)
+    check("deck_status scan: turn done, turn_ended shown", scan["turn_done"] is True and scan["turn_ended"] == "prompt_refused")
+
+    write(PEER, ANSWER, TURN_END)
+    check("a normal turn has no turn_ended", "turn_ended" not in claude._deck_scan(F)
+          and "turn_ended" not in claude._wait_reply(SID, BODY, TS0, 1))
 
 
 # --- watching a run_task task --------------------------------------------------------------------------
