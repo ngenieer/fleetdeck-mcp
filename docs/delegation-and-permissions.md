@@ -69,6 +69,9 @@ message, for the model to check. Rejected because:
 
 ## B. One-time grants (hard-to-undo actions)
 
+Detailed design (tool arguments, record format, `git push` parsing, decision table, test plan):
+[grant-action.md](grant-action.md).
+
 ### Flow
 
 1. The owner asks, in the desktop conversation, for e.g. "push branch X of window W".
