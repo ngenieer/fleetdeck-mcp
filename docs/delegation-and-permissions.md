@@ -69,8 +69,8 @@ message, for the model to check. Rejected because:
 
 ## B. One-time grants (hard-to-undo actions)
 
-Detailed design (tool arguments, record format, `git push` parsing, decision table, test plan):
-[grant-action.md](grant-action.md).
+Detailed design and the first version (`git push` only; tool arguments, record format, parsing, decision table,
+tests): [grant-action.md](grant-action.md).
 
 ### Flow
 

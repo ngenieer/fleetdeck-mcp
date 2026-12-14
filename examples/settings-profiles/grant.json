@@ -1,0 +1,28 @@
+{
+  "fleetdeck": {
+    "grant_hook": true
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$HOME/Projects/fleetdeck-mcp/.venv/bin/fleetdeck-grant-hook\"",
+            "timeout": 10,
+            "onFailure": "block"
+          }
+        ]
+      }
+    ]
+  },
+  "permissions": {
+    "deny": [
+      "Bash(git push --force*)",
+      "Bash(git push -f*)",
+      "Bash(git push --delete*)",
+      "Bash(git push --mirror*)"
+    ]
+  }
+}

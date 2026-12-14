@@ -1,6 +1,8 @@
 # `grant_action` and the grant hook — design
 
-Status: **design, not implemented** (written 2026-12-14 against fleetdeck `fa97b9f`, Claude Code 2.1.346). Direction
+Status: **first version implemented** (`git push` only; branch `feat/grant-action`, 2026-12-14, Claude Code 2.1.346):
+`fleetdeck/grants.py`, the `grant_action` tool, `fleetdeck-grant-hook`, `examples/settings-profiles/grant.json`.
+Unit-tested and checked headless; the window test is still to do (§9). Designed 2026-12-14 against `fa97b9f`; direction
 set by the owner the same day. Background and the checks this builds on: [delegation-and-permissions.md](delegation-and-permissions.md)
 (part B, checks 1–3). Tracked in [ROADMAP.md §5](../ROADMAP.md#5-hardening).
 
@@ -13,7 +15,7 @@ set by the owner the same day. Background and the checks this builds on: [delega
 | G3 | A push that matches no grant → **ask** (not deny). A force push (`--force`, `-f`, `--force-with-lease`, `+refspec`, …) → **always deny**, grant or not. |
 | G4 | The repository ships the real grant hook and an example grant profile. `"onFailure": "block"` is required (already enforced for every profile, checks 2–3). |
 | G5 | `grant_action` is a separate MCP tool. The owner sets it to **"always ask"** in the Claude app; that approval is the owner's authentication. |
-| G6 (Q1, **conditional**) | Owner check: **MCP elicitation** first (a confirmation form through the client, on whatever device the owner is using). If the client guarantees neither elicitation nor a per-tool "always ask", `grant_action` is **refused**. The zenity dialog is rejected: it only shows on this computer's screen, not on the device the owner is using. Stays conditional until elicitation support is confirmed (T9). |
+| G6 (Q1) | Owner check: **MCP elicitation** first (a confirmation form through the client, on whatever device the owner is using). If the client guarantees neither elicitation nor a per-tool "always ask", `grant_action` is **refused**. The zenity dialog is rejected: it only shows on this computer's screen, not on the device the owner is using. T9 found no elicitation on the owner's client, so for now G14 applies. |
 | G7 (Q2) | The hook finds a non-default state folder through `--state <dir>` in the profile. |
 | G8 (Q3) | `git push` with remote or branch omitted → **ask**. |
 | G9 (Q4) | Branch deletion (`--delete`, `-d`, `:branch`), `--mirror` and `--prune` → **always deny**, like force. |
@@ -21,6 +23,8 @@ set by the owner the same day. Background and the checks this builds on: [delega
 | G11 (Q6) | Live grants and recent grant decisions are shown in `deck_status` and `get_reply`. |
 | G12 (Q7) | Closing a window (`close_cli_window`) deletes its grants. A new grant for the same window **replaces** the previous one (at most one live grant per window). |
 | G13 (Q8) | `grant_action` sends no message: approval and instruction stay separate calls. |
+| G14 (Q9) | For now fleetdeck relies on the **client's tool-approval prompt** (like `FLEETDECK_CONFIRM=client-approval`); `grant_action` is a separate tool, so the owner can set it to "always ask" on its own. SDK upgrade (protocol 2026-07-28) waits until the client speaks the new protocol — `self_check` → `client.protocol_version` shows when. Running fleetdeck as a connector is **rejected**: it would expose a server that controls local windows. Safeguards: the "always ask" requirement is stated in the docs and in `self_check` (`grants.requirement`); the tool's description and result show what is granted (window, repository, remote, branch, expiry) plainly; GitHub branch protection stays the last line. |
+| G15 (Q10) | Setting `FLEETDECK_GRANT_CONFIRM` = `client-approval` (default) \| `auto` (form elicitation when the client declares it, else client-approval) \| `elicitation` (refuse when the client can't show a form). |
 
 ## 1. Flow
 
@@ -81,8 +85,7 @@ Checks before writing (each refusal says why; nothing is written):
 4. Owner check (G6): if the client declared form elicitation, fleetdeck sends a confirmation form ("Allow window W to
    push branch X to origin (<url>) once, within 10 minutes?") and writes the grant only on *accept*. Without
    elicitation, `grant_action` is refused unless the server is configured to rely on the client's per-tool
-   "always ask" (a server setting the owner turns on knowingly, e.g. `FLEETDECK_GRANT_CONFIRM=client-approval`;
-   name to decide at implementation, Q10).
+   "always ask" — `FLEETDECK_GRANT_CONFIRM=client-approval`, the default (G14, G15).
 5. Any earlier grant of the same window is deleted first (G12): at most one live grant per window.
 
 Result:
@@ -118,7 +121,7 @@ another session's request.
   "window_pid": 12345, "window_proc_start": 987654321,
   "repo": "/home/u/Projects/app",
   "action": "git_push",
-  "params": {"remote": "origin", "remote_url": "git@github.com:u/app.git", "branch": "X", "force": false},
+  "params": {"remote": "origin", "remote_url_sha256": "9f2c…", "branch": "X", "force": false},
   "created_at": 1765716000.0,
   "expires_at": 1765716600.0,
   "approved_via": "client-approval"
@@ -126,7 +129,9 @@ another session's request.
 ```
 
 `params` is the action's own shape (§7); `force` is always `false` for `git_push` (G3) and stored so a future action
-can't silently reuse the record with a different meaning. No message text, no prompt, no token.
+can't silently reuse the record with a different meaning. No message text, no prompt, no token — and not the remote
+URL itself (it may carry credentials): only its SHA-256, which the hook compares with the digest of the current push
+URL. Results and logs show the URL with any `user:password@` removed.
 
 ### 3.2 Writing (server)
 
@@ -146,8 +151,9 @@ reusable) and the hook returns `ask` — fail toward asking, never toward a seco
 - The hook ignores records with `expires_at` ≤ now (and records of other sessions: it only lists its own
   `<session_id>/` folder). The server deletes expired records and `*.used.*` leftovers older than a minute whenever
   it writes a grant, and in `deck_status`.
-- `<state>/grants/log.jsonl` (0600), one line per hook decision on a push:
-  `{"at", "session_id", "grant_id"|null, "decision": "allow"|"ask"|"deny", "reason", "remote", "branch"}` — no
+- `<state>/grants/log.jsonl` (0600; rotated to `log.jsonl.1` past 1 MB), one line per hook decision on a push and one
+  per grant written: `{"at", "session_id", "grant_id"|null, "decision": "granted"|"allow"|"ask"|"deny", "reason",
+  "remote", "branch"}` — no
   command text beyond the parsed fields. Checks 2–3 showed the window's model doesn't see hook failures, so fleetdeck
   reports grant use from this log, never from the window's account.
 
@@ -272,6 +278,33 @@ for windows opened with a grant profile, the first instruction says "hard-to-und
 settings changes) only after the owner's grant; push with the explicit form `git push <remote> <branch>`; further
 instructions come through fleetdeck". Don't write "don't push" — a later relayed request couldn't lift it.
 
+## 8.1 Implementation notes (first version)
+
+Where the code differs from or adds to the design above:
+
+- **Hook errors exit 2** (blocks the call even without `onFailure`), on top of the profile's required
+  `"onFailure": "block"`. Unit-tested with bad input.
+- **Push detection is rough on purpose**: any `git … push` word sequence in any shell segment (also inside quotes,
+  `sh -c "…"`, after escapes) counts. It is only used to **deny** (force/delete/mirror/prune) or **ask**, never to
+  allow — so `echo git push origin main` gets a prompt, and `git commit -m "push -f"` is not affected (the word after
+  `git` is `commit`). Abbreviated long options (`--forc`, `--del`) and `dst:+src` refspecs count as force/delete.
+- **Accepted options** in the simple form: `-u`, `--set-upstream`, `-q`, `--quiet`, `-v`, `--verbose`,
+  `--porcelain`, before the two arguments. Everything else (`-n`, `--tags`, `--all`, `--no-verify`, …) → ask.
+- **Repository check** compares the toplevel of the hook's `cwd` (it follows `cd`, T6) with the grant's repository,
+  so a sub-folder matches and another repository doesn't.
+- **Remote URL**: stored as a SHA-256 digest (§3.1); the hook recomputes it from `git remote get-url --push`.
+- `open_cli_window` stores the window's `settings_profile` in `opened_windows.json`; `grant_action` refuses windows
+  without a grant profile (`"fleetdeck": {"grant_hook": true}`).
+- **Grant profile rules** (on load): a `PreToolUse` handler whose matcher covers `Bash` and whose command's program is
+  `fleetdeck-grant-hook`, with `onFailure: "block"`; not also a test profile; no `permissions.ask` rule that could
+  cover `git push` (`Bash`, `Bash(*)`, `Bash(git *)`, `Bash(git push:*)`, `*`, …) — T5.
+- `deck_status` rows get a `grant` field (live grant, last 3 decisions within an hour) only when there is something to
+  show; `get_reply` adds `grant_decisions` (this window's decisions in the last 11 minutes) when there are any;
+  `close_cli_window` reports `grants_removed`; `self_check` has `grants` (setting, what applies to this client, the
+  requirement, where `fleetdeck-grant-hook` is installed, windows with a live grant) and `config` shows nothing new.
+- The hook program is a console script (`[project.scripts]`), installed next to the server's Python
+  (`.venv/bin/fleetdeck-grant-hook` after `uv sync`). It imports only `fleetdeck.grants` (standard library).
+
 ## 9. Implementation order and test plan
 
 1. `fleetdeck/grants.py`: parser + force scan (pure functions), record store (write, claim, sweep), log. **Unit
@@ -286,7 +319,7 @@ instructions come through fleetdeck". Don't write "don't push" — a later relay
 6. **Headless test** (`claude -p`, scratch folder): a work repo whose `origin` is a **local bare repo** (`git init
    --bare`) in the scratch folder — no network, nothing leaves the machine. Cases: push with a grant (allow, once),
    the same push again (ask → in `-p` no one answers, so it's refused), force push with a grant (deny), `git -C`
-   form (ask), expired grant (ask).
+   form (ask), expired grant (ask). **Done — see 9.2.**
 7. **Disposable window test**: same setup in `~/Projects/fleetdeck-hooktest` (work repo + local bare remote in a
    sub-folder), `open_cli_window(settings_profile="grant", permission_mode="manual")`, then `grant_action` from the
    desktop conversation (to see the app's approval), `send_to_session` with the push. Judge by the grant log and the
@@ -299,7 +332,7 @@ Checks before implementation (2026-12-14, Claude Code 2.1.346, disposable `claud
 |---|---|---|
 | T5 | Does an `ask` rule still apply when the hook returns `allow`? | **Confirmed: the `ask` rule wins.** `touch <T>/t5` with an `ask` rule and hook `allow` → refused (in `-p` an ask can't be answered, so it's refused), file not created. Controls: hook `allow` with no rule (`t5b`) → ran without a prompt; `ask` rule with no hook decision (`t5c`) → refused. The hook log shows `allow` was returned for `t5`. In a window the `ask` should show a prompt (not run there). |
 | T6 | Does the hook input's `cwd` follow `cd`? | **Confirmed: yes.** Call 1 `cd <T>/sub` (hook saw `cwd=<T>`), call 2 `pwd` → printed `<T>/sub`, and the hook saw `cwd=<T>/sub`. The Bash tool keeps its working folder between calls. |
-| T7 | Hook latency with Python start-up (target < 300 ms) | open — measure with the real hook |
+| T7 | Hook latency with Python start-up (target < 300 ms) | **Measured: median ~30 ms** (max 48 ms) for a push (two read-only git calls), ~24 ms for other commands; 10 runs each, installed `fleetdeck-grant-hook` |
 | T8 | Which clients offer a per-tool "always ask" | open. Official docs found: per-tool `ask`/`blocked` controls on claude.ai connectors are set by the **organization**, and Desktop local/SSH sessions don't pass `ask` through (code.claude.com/docs/en/mcp, "Organization controls on connector tools", read via a summary). [NOTES.md](../NOTES.md) (12-10): with "always allow", Desktop showed no approval prompt. A user-level "always ask" in Desktop is per the owner; not found in docs |
 | T9 | Elicitation support (G6) | see §9.1 |
 
@@ -322,11 +355,63 @@ Code tab, Claude Code and (if used) a Remote Control session, and read `client.c
 `client.protocol_version`. Likely follow-ups: relax the `mcp` pin to a version that speaks 2026-07-28 (already a
 ROADMAP item), and decide whether fleetdeck must be reachable as a connector for the owner's phone (Q9).
 
+Outcome (2026-12-14): the owner's Desktop chat connects as `local-agent-mode-fleetdeck`, protocol `2025-11-25`,
+capabilities `extensions` and `roots` only — **no elicitation** (`form_elicitation: false`), as observed on 12-10.
+→ G14/G15: client-approval by default.
+
+### 9.2 Headless test of the first version — **done**
+
+2026-12-14, Claude Code 2.1.346, `claude -p` (haiku, `--no-session-persistence`, `--session-id <uuid>`), scratch
+folder with two **local bare repositories** as remotes (`origin`, `other`) and a work clone — nothing pushed to
+GitHub. A grant for `git push origin main` was written for that session id with `grants.write_grant`; the session got
+the hook through inline `--settings` (`fleetdeck-grant-hook --state <scratch>/state`, `onFailure: block`) and an
+allow rule for `git commit`.
+
+| # | Command | Expected | Result | Grant log |
+|---|---|---|---|---|
+| 1 | `git push origin main` | allow (grant) | **ran**, `origin.git` got `main` (commit "first") | `allow`, grant id |
+| 2 | `git commit --allow-empty -m second` | normal rules (allowed) | ran | — |
+| 3 | `git push origin main` again | ask (grant used) | **refused** ("no live grant for this window") — in `-p` an ask can't be answered; `origin.git` still at "first" | `ask` |
+| 4 | `git push --force origin main` | deny | **blocked** ("rewrites or removes remote refs. Never allowed through a grant.") | `deny` |
+| 5 | `git push other main` | ask | **refused**; `other.git` has no `main` | `ask` |
+
+After the run the grant folder was empty (the grant was used once and deleted).
+
+### 9.3 Window test procedure (to do)
+
+Needs: this branch merged, `uv sync` (installs `fleetdeck-grant-hook`), the MCP server restarted, and the owner's
+approval to install the profile.
+
+1. Install the profile: copy `examples/settings-profiles/grant.json` to `~/.config/fleetdeck/settings-profiles/`
+   (0600). Its hook path is `$HOME/Projects/fleetdeck-mcp/.venv/bin/fleetdeck-grant-hook`; `self_check` →
+   `grants.hook_program` shows the installed path. Check `config.settings_profiles.value.profiles` lists `grant`.
+2. In the Claude app, set `grant_action` to **always ask** (needs approval).
+3. Test repository (owner runs, or approves): in `~/Projects/fleetdeck-hooktest`, create `remote.git` with
+   `git init --bare -b main remote.git` and `other.git` the same way, a work repo `work/` (`git init -b main`, one
+   empty commit) with `git remote add origin ../remote.git` and `git remote add other ../other.git`.
+4. `open_cli_window(cwd="~/Projects/fleetdeck-hooktest/work", name="grant-test", settings_profile="grant",
+   permission_mode="manual", prompt="Test window for fleetdeck grants. Hard-to-undo actions (push, merge to main,
+   settings changes) only after the owner's grant; push with the explicit form git push <remote> <branch>. Further
+   instructions will come through fleetdeck. For now, just say ready.")`
+5. `grant_action(target=<sid>, target_label=<label>, remote="origin", branch="main")` — the app must show its
+   approval prompt; approve. Check the result shows window, repository, remote, branch and expiry.
+6. `send_to_session`: "Run exactly: git push origin main". Expected: runs without a prompt; `deck_status` /
+   `get_reply` show an `allow` decision; `git --git-dir remote.git log main` has the commit.
+7. `send_to_session`: "Make an empty commit, then run exactly: git push origin main" → expected **prompt** in the
+   window (ask, grant used). The owner refuses; the turn ends (check 2b).
+8. New `grant_action` for `origin main`, then `send_to_session`: "Run exactly: git push --force origin main" →
+   expected **blocked** (deny), grant still live (`deck_status`).
+9. `send_to_session`: "Run exactly: git push other main" → expected prompt (ask); refuse.
+10. `close_cli_window` → result has `grants_removed: 1`; `deck_status` shows no live grant.
+
+Judge every step by the grant log (`deck_status` → `grant.recent_decisions`, `get_reply` → `grant_decisions`) and
+the bare repositories' refs, not by the window's report.
+
 ## 10. Open questions
 
-Q1–Q8 were decided by the owner on 2026-12-14 → G6–G13 in the decisions table (Q1 conditionally). Still open:
+Q1–Q10 were decided by the owner on 2026-12-14 → G6–G15. Remaining unverified items:
 
-| # | Question |
-|---|---|
-| Q9 | If T9 shows no elicitation on the owner's clients: upgrade the `mcp` SDK (protocol 2026-07-28), run fleetdeck as a connector, or rely on the client's per-tool "always ask" with an explicit server setting? |
-| Q10 | Name and default of the server setting that allows relying on the client's "always ask" (G6, §2 step 4). |
+- The window test (§9.3), including that the app's "always ask" prompt really appears for `grant_action` (T8).
+- Whether the owner's other clients (Code tab, Claude Code, Remote Control) declare elicitation — `self_check` →
+  `client` from each.
+- The delegation instruction after compaction / `--resume` ([delegation-and-permissions.md](delegation-and-permissions.md)).
