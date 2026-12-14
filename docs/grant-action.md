@@ -13,6 +13,14 @@ set by the owner the same day. Background and the checks this builds on: [delega
 | G3 | A push that matches no grant → **ask** (not deny). A force push (`--force`, `-f`, `--force-with-lease`, `+refspec`, …) → **always deny**, grant or not. |
 | G4 | The repository ships the real grant hook and an example grant profile. `"onFailure": "block"` is required (already enforced for every profile, checks 2–3). |
 | G5 | `grant_action` is a separate MCP tool. The owner sets it to **"always ask"** in the Claude app; that approval is the owner's authentication. |
+| G6 (Q1, **conditional**) | Owner check: **MCP elicitation** first (a confirmation form through the client, on whatever device the owner is using). If the client guarantees neither elicitation nor a per-tool "always ask", `grant_action` is **refused**. The zenity dialog is rejected: it only shows on this computer's screen, not on the device the owner is using. Stays conditional until elicitation support is confirmed (T9). |
+| G7 (Q2) | The hook finds a non-default state folder through `--state <dir>` in the profile. |
+| G8 (Q3) | `git push` with remote or branch omitted → **ask**. |
+| G9 (Q4) | Branch deletion (`--delete`, `-d`, `:branch`), `--mirror` and `--prune` → **always deny**, like force. |
+| G10 (Q5) | TTL fixed at 600 s. |
+| G11 (Q6) | Live grants and recent grant decisions are shown in `deck_status` and `get_reply`. |
+| G12 (Q7) | Closing a window (`close_cli_window`) deletes its grants. A new grant for the same window **replaces** the previous one (at most one live grant per window). |
+| G13 (Q8) | `grant_action` sends no message: approval and instruction stay separate calls. |
 
 ## 1. Flow
 
@@ -48,7 +56,7 @@ today. The README rule "a peer message is never an approval" stays true.
 ## 2. `grant_action` tool
 
 ```
-grant_action(target, target_label, action="git_push", remote, branch, ttl_seconds=600) -> dict
+grant_action(target, target_label, action="git_push", remote, branch) -> dict
 ```
 
 | Argument | Rule |
@@ -58,7 +66,7 @@ grant_action(target, target_label, action="git_push", remote, branch, ttl_second
 | `action` | `"git_push"` only for now. Unknown → error listing the supported actions. |
 | `remote` | remote name, `[A-Za-z0-9._-]{1,64}`, no leading `-`. |
 | `branch` | branch name, checked with the rules of `git check-ref-format --branch` (no leading `-`, no `..`, `:`, `~`, `^`, `?`, `*`, `[`, spaces, control chars, no trailing `.lock`), max 200 chars. Not `HEAD`. |
-| `ttl_seconds` | default 600, max 600 (G2). Values above are refused, not clipped, so the dialog never shows a value that isn't used. |
+| (no TTL argument) | fixed 600 s (G10). |
 
 Checks before writing (each refusal says why; nothing is written):
 
@@ -70,7 +78,12 @@ Checks before writing (each refusal says why; nothing is written):
 3. The repo: the window's working folder (`cwd` from the opened record) must be inside a git work tree; fleetdeck
    resolves its toplevel and the remote's push URL with `git -C <repo> remote get-url --push <remote>`
    (read-only, `GIT_CONFIG_NOSYSTEM=1`, no hooks run). Unknown remote → error.
-4. At most 5 live grants per window (stale ones are swept first).
+4. Owner check (G6): if the client declared form elicitation, fleetdeck sends a confirmation form ("Allow window W to
+   push branch X to origin (<url>) once, within 10 minutes?") and writes the grant only on *accept*. Without
+   elicitation, `grant_action` is refused unless the server is configured to rely on the client's per-tool
+   "always ask" (a server setting the owner turns on knowingly, e.g. `FLEETDECK_GRANT_CONFIRM=client-approval`;
+   name to decide at implementation, Q10).
+5. Any earlier grant of the same window is deleted first (G12): at most one live grant per window.
 
 Result:
 
@@ -80,9 +93,10 @@ Result:
  "note": "One use, this window only. Now ask the window to run exactly: git push origin X"}
 ```
 
-The `note` gives the exact command form the hook accepts (§4), so the caller can put it in the message. A later
-`deck_status` (or the window row of `list_cli_sessions`) shows live grants and the last grant decisions from the
-log (§3.4) — open question Q6.
+The `note` gives the exact command form the hook accepts (§4), so the caller can put it in the message (G13: the
+caller sends it with `send_to_session`; `grant_action` sends nothing). `deck_status` shows each window's live grant
+and its last grant decisions from the log (§3.4); `get_reply` adds the grant decision when one happened during the
+turn it reports (G11).
 
 The tool docstring says: call only when the owner asked for this push in this conversation; never on a window's or
 another session's request.
@@ -147,7 +161,7 @@ everything else as "not a simple push".
 
 1. **Force scan (any form).** If the raw command contains the word `push` and any of: `--force`, `--force-with-lease`,
    `--force-if-includes`, a short-option cluster containing `f` after `push` (`-f`, `-uf`), a refspec starting with
-   `+`, `--mirror`, `--delete`, `-d` after `push`, or a refspec starting with `:` → **deny**. This is a conservative
+   `+`, `--mirror`, `--prune`, `--delete`, `-d` after `push`, or a refspec starting with `:` → **deny** (G3, G9). This is a conservative
    text scan, done before parsing, so a force push hidden in a compound command is still denied. False positives
    (e.g. `echo "git push --force"`) are denied too; the owner can run those by hand.
 2. **Simple form.** The command must be, after `shlex.split` (POSIX):
@@ -178,7 +192,7 @@ in the window). The `grant_action` result and the first-instruction guidance tel
 
 | Command | Live matching grant | No matching grant |
 |---|---|---|
-| force / delete / mirror (step 1), any form | **deny** | **deny** |
+| force / delete / mirror / prune (step 1), any form | **deny** | **deny** |
 | simple `git push <remote> <branch>` | **allow**, grant consumed | **ask** |
 | other `git push` forms (`git -C`, `-c`, omitted remote/branch, other options, compound commands, …) | **ask** | **ask** |
 | `git <alias>` (not a builtin) | ask | ask |
@@ -187,16 +201,16 @@ in the window). The `grant_action` result and the first-instruction guidance tel
 
 `ask` leaves the decision to the owner in the window (or Remote Control), as today. Note: a hook `allow` doesn't
 override the user's own `deny`/`ask` rules (docs, summary) — a user `ask` rule for `git push` still prompts even
-with a grant (safe; to verify, test plan T5).
+with a grant (**confirmed headless, T5**). So the grant profile must not have an `ask` rule for `git push`; a user's own `ask` rule for it keeps prompting (safe).
 
 ## 5. Threat model and limits
 
 | Threat | Covered by | Limit |
 |---|---|---|
 | A peer session (or prompt-injected content in the window) asks the window to push | no grant → ask; force → deny | — |
-| A prompt-injected **desktop conversation** calls `grant_action` | the app's "always ask" approval shows window, remote, branch; the owner refuses | depends on the client offering "always ask" (Q1); a careless approval grants one push of one branch for ≤ 10 min |
+| A prompt-injected **desktop conversation** calls `grant_action` | the app's "always ask" approval shows window, remote, branch; the owner refuses | needs elicitation or a guaranteed "always ask" (G6, T9); a careless approval grants one push of one branch for ≤ 10 min |
 | A process running as the same user writes a grant file | — | **not covered**: same uid can write `<state>/grants/`, and also run `git push` directly. Grants guard against the *model* acting on a message, not against local malware |
-| The window `cd`s to another repo, or re-points `origin` | `cwd` and `remote_url` checks (§4.1 step 3) | relies on the hook input's `cwd` following `cd` (unverified, T6) |
+| The window `cd`s to another repo, or re-points `origin` | `cwd` and `remote_url` checks (§4.1 step 3) | the hook input's `cwd` follows `cd` (**confirmed headless, T6**) |
 | The push runs through something the hook doesn't see as a push (`make deploy`, `npm run …`, a script, an MCP GitHub tool, `gh`) | normal permission rules | not covered; Bash-only hook. Use deny/ask rules for such tools in the grant profile |
 | Force push / branch deletion that slips past the text scan | **GitHub branch protection** (no force push, no deletion, required checks on `main`) | the last line of defense; strongly recommended for every repo used this way |
 
@@ -207,7 +221,7 @@ with a grant (safe; to verify, test plan T5).
   path** — the window's environment has neither `FLEETDECK_*` nor the server's venv on `PATH` (stripped by
   `_terminal_env`).
 - State folder: the hook uses the same default resolution as the server. If the server uses `FLEETDECK_STATE`, the
-  profile passes it: `fleetdeck-grant-hook --state <dir>` (Q2).
+  profile passes it: `fleetdeck-grant-hook --state <dir>` (G7).
 - Example profile (`examples/settings-profiles/grant.json`; the user copies it and fixes the path):
 
 ```json
@@ -278,24 +292,41 @@ instructions come through fleetdeck". Don't write "don't push" — a later relay
    desktop conversation (to see the app's approval), `send_to_session` with the push. Judge by the grant log and the
    bare repo's refs, not by the window's report.
 
-Unverified, to settle in tests:
+Checks before implementation (2026-12-14, Claude Code 2.1.346, disposable `claude -p` sessions with
+`--no-session-persistence`, scratch folder, `--settings` inline; nothing of the user's touched):
 
-| # | Question | Test |
+| # | Question | Result |
 |---|---|---|
-| T5 | Does a user/profile `ask` rule for `git push` still prompt after a hook `allow`? (docs summary says deny/ask rules are still evaluated) | headless + window |
-| T6 | Does the hook input's `cwd` follow `cd` in the Bash tool, or is it the session's starting folder? | headless: `cd sub && …` is refused by the parser, so test with two Bash calls: `cd sub`, then `git push …` |
-| T7 | Hook latency with Python start-up (target < 300 ms) | headless, timed |
-| T8 | Which clients offer "always ask" per tool (Desktop yes per the owner; claude.ai, mobile, Claude Code as client?) | manual |
+| T5 | Does an `ask` rule still apply when the hook returns `allow`? | **Confirmed: the `ask` rule wins.** `touch <T>/t5` with an `ask` rule and hook `allow` → refused (in `-p` an ask can't be answered, so it's refused), file not created. Controls: hook `allow` with no rule (`t5b`) → ran without a prompt; `ask` rule with no hook decision (`t5c`) → refused. The hook log shows `allow` was returned for `t5`. In a window the `ask` should show a prompt (not run there). |
+| T6 | Does the hook input's `cwd` follow `cd`? | **Confirmed: yes.** Call 1 `cd <T>/sub` (hook saw `cwd=<T>`), call 2 `pwd` → printed `<T>/sub`, and the hook saw `cwd=<T>/sub`. The Bash tool keeps its working folder between calls. |
+| T7 | Hook latency with Python start-up (target < 300 ms) | open — measure with the real hook |
+| T8 | Which clients offer a per-tool "always ask" | open. Official docs found: per-tool `ask`/`blocked` controls on claude.ai connectors are set by the **organization**, and Desktop local/SSH sessions don't pass `ask` through (code.claude.com/docs/en/mcp, "Organization controls on connector tools", read via a summary). [NOTES.md](../NOTES.md) (12-10): with "always allow", Desktop showed no approval prompt. A user-level "always ask" in Desktop is per the owner; not found in docs |
+| T9 | Elicitation support (G6) | see §9.1 |
+
+### 9.1 T9 — elicitation
+
+| Item | Finding | Source |
+|---|---|---|
+| Protocol | Clients that support it declare `elicitation` at initialize (`{"form": {}, "url": {}}`; empty = form only); the server calls `elicitation/create` | modelcontextprotocol.io/specification/2025-11-25/client/elicitation |
+| Claude chat (claude.ai web, Desktop and mobile apps) | supported "when the call declares `elicitation`", for servers added **as connectors**; "on 2025-11-25 and earlier, don't rely on forms or links in Claude" — needs protocol **2026-07-28** | claude.com/docs/connectors/building/elicitation.md |
+| Claude Desktop, Code tab | supported for "servers added to Claude as connectors" | same page |
+| Claude Code (CLI) as client | supported: "Claude Code declares `elicitation: {form: {}, url: {}}`" (form only, `{}`, for claude.ai connectors) | code.claude.com/docs/en/mcp, "Respond to MCP elicitation requests" |
+| Claude Desktop with fleetdeck as a **local stdio** server | **not declared** when observed 12-10 (capabilities: roots and MCP Apps only) | [NOTES.md](../NOTES.md); comment on `CONFIRM_MODE` in `fleetdeck/state.py` |
+| Python MCP SDK in fleetdeck | `mcp==1.30.0` supports elicitation (`ctx.elicit`, `ElicitationCapability` with `form`/`url`); fleetdeck already uses it for window selection (`policy._form_elicitation_supported`). Its latest protocol is **2025-11-25** — older than the 2026-07-28 the Claude chat docs ask for | installed package, `mcp.types.LATEST_PROTOCOL_VERSION` |
+
+Conclusion: **unconfirmed for the owner's setup.** Elicitation from Claude chat needs (a) the server reached as a
+connector and (b) protocol 2026-07-28, which the pinned SDK doesn't speak; the one observation of Desktop + local
+stdio fleetdeck showed no elicitation. To confirm on the real clients, `self_check` reports what the connected client
+declared (branch `feat/client-capabilities`): after merging and restarting, call `self_check` from Desktop chat, the
+Code tab, Claude Code and (if used) a Remote Control session, and read `client.capabilities.elicitation` and
+`client.protocol_version`. Likely follow-ups: relax the `mcp` pin to a version that speaks 2026-07-28 (already a
+ROADMAP item), and decide whether fleetdeck must be reachable as a connector for the owner's phone (Q9).
 
 ## 10. Open questions
 
-| # | Question | Proposal |
-|---|---|---|
-| Q1 | Clients without a per-tool "always ask": refuse `grant_action` there, or add fleetdeck's own desktop confirmation dialog (zenity, as `FLEETDECK_CONFIRM` already does for window selection) as the owner check? | use the desktop dialog when available, in addition to the app approval; refuse if neither can be ensured |
-| Q2 | How the hook finds the state folder when `FLEETDECK_STATE` is set: `--state` in the profile (user edits it), or `open_cli_window` injects a variable (e.g. `FLEETDECK_GRANT_DIR`, exempt from the `FLEETDECK_*` stripping) into grant windows? | `--state` in the profile; no new env channel |
-| Q3 | Accept `git push` with omitted remote/branch by resolving `@{push}` in the hook? | not in v1 (ask) |
-| Q4 | Branch deletion (`--delete`, `:branch`), `--mirror`, `--prune`, `--tags`/`--all`: always deny like force, or ask? | deny `--delete`/`:x`/`--mirror`/`--prune` (hard to undo); `--tags`/`--all` → ask (not simple) |
-| Q5 | TTL: fixed max 600 s, or configurable by the server owner (`FLEETDECK_GRANT_MAX_TTL`)? | fixed 600 s in v1 |
-| Q6 | Where to show live grants and recent grant decisions: `deck_status`, the `get_reply` result after a relayed push, or a small `list_grants` tool? | `deck_status` row field + `get_reply` adds the grant decision when one happened in that turn |
-| Q7 | Revoking a grant before use (`grant_action(..., revoke=grant_id)` or a separate tool)? Closing the window (`close_cli_window`) should delete its grants. | delete on close in v1; revoke later |
-| Q8 | Should `grant_action` also send the message itself (one call: grant + `send_to_session`)? | no: keep the approval dialog about the grant only |
+Q1–Q8 were decided by the owner on 2026-12-14 → G6–G13 in the decisions table (Q1 conditionally). Still open:
+
+| # | Question |
+|---|---|
+| Q9 | If T9 shows no elicitation on the owner's clients: upgrade the `mcp` SDK (protocol 2026-07-28), run fleetdeck as a connector, or rely on the client's per-tool "always ask" with an explicit server setting? |
+| Q10 | Name and default of the server setting that allows relying on the client's "always ask" (G6, §2 step 4). |
