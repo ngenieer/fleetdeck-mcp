@@ -10,6 +10,10 @@ coding agent (Codex CLI, Gemini CLI, …) can be added as a plug-in without touc
 
 Non-goals: agent-to-agent chat; remote (HTTP) transport; macOS. Those are separate decisions.
 
+Related proposal: delegated instructions and one-time grants for windows fleetdeck opens —
+[delegation-and-permissions.md](delegation-and-permissions.md) (Claude-only, like `allowed_tools` under D5; carried next to
+`PermissionLevel` in `LaunchRequest`, not folded into it).
+
 ## 0. Decisions (owner, 2026-12-11)
 
 | # | Question | Decision |
