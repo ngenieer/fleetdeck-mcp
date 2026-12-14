@@ -30,7 +30,8 @@ from fleetdeck.agents import claude  # noqa: E402
 
 ENV = dict(os.environ)  # restored by conftest while this file's tests run
 PROMPT = "first instruction"
-HOOKS = {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "/x/hook.sh"}]}]}
+HOOKS = {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "/x/hook.sh", "onFailure": "block"}]}]}
+OPEN_HOOKS = {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "/x/hook.sh"}]}]}
 
 
 @pytest.fixture(autouse=True)
@@ -55,12 +56,13 @@ def test_good_profile_loads_unchanged():
     assert policy._load_settings_profile("good") == data
 
 
-@pytest.mark.parametrize("name", ["hooktest", "hooktest2"])
-def test_example_profiles_are_accepted(name):
+@pytest.mark.parametrize("name, test", [("hooktest", True), ("hooktest2", True), ("hooktest3", False)])
+def test_example_profiles_are_accepted(name, test):
     shutil.copy(REPO / f"examples/settings-profiles/{name}.json", PROFILES / f"{name}.json")
     (PROFILES / f"{name}.json").chmod(0o600)
     data = policy._load_settings_profile(name)
-    assert data["hooks"]["PreToolUse"][0]["matcher"] == "Bash"
+    assert data["hooks"]["PreToolUse"][0]["matcher"] == "Bash" and "fleetdeck" not in data
+    assert (name in policy._list_settings_profiles()["test_profiles"]) is test
     assert (REPO / f"examples/settings-profiles/{name}-hook.sh").stat().st_mode & 0o111, "the hook script is executable"
 
 
@@ -102,6 +104,58 @@ def test_widening_settings_are_refused(data, why):
     assert why in str(e.value) and "refused" in str(e.value)
 
 
+# --- PreToolUse hooks must fail closed ------------------------------------------------------------------------------
+def test_pretooluse_hook_without_on_failure_block_is_refused():
+    _write("open", {"hooks": OPEN_HOOKS})
+    with pytest.raises(ValueError, match=r'hooks\.PreToolUse\[0\]\.hooks\[0\] has no "onFailure": "block"'):
+        policy._load_settings_profile("open")
+    _write("cont", {"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"command": "/x", "onFailure": "continue"}]}]}})
+    with pytest.raises(ValueError, match="onFailure"):
+        policy._load_settings_profile("cont")
+
+
+def test_every_pretooluse_handler_is_checked():
+    hooks = {"PreToolUse": [HOOKS["PreToolUse"][0],
+                            {"matcher": "Edit", "hooks": [{"command": "/a", "onFailure": "block"}, {"command": "/b"}]}]}
+    _write("mixed", {"hooks": hooks})
+    with pytest.raises(ValueError, match=r"PreToolUse\[1\]\.hooks\[1\]"):
+        policy._load_settings_profile("mixed")
+
+
+def test_other_hook_events_are_not_checked():
+    _write("post", {"hooks": {"PostToolUse": OPEN_HOOKS["PreToolUse"]}})
+    assert policy._load_settings_profile("post")["hooks"]["PostToolUse"]
+
+
+@pytest.mark.parametrize("bad", [{"PreToolUse": {}}, {"PreToolUse": [1]}, {"PreToolUse": [{"hooks": "x"}]}])
+def test_malformed_pretooluse_is_refused(bad):
+    _write("bad", {"hooks": bad})
+    with pytest.raises(ValueError, match="must be a list of objects"):
+        policy._load_settings_profile("bad")
+
+
+def test_test_profile_marker_allows_open_hooks_and_is_removed():
+    _write("t", {"fleetdeck": {"test_profile": True}, "hooks": OPEN_HOOKS})
+    data = policy._load_settings_profile("t")
+    assert data == {"hooks": OPEN_HOOKS}, "the marker isn't passed to Claude Code"
+    assert policy._list_settings_profiles()["test_profiles"] == ["t"]
+
+
+@pytest.mark.parametrize("meta, why", [({"test_profile": "yes"}, "must be true or false"),
+                                       ({"other": 1}, "fleetdeck.other is not allowed"),
+                                       ([], "'fleetdeck' must be an object")])
+def test_bad_marker_is_refused(meta, why):
+    _write("m", {"fleetdeck": meta, "hooks": HOOKS})
+    with pytest.raises(ValueError, match=why):
+        policy._load_settings_profile("m")
+
+
+def test_false_marker_keeps_the_rule():
+    _write("f", {"fleetdeck": {"test_profile": False}, "hooks": OPEN_HOOKS})
+    with pytest.raises(ValueError, match="onFailure"):
+        policy._load_settings_profile("f")
+
+
 def test_lift_variable_applies_to_profiles_too(monkeypatch):
     _write("broad", {"permissions": {"allow": ["Bash(*)"]}})
     monkeypatch.setenv("FLEETDECK_ALLOW_UNRESTRICTED_BASH", "1")
@@ -138,7 +192,7 @@ def test_listing_for_self_check():
     assert got["dir"] == str(PROFILES) and got["profiles"] == ["ok"]
     assert list(got["refused"]) == ["bad"] and "bypassPermissions" in got["refused"]["bad"]
     shutil.rmtree(PROFILES)
-    assert policy._list_settings_profiles() == {"dir": str(PROFILES), "profiles": [], "refused": {}}
+    assert policy._list_settings_profiles() == {"dir": str(PROFILES), "profiles": [], "test_profiles": [], "refused": {}}
     PROFILES.mkdir(mode=0o700)
 
 

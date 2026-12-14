@@ -1,0 +1,20 @@
+{
+  "permissions": {
+    "allow": ["Bash(echo:*)"]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$HOME/.config/fleetdeck/settings-profiles/hooktest3-hook.sh\"",
+            "timeout": 5,
+            "onFailure": "block"
+          }
+        ]
+      }
+    ]
+  }
+}
