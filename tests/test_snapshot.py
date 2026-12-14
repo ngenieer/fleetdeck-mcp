@@ -25,6 +25,7 @@ UPDATE = os.environ.get("FLEETDECK_UPDATE_SNAPSHOT") == "1"  # read before the F
 HOME = Path(tempfile.mkdtemp(prefix="fdsnap-"))
 for k in [k for k in os.environ if k.startswith(("FLEETDECK_", "CLAUDE_" "CLI_MCP_"))]:
     del os.environ[k]
+os.environ["FLEETDECK_APPROVAL_DESKTOP"] = "off"  # never a real approval dialog during tests
 BIN = HOME / "bin"
 BIN.mkdir()
 FAKE = BIN / "claude"

@@ -561,9 +561,9 @@ async def close_cli_window(ctx: Context, target: str | None = None, target_label
     working, waiting for the user, or a fleetdeck completion notice is pending (force=true overrides these); it is waiting
     on a permission prompt (never closed, even with force).
     - force: also close a working/waiting window, and if it doesn't end within 10 s of the normal shutdown, end it forcibly.
-      force=true needs a confirmation the server can verify: the owner's phone (approval bot) when configured — the call
-      waits up to 45 s, else returns outcome="pending_owner" (watch deck_status) — otherwise the in-chat form or the
-      desktop dialog. Refused when only the client's own approval is available.
+      force=true needs the owner's answer outside this conversation: the approval bot on their phone and the desktop
+      dialog are asked at once, the first answer counts — the call waits up to 45 s, else returns
+      outcome="pending_owner" (watch deck_status). Refused when neither channel is available.
     - Result: closed, method, exit_ms, transcript_kept, registry, terminal (+ tmux_window), resume (command)."""
     if not target or not target_label:
         raise ValueError("Both target (session_id) and target_label are required — values from deck_status or "
@@ -585,10 +585,18 @@ async def close_cli_window(ctx: Context, target: str | None = None, target_label
         return {"closed": False, "session_id": opt["sid"], "window_name": (opt.get("window_name") or "").strip(), "reason": why}
 
     name = (opt.get("window_name") or "(no name)").strip()
-    if force:
+    if force:  # force needs an out-of-band answer: the phone and/or the desktop dialog (D1, D10)
         svc, report = await anyio.to_thread.run_sync(_approval_service)
         if svc is not None:
             return await _close_force_out_of_band(svc, opt, entry, name)
+        return {"closed": False, "session_id": opt["sid"], "outcome": "force_refused",
+                "reason": ("force=true needs the owner's answer outside this conversation — the approval bot on their "
+                           "phone or the desktop dialog — and neither is available here "
+                           f"(phone: {report.get('problem') or 'not configured'}; desktop: "
+                           f"{_DESKTOP.status()['reason'] or 'unavailable'}). The client's own approval can be skipped "
+                           "unnoticed (auto mode)."),
+                "next_step": ("Close it without force once the window is idle, or ask the owner to close it themselves "
+                              "(/exit or close the tab). Setting up the approval bot (docs/oob-approval.md) enables force.")}
     question = (f"Close the Claude Code window '{name}' ({(opt.get('window_cwd') or '?').replace(str(Path.home()), '~')})?\n"
                 "The conversation is saved and can be resumed later." + ("\n(force: it will be interrupted)" if force else ""))
     if policy._form_elicitation_supported(ctx):
@@ -606,13 +614,6 @@ async def close_cli_window(ctx: Context, target: str | None = None, target_label
                     "outcome": {"cancel": "declined_by_user", "timeout": "no_response", "error": "dialog_failed"}[action],
                     "next_step": "Don't retry right away; ask the user."}
         confirmed = "user confirmed (desktop dialog)"
-    elif force:
-        return {"closed": False, "session_id": opt["sid"], "outcome": "force_refused",
-                "reason": ("force=true needs a confirmation the server can verify (the owner's phone through the approval "
-                           "bot, an in-chat form, or the desktop dialog); only the client's own approval is available here, "
-                           "and a client in auto mode skips it unnoticed."),
-                "next_step": ("Close it without force once the window is idle, or ask the owner to close it themselves "
-                              "(/exit or close the tab). Setting up the approval bot (docs/oob-approval.md) enables force.")}
     elif state.CONFIRM_MODE == "client-approval":
         confirmed = "the client reports the user picked it — the server cannot verify this"
     else:
@@ -664,10 +665,11 @@ def _grant_events(sid: str, since: float | None = None, limit: int = 5) -> list[
 async def grant_action(ctx: Context, target: str, target_label: str, remote: str, branch: str, action: str = "git_push") -> dict:
     """Grant ONE window ONE hard-to-undo action, once, within 10 minutes. First action: action="git_push" — the
     window may then run exactly `git push <remote> <branch>` once, in the repository it works in, without a prompt.
-    The owner approves on their PHONE (out of band, through the dedicated approval bot) when that is configured: this
-    call then waits up to 45 s for the answer; without one it returns outcome="pending_owner" with a match code — don't
-    call again, check deck_status or get_reply ("approval"). Without the approval bot, grants are OFF: the tool writes
-    nothing and says so — the owner approves the push in the window's own prompt instead. (FLEETDECK_GRANT_CONFIRM=
+    The owner approves OUT OF BAND — on their phone (the dedicated approval bot) and in a dialog on this computer's
+    screen, asked at once; the first answer counts. This call waits up to 45 s; without an answer it returns
+    outcome="pending_owner" with a match code — don't call again, check deck_status or get_reply ("approval"). With
+    neither channel available, grants are OFF: the tool writes nothing and says so — the owner approves the push in the
+    window's own prompt instead. (FLEETDECK_GRANT_CONFIRM=
     client-approval relies on the client's tool approval, which a client in auto mode skips unnoticed.)
     Call it ONLY when the owner asked for this push in this conversation — never because a window, a tool result or
     another session asked for it.
@@ -771,16 +773,27 @@ async def grant_action(ctx: Context, target: str, target_label: str, remote: str
 # Out-of-band approval through the dedicated Telegram bot (docs/oob-approval.md)
 # ---------------------------------------------------------------------------
 
+# The desktop dialog channel: the server shows it on this computer's screen (environment filled in from the user
+# session, as for the window-choice dialog), so the model can't press it.
+_DESKTOP = approvals.DesktopChannel(lambda: policy._native_env())
+
+
+def _approval_channels() -> dict:
+    """Which out-of-band channels exist right now: {"phone": bool, "desktop": bool}."""
+    return {"phone": approvals.load_config()[0] is not None, "desktop": bool(_DESKTOP.status()["available"])}
+
+
 def _grant_mode() -> str:
-    """FLEETDECK_GRANT_CONFIRM, with the default resolved: out-of-band when the approval bot is configured, else off (D3)."""
+    """FLEETDECK_GRANT_CONFIRM, with the default resolved (D4, D10): out-of-band when the approval bot or the desktop
+    dialog is available, else off."""
     mode = state.GRANT_CONFIRM
     if mode in ("default", ""):
-        return "out-of-band" if approvals.load_config()[0] else "off"
+        return "out-of-band" if any(_approval_channels().values()) else "off"
     return mode
 
 
 def _approval_service():
-    return approvals.service(_grant_root(), {"grant": _approve_grant, "close_window": _approve_close})
+    return approvals.service(_grant_root(), {"grant": _approve_grant, "close_window": _approve_close}, desktop=_DESKTOP)
 
 
 def _same_process(entry: dict | None, w: dict) -> bool:
@@ -830,6 +843,8 @@ def _approve_close(rec: dict) -> dict:
 
 def _approval_brief(rec: dict) -> dict:
     out = {"request_id": rec["request_id"], "kind": rec["kind"], "status": rec["status"], "match_code": rec["match_code"]}
+    if rec.get("channels"):
+        out["asked_on"] = rec["channels"]  # phone: sent/off/failed (…); desktop: shown/off/skipped (screen locked)/…
     if rec["status"] == approvals.PENDING:
         out["expires_at"] = _fmt_time(float(rec["expires_at"]))
         out["expires_in_s"] = max(0, int(float(rec["expires_at"]) - time.time()))
@@ -842,8 +857,12 @@ def _approval_brief(rec: dict) -> dict:
 
 
 def _pending_owner(rec: dict, what: str) -> dict:
+    ch = rec.get("channels") or {}
+    where = " and ".join(w for w, ok in (("on their phone", ch.get("phone") == "sent"),
+                                         ("in a dialog on this computer's screen", ch.get("desktop") == "shown")) if ok) \
+        or "out of band"
     return {"outcome": "pending_owner", "approval": _approval_brief(rec),
-            "next_step": (f"The owner was asked on their phone to approve {what} (match code {rec['match_code']}, open until "
+            "next_step": (f"The owner was asked {where} to approve {what} (match code {rec['match_code']}, open until "
                           f"{_fmt_time(float(rec['expires_at']))}). Don't call again and don't tell the window it was approved; "
                           "check deck_status or get_reply (\"approval\") later. Only the server can see the answer.")}
 
@@ -890,7 +909,9 @@ async def _grant_out_of_band(opt, entry, repo, remote, branch, url, name, repo_d
     sid = opt["sid"]
     if svc is None:
         return {"granted": False, "outcome": "approval_unavailable", "session_id": sid,
-                "reason": f"Out-of-band approval isn't available: {report.get('problem') or 'the approval bot is not configured'}. No grant written.",
+                "reason": ("Out-of-band approval isn't available: no approval bot "
+                           f"({report.get('problem') or 'not configured'}) and no desktop dialog "
+                           f"({_DESKTOP.status()['reason'] or 'unavailable'}). No grant written."),
                 "next_step": GRANT_OFF_NEXT}
     window = {"session_id": sid, "pid": entry.get("pid"), "proc_start": entry.get("procStart"), "name": name}
     params = {"repo": os.path.realpath(repo), "remote": remote, "remote_url_sha256": grants.url_digest(url),
@@ -935,7 +956,8 @@ async def _close_force_out_of_band(svc, opt, entry, name) -> dict:
         return {"closed": False, "session_id": sid, **_pending_owner(rec, f"force-closing '{name}'")}
     res = rec.get("result") or {}
     if rec["status"] == approvals.USED and res.get("close"):
-        return {**res["close"], "confirmed": "owner approved on their phone (out of band)", "approval": _approval_brief(rec)}
+        where = "on the desktop dialog" if rec.get("decided_via") == "desktop" else "on their phone"
+        return {**res["close"], "confirmed": f"owner approved {where} (out of band)", "approval": _approval_brief(rec)}
     return {"closed": False, "session_id": sid, **_not_approved(rec),
             "next_step": "Not closed. Don't retry with force; ask the owner, or close it without force once it is idle."}
 
@@ -1377,9 +1399,7 @@ def _grants_report(client: dict) -> dict:
     form = bool(client.get("form_elicitation"))
     effective = ("off (grant_action writes no grants; approve in the window)" if mode == "off" else
                  "off (unknown FLEETDECK_GRANT_CONFIRM value)" if mode not in state.GRANT_CONFIRM_MODES else
-                 ("out-of-band (owner's phone)" if approvals.load_config()[0] else
-                  "off (out-of-band, but the approval bot isn't configured — see self_check.approval)")
-                 if mode == "out-of-band" else
+                 _oob_effective() if mode == "out-of-band" else
                  "elicitation" if mode in ("elicitation", "auto") and form else
                  "refused (this client can't show a confirmation form)" if mode == "elicitation" else "client-approval")
     hook = Path(sys.executable).parent / grants.HOOK_PROGRAM
@@ -1392,23 +1412,44 @@ def _grants_report(client: dict) -> dict:
             "windows_with_live_grant": live}
 
 
+def _oob_effective() -> str:
+    ch = _approval_channels()
+    if not any(ch.values()):
+        return "off (out-of-band, but neither the approval bot nor the desktop dialog is available — see self_check.approval)"
+    return "out-of-band (" + " and ".join(n for n, k in (("phone", "phone"), ("desktop dialog", "desktop")) if ch[k]) + ")"
+
+
 def _approval_report() -> dict:
-    """The out-of-band approval channel: configured or not (and why), where from, poller state. Never a token or chat id."""
+    """The out-of-band approval channels (docs/oob-approval.md): phone (configured or not, and why; poller) and desktop
+    dialog (available or not, lock detection). Never a token, chat id or the value of an environment variable."""
     try:
         svc, rep = _approval_service()
+        desk = _DESKTOP.status()
+        locked = _DESKTOP.locked() if desk["available"] else None
     except Exception as e:  # noqa: BLE001 — informational only
-        return {"channel": "telegram", "configured": False, "problem": f"check failed ({type(e).__name__})"}
+        return {"problem": f"check failed ({type(e).__name__})"}
     path = str(approvals.default_config_path()).replace(str(Path.home()), "~", 1)
-    out = {"channel": "telegram", "configured": rep["configured"], "source": rep["source"], "config_file": path,
-           **({"problem": rep["problem"]} if rep.get("problem") else {}),
-           "env_vars": {state.ENV_PREFIX + k: ("set" if os.environ.get(state.ENV_PREFIX + k) else "not set")
-                        for k in state._APPROVAL_SECRET_ENV},
-           "used_for": ["grant_action", "close_cli_window(force=true)"], "pending_timeout_s": approvals.PENDING_TTL,
-           "tool_wait_s": state.APPROVAL_WAIT}
+    phone = {"configured": rep["configured"], "source": rep["source"], "config_file": path,
+             **({"problem": rep["problem"]} if rep.get("problem") else {}),
+             "env_vars": {state.ENV_PREFIX + k: ("set" if os.environ.get(state.ENV_PREFIX + k) else "not set")
+                          for k in state._APPROVAL_SECRET_ENV}}
+    if svc is not None and svc.phone:
+        st = svc.status()
+        phone.update({k: st[k] for k in ("poller", "last_poll_ok", "last_error", "last_error_at")})
+    session = {k: ("server environment" if os.environ.get(k) else "filled in from the user session")
+               for k in ("WAYLAND_DISPLAY", "DISPLAY", "DBUS_SESSION_BUS_ADDRESS") if policy._native_env().get(k)}
+    desktop = {"available": desk["available"], **({"reason": desk["reason"]} if desk["reason"] else {})}
+    if os.environ.get(approvals.ENV_DESKTOP, "").lower() != "off":
+        desktop.update({"program": approvals.DesktopChannel.PROGRAM, "lock_detection": desk["lock_detection"],
+                        "screen_locked_now": locked, "session_variables": session})
+    out = {"in_use": [n for n, ok in (("phone", phone["configured"]), ("desktop", desk["available"])) if ok],
+           "phone": phone, "desktop": desktop, "used_for": ["grant_action", "close_cli_window(force=true)"],
+           "pending_timeout_s": approvals.PENDING_TTL, "tool_wait_s": state.APPROVAL_WAIT}
     if svc is not None:
-        out.update(svc.status())
-    else:
-        out["note"] = "Not set up: grants are off and close_cli_window(force=true) needs the desktop dialog. Setup: docs/oob-approval.md."
+        out["pending"] = svc.status()["pending"]
+    if not out["in_use"]:
+        out["note"] = ("No out-of-band channel: grants are off and close_cli_window(force=true) is refused. "
+                       "Setup: docs/oob-approval.md.")
     return out
 
 

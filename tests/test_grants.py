@@ -500,7 +500,7 @@ def test_out_of_band_without_a_bot_writes_nothing(window, monkeypatch):
     r = _call()
     assert r["granted"] is False and r["outcome"] == "approval_unavailable" and grants.live_grants(STATE, SID) == []
     assert "window's own permission prompt" in r["next_step"]
-    assert "isn't configured" in tools._grants_report({})["effective_for_this_client"]
+    assert "neither the approval bot nor the desktop dialog" in tools._grants_report({})["effective_for_this_client"]
 
 
 def test_client_approval_result_carries_the_warning(window):
@@ -622,7 +622,8 @@ def test_oob_approval_rechecks_the_remote(phone, monkeypatch):
 
 def test_oob_self_check_shows_the_channel_without_secrets(phone):
     rep = tools._approval_report()
-    assert rep["configured"] is True and rep["poller"] in ("idle", "polling") and "last_poll_ok" in rep
-    assert tools._grants_report({})["effective_for_this_client"] == "out-of-band (owner's phone)"
+    assert rep["phone"]["configured"] is True and rep["phone"]["poller"] in ("idle", "polling") and "last_poll_ok" in rep["phone"]
+    assert rep["in_use"] == ["phone"] and rep["desktop"]["available"] is False and "turned off" in rep["desktop"]["reason"]
+    assert tools._grants_report({})["effective_for_this_client"] == "out-of-band (phone)"
     dump = json.dumps(rep)
     assert BOT["token"] not in dump and str(CHAT) not in dump

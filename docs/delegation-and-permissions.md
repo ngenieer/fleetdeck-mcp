@@ -179,7 +179,7 @@ What still holds a person in the loop, because it runs outside the calling conve
 
 | Check | Where it shows | Skippable by the client? |
 |---|---|---|
-| desktop dialog (zenity), `FLEETDECK_CONFIRM=auto`/`native` | this computer's screen | no — the server runs it; but only useful when the owner is at this computer |
+| desktop dialog (zenity), `FLEETDECK_CONFIRM=auto`/`native`, and the approval dialog of [oob-approval.md](oob-approval.md) | this computer's screen | no — the server runs it; the only question is whether the owner is at this computer (reachability, D10) |
 | MCP elicitation form | the client | not known — whether an auto-mode client auto-accepts a form is unverified; the owner's Desktop client doesn't declare elicitation (grant-action.md §9.1) |
 | the window's own permission prompt (grant hook `ask`, `manual` mode) | the window / Remote Control | no — enforced by Claude Code in that window |
 | client tool approval (`client-approval`) | the client | **yes**, silently |
@@ -190,7 +190,7 @@ Consequence: `client-approval` is a convenience setting, not an owner check. Use
 
 ### Mitigation: refuse `close_cli_window(force=true)` until out-of-band exists
 
-Considered 2026-12-15. **Decided and built the same day: the middle option** ([oob-approval.md D1](oob-approval.md#decisions-owner-2026-12-15)) — with the approval bot configured, `force=true` needs the owner's phone; without it, the form or desktop dialog; client-approval alone is refused. The analysis below is kept for the record.
+Considered 2026-12-15. **Decided and built the same day: the middle option** ([oob-approval.md D1](oob-approval.md#decisions-owner-2026-12-15)) — later the same day replaced by D10: `force=true` needs an out-of-band answer — the desktop dialog and/or the phone, asked at once — and is refused otherwise. The analysis below is kept for the record.
 
 Proposal: while the only confirmation available is client-approval, refuse `force=true` (the desktop dialog or an
 elicitation form would still allow it); after out-of-band is built, `force=true` needs a phone Approve or the desktop

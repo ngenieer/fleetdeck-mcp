@@ -10,6 +10,7 @@ import pytest
 for _k in ("FLEETDECK_APPROVAL_TELEGRAM_TOKEN", "FLEETDECK_APPROVAL_TELEGRAM_CHAT_ID", "FLEETDECK_APPROVAL_TELEGRAM_USER_ID"):
     os.environ.pop(_k, None)
 os.environ["FLEETDECK_APPROVAL_CONFIG"] = "/nonexistent/fleetdeck-tests/approval-telegram.json"
+os.environ["FLEETDECK_APPROVAL_DESKTOP"] = "off"  # never a real dialog on the screen; tests use a fake desktop channel
 _BASE = dict(os.environ)
 
 

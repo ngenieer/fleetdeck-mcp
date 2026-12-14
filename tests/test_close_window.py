@@ -22,12 +22,13 @@ for d in ("projects/p", "reg", "state/tasks", "home/Projects"):
     (TMP / d).mkdir(parents=True)
 for k in [k for k in os.environ if k.startswith(("FLEETDECK_", "CLAUDE_" "CLI_MCP_"))]:
     del os.environ[k]
+os.environ["FLEETDECK_APPROVAL_DESKTOP"] = "off"  # never a real approval dialog during tests
 os.environ.update(HOME=str(TMP / "home"), FLEETDECK_PROJECTS_DIR=str(TMP / "projects"), FLEETDECK_REGISTRY_DIR=str(TMP / "reg"),
                   FLEETDECK_STATE=str(TMP / "state"), FLEETDECK_NO_FALLBACK="1", FLEETDECK_CONFIRM="client-approval")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 for _m in [m for m in sys.modules if m in ("fleetdeck", "fleetdeck_mcp") or m.startswith("fleetdeck.")]:
     del sys.modules[_m]  # each test file gets fresh server modules (paths are read at import)
-from fleetdeck import policy, state, terminals, tools  # noqa: E402
+from fleetdeck import approvals, policy, state, terminals, tools  # noqa: E402
 from fleetdeck.agents import claude  # noqa: E402
 
 ENV = dict(os.environ)
@@ -89,15 +90,18 @@ def fake(monkeypatch):
 
 
 def close(sid, force=False, label=None, dialog=None):
-    """force=True is confirmed by the desktop dialog (accepted) unless dialog=False: force needs a confirmation the
-    server can verify; client-approval alone is refused (docs/oob-approval.md D1)."""
+    """force=True is approved on a (fake) desktop dialog unless dialog=False: force needs an out-of-band answer;
+    client-approval alone is refused (docs/oob-approval.md D1, D10)."""
     o = next(o for o in opts() if o["sid"] == sid)
     use_dialog = force if dialog is None else dialog
     with contextlib.ExitStack() as st:
         if use_dialog:
-            st.enter_context(mock.patch.object(state, "CONFIRM_MODE", "auto"))
-            st.enter_context(mock.patch.object(policy, "_native_dialog_available", lambda: True))
-            st.enter_context(mock.patch.object(policy, "_native_confirm", lambda *a: "accept"))
+            from fakes.fake_desktop import FakeDesktop
+            svc = approvals.ApprovalService(tools._grant_root(), None, desktop=FakeDesktop(auto="a", delay=0.05),
+                                            handlers={"grant": tools._approve_grant, "close_window": tools._approve_close},
+                                            dialog_poll=0.02)
+            st.callback(svc.stop)
+            st.enter_context(mock.patch.object(tools, "_approval_service", lambda: (svc, {"configured": False})))
         return asyncio.run(tools.close_cli_window(Ctx(), target=sid, target_label=label or o["label"], force=force))
 
 
@@ -215,8 +219,6 @@ if __name__ == "__main__":
 # --- force through out-of-band approval (docs/oob-approval.md D1, D4) ---------------------------------------------
 from fakes.fake_telegram import CHAT, FakeAPI  # noqa: E402
 
-from fleetdeck import approvals  # noqa: E402
-
 BOT = {"token": "123456789:AAH" + "x" * 32, "chat_id": CHAT, "user_id": CHAT, "source": "test"}
 
 
@@ -243,12 +245,16 @@ def test_force_with_phone_approval_closes(phone):
     assert p.poll() is not None and "force" in api.sent[-1]["text"] and "working" in api.sent[-1]["text"]
 
 
-def test_force_phone_is_used_even_when_the_dialog_exists(phone):
+def test_force_asks_phone_and_desktop_and_the_phone_wins(phone):
+    from fakes.fake_desktop import FakeDesktop
     svc, api = phone
+    svc.desktop, svc.dialog_poll = FakeDesktop(), 0.02
     api.auto = "d"
     sid, p = window(status="busy")
-    r = close(sid, force=True)  # the desktop dialog would accept, but the configured phone decides
-    assert r["closed"] is False and r["outcome"] == "denied_by_owner" and p.poll() is None and len(api.sent) == 1
+    r = close(sid, force=True, dialog=False)
+    assert r["closed"] is False and r["outcome"] == "denied_by_owner" and p.poll() is None
+    assert r["approval"]["asked_on"] == {"phone": "sent", "desktop": "shown"}
+    assert svc.desktop.procs[-1].terminated  # the dialog was closed when the phone answered
 
 
 def test_force_pending_then_approved_later(phone, monkeypatch):
@@ -277,7 +283,7 @@ def test_force_channel_failure_is_refused(phone):
     svc, api = phone
     api.fail_send = "http 401"
     sid, p = window(status="busy")
-    r = close(sid, force=True)
+    r = close(sid, force=True, dialog=False)
     assert r["closed"] is False and r["outcome"] == "approval_channel_error" and p.poll() is None
     assert "Don't retry with force" in r["next_step"]
 

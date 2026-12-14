@@ -11,6 +11,7 @@ from pathlib import Path
 TMP = Path(tempfile.mkdtemp(prefix="fdproc-"))
 for k in [k for k in os.environ if k.startswith(("FLEETDECK_", "CLAUDE_" "CLI_MCP_"))]:
     del os.environ[k]
+os.environ["FLEETDECK_APPROVAL_DESKTOP"] = "off"  # never a real approval dialog during tests
 os.environ["FLEETDECK_STATE"] = str(TMP / "state")
 os.environ["FLEETDECK_REGISTRY_DIR"] = str(TMP / "sessions")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))

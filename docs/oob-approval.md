@@ -1,8 +1,9 @@
-# Out-of-band owner approval (Telegram)
+# Out-of-band owner approval (phone and desktop)
 
-Status: **first version built, not yet tried with a real bot** (2026-12-15; `fleetdeck/approvals.py`, wired into
-`grant_action` and `close_cli_window(force=true)`; unit-tested with a fake Bot API). The owner decided the open
-questions on 2026-12-15 (D1–D9 below). Follows from
+Status: **first version built, not yet tried with a real bot or a real dialog** (2026-12-15; `fleetdeck/approvals.py`,
+wired into `grant_action` and `close_cli_window(force=true)`; unit-tested with a fake Bot API and a fake dialog). The
+owner decided the open questions on 2026-12-15 (D1–D9), then changed the channel rule the same day (D10, which
+supersedes D1 and D4 where they differ). Follows from
 [grant-action.md G16, G17, §9.4, §11](grant-action.md#11-out-of-band-confirmation-design-not-built--g17) and the
 client-approval limit in [delegation-and-permissions.md](delegation-and-permissions.md#client-side-confirmation-can-be-skipped).
 Tracked in [ROADMAP.md §5](../ROADMAP.md#5-hardening). **Setting up the bot: [§17](#17-setting-up-the-approval-bot).**
@@ -20,6 +21,18 @@ Tracked in [ROADMAP.md §5](../ROADMAP.md#5-hardening). **Setting up the bot: [�
 | D7 (Q6) | The outcome is seen in `deck_status` and `get_reply` (`approval`). **No separate status tool.** |
 | D8 (Q7) | After a Deny, the window is **not** told anything. |
 | D9 (Q8, Q9) | No Remote Control approval path (the server can't put a button there). Next action to add: **merge to `main`** (ROADMAP §5). |
+| D10 (later on 2026-12-15) | **Two out-of-band channels, asked at once: the desktop dialog and the phone; the first answer counts.** The other channel is then tidied up (the phone message edited to "approved/denied on the desktop", the dialog closed). Both show the same match code and the same request. **A locked screen gets no dialog** (phone only); when the lock state can't be read, the dialog is shown (the phone goes along anyway). **Without the bot, the dialog alone approves.** If no channel can ask (screen locked without a bot, no dialog program or session, timeout), the failure rules apply: no grant, approve in the window's prompt; force refused. `FLEETDECK_GRANT_CONFIRM` default: out-of-band when **either** channel exists, else off. The in-chat form no longer confirms `force=true`. |
+
+### Why D10: reachability, not security
+
+The desktop dialog had been treated as a lesser check. It isn't: the server starts it, the model can't press it, and
+its answer never passes through a conversation — it is out of band exactly like the phone button. It was set aside
+only because of **reachability**: the server can't know whether the owner is in front of this screen. A request
+arriving through the Desktop app doesn't mean the owner is at the desktop — on 2026-12-15 the owner was following a
+cloud conversation on the phone while fleetdeck was connected through the Desktop app (`local-agent-mode`). Asking on
+both channels at once removes the guess: whichever the owner can reach answers, and a locked screen (owner away) skips
+the dialog. The remaining risk of an unattended unlocked screen is someone at the keyboard pressing Approve — the same
+person could type into the window directly.
 
 ## 0. Why
 
@@ -41,11 +54,11 @@ decides whether the server writes a live grant (or performs a forced close). It 
 
 ## 1. Scope
 
-| Action | Without the approval bot | With the approval bot |
+| Action | Channels asked (D10) | No channel can ask |
 |---|---|---|
-| `grant_action` (`git_push`) | off (default): nothing written, approve in the window's own prompt | the grant goes live only after Approve (D4) |
-| `close_cli_window(force=true)` | in-chat form or desktop dialog; **refused** with client-approval only (D1) | phone Approve required, also when the desktop dialog exists |
-| `close_cli_window` (no force) | unchanged | unchanged (D5) |
+| `grant_action` (`git_push`) | desktop dialog (unless the screen is locked) and phone (if the bot is configured), at once | no grant; approve in the window's own prompt |
+| `close_cli_window(force=true)` | same | refused (`force_refused` / `approval_channel_error`) |
+| `close_cli_window` (no force) | unchanged (D5): `FLEETDECK_CONFIRM` rules | unchanged |
 
 Not in scope: window choice for `send_to_session` (frequent, reversible). Next candidate: merge to `main` (D9). Rule for
 adding an action: hard to undo, rare, and fully described by fields the server can show (§4).
@@ -58,21 +71,25 @@ desktop conversation ── grant_action(W, origin, X)            (or close_cli_
   ▼
 server: same checks as before (window open, pid/start time, grant profile, repo, remote)
         → writes request  <state>/approvals/<request_id>.json   status=pending, nonce digest, expires_at (+120 s)
-        → first request of this process: getChat must say "private"
-        → sendMessage to the configured chat: what, where, expiry, match code, [Approve] [Deny]
-        → starts the poller if it isn't running
+        → desktop: dialog available and screen not locked? → zenity question dialog [Approve] [Deny] (same text, match code)
+        → phone (bot configured): first request of this process: getChat must say "private";
+          sendMessage to the configured chat: what, where, expiry, match code, [Approve] [Deny]; start the poller
+        → neither reached → expired (channel_error)
   │
   ├── the tool call waits up to 45 s (FLEETDECK_APPROVAL_WAIT); else returns outcome="pending_owner"
   │
   ▼
-owner's phone: presses Approve (or Deny, or nothing)
+owner: presses Approve or Deny on the phone or in the dialog (or nothing)
   │
   ▼
-server poller: getUpdates (long poll, outbound HTTPS only, no inbound port)
-        → callback_query: chat id and user id match? nonce matches a pending request on that message? not expired?
+server: phone → poller (getUpdates, long poll, outbound HTTPS only, no inbound port): chat id and user id match?
+                nonce matches a pending request on that message?
+        desktop → a watcher thread per dialog: exit 0 = Approve, 1 = Deny (also closing the dialog), 5 = timed out
+        → one decision path for both (ApprovalService.decide): pending → approved/denied, one-way under the lock,
+          so of two answers racing exactly one counts; the loser gets "already decided"
         → Approve: re-check the target (same pid/start time, same remote / still closable) → act (grant live / window closed)
           Deny / expiry: nothing done
-        → answerCallbackQuery + editMessageText (buttons removed, final state shown)
+        → tidy up: phone message edited (buttons removed, "approved on the desktop" etc.), dialog closed (terminated)
   │
   ▼
 conversation sees the outcome: in the waiting tool call, or later through deck_status / get_reply ("approval")
@@ -100,10 +117,11 @@ folder (Desktop and Claude Code each start one) don't race.
   "match_code": "K7QD",                      // shown in the tool result AND on the phone
   "nonce_sha256": "…",                       // the nonce itself is only in the Telegram buttons
   "message_id": 812,                         // to check the callback and edit the message
+  "channels": {"phone": "sent", "desktop": "shown"},  // or off / failed (…) / unavailable (…) / skipped (screen locked)
   "status": "pending",
   "created_at": 1765716000.0, "expires_at": 1765716120.0,
   "owner_pid": 4242, "owner_start": "…",     // the server process that created it (restart handling, §8)
-  "decided_at": null, "decided_via": null,   // telegram | timeout | restart | channel_error | replaced | not_done | grant_unused
+  "decided_at": null, "decided_via": null,   // telegram | desktop | timeout | restart | channel_error | replaced | not_done | grant_unused
   "result": null                             // e.g. {"grant_id", "grant_expires_at", "note"} or {"close": {…}}
 }
 ```
@@ -170,8 +188,13 @@ Approve by 23:32
 ```
 
 The remote URL is shown without credentials (`grants.redact_url`). After the decision the server edits the message:
-`✔ approved 23:30 — one push allowed until 23:40` / `✖ denied 23:30` / `expired (no answer)` /
-`expired (server restarted)` / `expired (channel error)` / `replaced by a newer request` / `not done: <reason>`.
+`✔ approved on the phone 23:30 — one push allowed until 23:40` / `✔ approved on the desktop 23:30 …` /
+`✖ denied on the desktop 23:30` / `expired (no answer)` / `expired (server restarted)` / `expired (channel error)` /
+`replaced by a newer request` / `not done: <reason>`.
+
+The desktop dialog shows the same text (HTML-escaped, so names can't add markup) plus "The same request is on your
+phone; the first answer counts." Its title carries the match code; **Deny is the default button** (`--default-cancel`),
+so a stray Enter doesn't approve; its own timeout is the time left until the request expires.
 
 ## 5. Nonce and callback data
 
@@ -205,14 +228,30 @@ The remote URL is shown without credentials (`grants.redact_url`). After the dec
   name, or `api error` (the token is part of every Bot API URL, and `urllib` errors carry the URL). `self_check` shows
   only whether the env variables are set.
 
+## 7a. The desktop dialog channel
+
+- Program: `zenity` (as for the window-choice dialog). Not installed → the channel is unavailable.
+- Environment: the MCP client may start the server without `WAYLAND_DISPLAY` / `DISPLAY` / `DBUS_SESSION_BUS_ADDRESS`
+  (observed 2026-12-15: the server started by the Desktop app has none of them). As for the window-choice dialog, the
+  server fills them in from the user session (`$XDG_RUNTIME_DIR/wayland-*`, `/tmp/.X11-unix/X0`, `$XDG_RUNTIME_DIR/bus`;
+  `policy._native_env`). If there is still no display or no session bus, the channel is unavailable. `self_check`
+  says for each variable whether it came from the server's environment or was filled in.
+- Lock state: `gdbus call --session` to `org.gnome.ScreenSaver.GetActive`, then `org.freedesktop.ScreenSaver.GetActive`
+  (3 s timeout each). `true` → no dialog; `false` → dialog; no answer → dialog.
+- `FLEETDECK_APPROVAL_DESKTOP=off` turns the channel off (headless machines, tests).
+- A dialog left behind by a server that exited does nothing when pressed (its watcher is gone); it closes at its own
+  timeout.
+
 ## 8. Fallback when there is no answer or no channel
 
 Out-of-band failing **never falls back to a client-side check**:
 
 | Case | `grant_action` | `close_cli_window(force=true)` |
 |---|---|---|
-| bot not configured | `grants_off` (D4) — or `approval_unavailable` with `FLEETDECK_GRANT_CONFIRM=out-of-band` — "approve the push in the window's own prompt" | in-chat form or desktop dialog; **refused** (`force_refused`) with client-approval only |
-| `sendMessage` / `getChat` fails | `approval_channel_error`; nothing written; same next step | `approval_channel_error`; not closed |
+| neither channel exists (no bot, no dialog program or session) | `grants_off` — or `approval_unavailable` with `FLEETDECK_GRANT_CONFIRM=out-of-band` — "approve the push in the window's own prompt" | `force_refused` |
+| no bot and the screen is locked | `approval_channel_error` ("no approval channel reached"); nothing written; same next step | `approval_channel_error`; not closed |
+| `sendMessage` / `getChat` fails | the dialog alone, if it was shown; else `approval_channel_error` | same |
+| the dialog fails to start or is killed | the phone alone, if it was sent; else `approval_channel_error` | same |
 | no answer within 45 s | `pending_owner` (the request stays open until 120 s) | `pending_owner` |
 | no answer within 120 s | `expired`; nothing written; the window will prompt when it pushes | `expired`; not closed |
 | poller errors (network, 409 another `getUpdates` consumer, 401 revoked token) | retried with backoff 2 → 30 s; a request that expires meanwhile gets `channel_error` | same |
@@ -264,18 +303,21 @@ window is not told about a Deny (D8).
 
 ## 13. Relation to existing settings
 
-- `FLEETDECK_GRANT_CONFIRM`: unset = `default` (D4). Values: `off`, `out-of-band`, `client-approval`, `auto`,
-  `elicitation` (the last three unchanged, with their warnings).
-- `FLEETDECK_CONFIRM` still governs the window choice and the normal close. For `force=true` it matters only when no
-  approval bot is configured: then the form/dialog it allows confirm force, and `client-approval` alone is refused.
+- `FLEETDECK_GRANT_CONFIRM`: unset = `default` = out-of-band when the bot **or** the desktop dialog exists, else off
+  (D10). Values: `off`, `out-of-band`, `client-approval`, `auto`, `elicitation` (the last three unchanged, with their
+  warnings).
+- `FLEETDECK_CONFIRM` governs only the window choice and the normal close. `force=true` always needs an out-of-band
+  answer (D10).
+- `FLEETDECK_APPROVAL_DESKTOP=off`: never use the desktop dialog for approvals.
 - The notification bot (`FLEETDECK_TELEGRAM_*`) is not used (D3): it may be read by another program (e.g. a Claude Code
   Telegram channel plugin polling the same bot → `getUpdates` conflicts), it may be a group chat, and it is send-only.
 - `FLEETDECK_APPROVAL_WAIT` (default 45, max 55): how long a tool call waits for the answer.
 
 ## 14. Implementation (first version)
 
-- `fleetdeck/approvals.py` (standard library only): configuration loading and file checks, `TelegramAPI`, the request
-  store, limits, message rendering, `ApprovalService` (create, wait, poller, callback handling, orphan expiry).
+- `fleetdeck/approvals.py` (standard library only): configuration loading and file checks, `TelegramAPI`,
+  `DesktopChannel` (availability, lock state, dialog), the request store, limits, message rendering, `ApprovalService`
+  (create on both channels, `decide` — the one decision path —, wait, poller, dialog watcher, orphan expiry).
 - `fleetdeck/tools.py`: `_grant_mode` (D4), `_grant_out_of_band`, `_close_force_out_of_band`, the approve handlers
   `_approve_grant` / `_approve_close` (re-check, then act), `_approval_view` for `deck_status` / `get_reply`,
   `self_check.approval`; startup expires orphaned pending requests.
@@ -300,9 +342,36 @@ Unit tests (no network; fake Bot API in `tests/fakes/fake_telegram.py`):
   exists; pending then approved later; a window that started waiting on a permission prompt meanwhile is not closed;
   channel failure → refused; a normal close doesn't ask the phone; force with client-approval only → refused.
 
+- Both channels (`tests/test_approvals.py`, fake dialog in `tests/fakes/fake_desktop.py`): the same text and match code
+  on both; desktop answers first (phone message edited "on the desktop"); desktop deny; phone answers first (dialog
+  terminated); simultaneous answers from both, 15 rounds → exactly one counts; locked screen → phone only, no dialog;
+  unknown lock state → dialog shown; no bot → dialog alone (approve, timeout); no bot and locked / dialog fails /
+  unavailable → `channel_error`; a killed dialog without a phone → `channel_error`; expiry closes the dialog; neither
+  channel → no service; `DesktopChannel` status reasons, lock detection (GNOME, freedesktop, none), the dialog command
+  (escaped text, Deny as default, timeout).
+- `tests/test_close_window.py`: force through the (fake) dialog; phone and dialog asked together, the phone's Deny
+  closes the dialog.
+
+Manual dialog test (shows real dialogs on the screen — the owner runs it, at the computer; no bot needed;
+`~/Projects/fleetdeck-hooktest` set up as in grant-action.md §9.3):
+
+1. Restart the MCP client; `self_check` → `approval.desktop.available: true`, `lock_detection: "gdbus"`,
+   `screen_locked_now: false`; `grants.effective_for_this_client` contains `desktop dialog`.
+2. Open the disposable `grant-test` window (grant profile, `manual` mode). `grant_action(origin, main)` → a dialog
+   titled "fleetdeck approval <code>" appears; the code matches the tool result. Check that **Deny** is highlighted.
+   Press **Approve** → `granted: true`; the window's `git push origin main` runs without a prompt.
+3. `grant_action` again → press **Deny** → `denied_by_owner`; asking again within 2 minutes → `refused`.
+4. `grant_action` again and leave the dialog: after 45 s → `pending_owner`; press Approve → `deck_status` shows
+   `approval.status: approved`.
+5. Lock the screen (Super+L), then call `grant_action` from a conversation on the phone → no dialog appears; without
+   the bot → `approval_channel_error` ("skipped (screen locked)"). Unlock and check nothing was left on the screen.
+6. `close_cli_window(force=true)` on the busy disposable window → dialog → Approve closes it.
+7. With the bot set up (§17): `grant_action` → dialog and phone message together; press on the phone → the dialog
+   disappears; next time press in the dialog → the phone message changes to "approved on the desktop".
+
 With the real bot (after §17; disposable window, local bare remote as in grant-action.md §9.3):
 
-1. `self_check` → `approval.configured: true`, `grants.effective_for_this_client: "out-of-band (owner's phone)"`, no
+1. `self_check` → `approval.phone.configured: true`, `grants.effective_for_this_client` mentions `phone`, no
    secret in the output.
 2. `grant_action` → phone message; Approve → `granted`; the push runs without a prompt; grant log `allow`; `deck_status`
    → `approval.status: used`.
@@ -315,10 +384,10 @@ With the real bot (after §17; disposable window, local bare remote as in grant-
 
 ## 16. Open questions
 
-None from the first round (decided as D1–D9). Remaining unverified until the real-bot test: whether a Telegram client
-can send callback data that doesn't match the message's buttons (the nonce and `message_id` checks cover it either
-way), and Telegram's behavior when the same bot is polled by two fleetdeck servers at once (expected: 409 for one of
-them, retried).
+None from the first round (decided as D1–D10). Unverified until the manual tests: the real dialog (look, default
+button, timeout, closing when the phone answers), lock detection on other desktops than GNOME, whether a Telegram
+client can send callback data that doesn't match the message's buttons (the nonce and `message_id` checks cover it
+either way), and two fleetdeck servers polling the same bot (expected: 409 for one of them, retried).
 
 ## 17. Setting up the approval bot
 
@@ -350,9 +419,9 @@ Do these steps yourself; fleetdeck never creates the file.
 
    (`"user_id"` is optional; it defaults to `chat_id`.)
 6. **Restart the MCP client** (e.g. quit and reopen Claude Desktop) so the new server code runs, then call `self_check`:
-   `approval.configured` must be `true` and `approval.problem` absent; `grants.effective_for_this_client` must say
-   `out-of-band (owner's phone)`. With the file in place, grants are on (D4); to keep them off, set
-   `FLEETDECK_GRANT_CONFIRM=off`.
+   `approval.phone.configured` must be `true` and `approval.phone.problem` absent; `grants.effective_for_this_client`
+   must mention `phone`. Grants are on whenever a channel exists (D10) — already with the desktop dialog alone; to keep
+   them off, set `FLEETDECK_GRANT_CONFIRM=off`.
 7. **Protect the account**: turn on Telegram's two-step verification (cloud password) and a passcode lock, and hide
    message previews on the lock screen.
 8. If the token may have leaked: BotFather → `/revoke`, then update the file.
