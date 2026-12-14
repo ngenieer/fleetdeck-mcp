@@ -427,7 +427,7 @@ conversation was a cloud session running in auto mode (`local-agent-mode` path),
 grant was written **without any owner check**. The server can't see this. → G16 (default `off`), G17 (out of band).
 
 Side observation: the turn ended by the refused prompt left fleetdeck's completion watch in place, so
-`close_cli_window` refused and needed `force=true` (ROADMAP §5).
+`close_cli_window` refused and needed `force=true`. Fixed 12-15 (`fix/interrupted-watch`): the turn ends with a "[Request interrupted by user for tool use]" record and no `turn_duration`; fleetdeck now reads that marker.
 
 ## 10. Open questions
 

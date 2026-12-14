@@ -132,6 +132,7 @@ The helper session exits after delivering, so a `SendMessage` reply from the rec
 - After delivery, `send_to_session` waits up to `wait_reply_seconds` (default 40, max 120) and collects what the receiving window wrote after the message, until the end of the turn (`system`/`turn_duration`) or until the user types something new in that window.
 - If it isn't finished in time: `reply_status=still_working` plus the partial answer; fetch the rest with `get_reply`.
 - If the receiving window stops on a permission prompt, its registry entry switches to `status: "waiting"`. `send_to_session` and `get_reply` then return `reply_status: "waiting_for_user"` with `waiting_for`, and tell the client to ask the user to approve or deny in that window (never to send the approval itself).
+- If the user refuses a permission prompt in the receiving window (or presses Esc), its turn ends without the usual end-of-turn record. fleetdeck reads Claude Code's "[Request interrupted by user…]" marker instead: `get_reply` returns `reply_status: "done"` with `turn_ended: "prompt_refused"` (or `"interrupted"`) and a note not to retry, `deck_status` shows the same `turn_ended` on the window's row, and the completion watch ends — so `close_cli_window` no longer needs `force=true` for such a window.
 - If the receiving window is busy, the result carries a `busy_note`: the message is handled after the current work, so the reply may be late.
 
 ### When the receiving window refuses
@@ -318,7 +319,7 @@ The server can push a short notice when work handed over through it finishes, so
 - `send_to_session` — when the receiving window finishes answering that message;
 - `open_cli_window` — when the window finishes answering its first instruction.
 
-Instructions you type yourself in a terminal are never watched. Each notice has the window name (for `run_task`: `run_task in <folder>`), the start of the instruction, the first line of the answer (or error) and how long it took. Notices are also sent when a window **stops for a permission prompt** (`needs your confirmation` — once each time it starts waiting), when the user **types a new instruction** before the answer finished (`was interrupted`), when the **window closes** first, and when the watch **times out** (`still running`).
+Instructions you type yourself in a terminal are never watched. Each notice has the window name (for `run_task`: `run_task in <folder>`), the start of the instruction, the first line of the answer (or error) and how long it took. Notices are also sent when a window **stops for a permission prompt** (`needs your confirmation` — once each time it starts waiting), when the user **types a new instruction** before the answer finished, or interrupts it with Esc (`was interrupted`), when the user **refuses a permission prompt** and the turn ends there (`stopped (prompt refused)`; webhook `state: "prompt_refused"`), when the **window closes** first, and when the watch **times out** (`still running`).
 
 The feature is off until `FLEETDECK_NOTIFY` names at least one backend. Several can be combined, e.g. `FLEETDECK_NOTIFY=desktop,ntfy`:
 

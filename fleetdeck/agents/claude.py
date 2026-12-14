@@ -256,6 +256,32 @@ def _user_text(rec: dict) -> str | None:
     return text
 
 
+# Written by Claude Code as a user record when a turn ends without system/turn_duration (observed 2.1.346, 12-14):
+# "[Request interrupted by user for tool use]" after the owner refuses a permission prompt (the tool_result before it
+# carries toolDenialKind "user-rejected"), "[Request interrupted by user]" after Esc.
+_INTERRUPT_MARKERS = (("[Request interrupted by user for tool use]", "prompt_refused"),
+                      ("[Request interrupted by user]", "interrupted"))
+
+
+def _interrupt_kind(rec: dict) -> str | None:
+    """"prompt_refused" / "interrupted" if this record is Claude Code's marker for a turn cut off by the user, else None."""
+    if rec.get("type") != "user" or rec.get("isSidechain") or rec.get("isMeta"):
+        return None
+    c = (rec.get("message") or {}).get("content")
+    if isinstance(c, str):
+        texts = [c]
+    elif isinstance(c, list):
+        texts = [x.get("text", "") for x in c if isinstance(x, dict) and x.get("type") == "text"]
+    else:
+        return None
+    for t in texts:
+        t = t.strip()
+        for marker, kind in _INTERRUPT_MARKERS:
+            if t.startswith(marker):
+                return kind
+    return None
+
+
 def _local_ts(ts: str | None) -> str:
     """Transcript UTC (Z) time → this machine's local time."""
     if not ts:
@@ -763,6 +789,9 @@ def _reply_scan(f: Path, body: str | None = None, since_ts: float = 0.0, typed: 
         if t == "system" and r.get("subtype") == "turn_duration":
             done, ended_by = True, "turn_end"
             break
+        if (kind := _interrupt_kind(r)):  # refused prompt / Esc: the turn ends with no turn_duration record
+            done, ended_by = True, kind
+            break
         if t == "user" and _user_text(r):
             done, ended_by = True, "user_typed_next"
             break
@@ -813,6 +842,12 @@ def _wait_reply(sid: str, body: str | None, since_ts: float, wait_seconds: int, 
     out = {"reply_status": st, "reply": r["reply"] or None, "message_at": r["message_at"]}
     if r["ended_by"] == "user_typed_next":
         out["reply_note"] = "The user typed a new instruction in that window, so the answer was cut off there."
+    elif r["ended_by"] in ("prompt_refused", "interrupted"):
+        out["turn_ended"] = r["ended_by"]
+        out["reply_note"] = (("The user refused a permission prompt in that window" if r["ended_by"] == "prompt_refused"
+                              else "The user interrupted that window") +
+                             ", so its turn ended there and it does nothing more until the next message. "
+                             "Don't retry the refused action; ask the user what to do next.")
     elif st == "waiting_for_user":
         out["waiting_for"] = waiting_for
         out["reply_note"] = (f"That window is stopped, waiting for the user's confirmation ({waiting_for or 'confirmation'}). "
@@ -1254,7 +1289,7 @@ def _deck_scan(f: Path) -> dict:
     if not last:
         return out
     i, text, who, name = last
-    texts, done = [], False
+    texts, done, ended = [], False, None
     for r in tail[i + 1:]:
         if r.get("type") == "assistant":
             c = (r.get("message") or {}).get("content")
@@ -1263,11 +1298,15 @@ def _deck_scan(f: Path) -> dict:
             elif isinstance(c, list):
                 texts += [b.get("text", "") for b in c if isinstance(b, dict) and b.get("type") == "text" and b.get("text")]
         elif r.get("type") == "system" and r.get("subtype") == "turn_duration":
-            done = True
+            done, ended = True, None
+        elif (kind := _interrupt_kind(r)):
+            done, ended = True, kind
     out.update({"last_instruction": state._deck_line(text, 120), "instruction_from": who,
                 "from_session": name if who == "other_session" else None,
                 "instruction_at": _ts(tail[i]), "reply_first_line": state._deck_line(texts[-1] if texts else None, 120),
                 "turn_done": done})
+    if ended:
+        out["turn_ended"] = ended  # the last turn was cut off by a refused prompt or Esc (no turn_duration record)
     return out
 
 

@@ -54,7 +54,6 @@ The later steps (abstract permission levels, session → agent routing, conforma
 | Option to turn off or redact prompts in the server log (tool calls are logged with their raw arguments) | todo | `_LoggedFastMCP` in [fleetdeck/tools.py](fleetdeck/tools.py) |
 | `deck_status`: for windows in `waiting_for_user` / `waiting_for_approval`, also return a hint to approve in that window directly, with where to find it (tab, or Remote Control name). The server still never sends an approval itself | todo | [README: When the receiving window refuses](README.md#when-the-receiving-window-refuses), [docs/adapters.md §6 rule 7](docs/adapters.md#6-tmux-input-for-agents-without-a-delivery-channel) |
 | Delegated instructions and one-time grants — first version built and window-tested (12-14). The window test showed the client's tool approval can be skipped (auto mode) unnoticed, so **grants are off by default** (`FLEETDECK_GRANT_CONFIRM=off`; approve in the window's own prompt). **Next: out-of-band confirmation** — `grant_action` makes a pending grant, the server asks the owner's phone (Telegram/ntfy) to approve or deny, outside any model ([docs/grant-action.md §11](docs/grant-action.md#11-out-of-band-confirmation-design-not-built--g17)). Later actions (merge) through the extension point | todo | [docs/grant-action.md](docs/grant-action.md), [docs/delegation-and-permissions.md](docs/delegation-and-permissions.md) |
-| A window whose turn ended because the owner refused a permission prompt (or interrupted it) keeps fleetdeck's completion watch, so `close_cli_window` refuses it and needs `force=true` (grant window test, 12-14). Release the watch for such turns, or show their state separately in `deck_status` | todo | [docs/grant-action.md §9.4](docs/grant-action.md#94-window-test-result--done-2026-12-14) |
 | Document what `run_task(resume_session_id=…)` can reach: any session on the machine, not only ones inside the allowed roots | todo | [README: How it behaves](README.md#how-it-behaves) |
 
 ## 6. Release
@@ -93,7 +92,7 @@ Checked 12-12. Where each kind of Claude conversation runs, and whether it can r
 | Run fleetdeck as an HTTP MCP server, expose it through a tunnel and register it as a claude.ai custom connector, so cloud threads call it without the Desktop app. **High risk:** it effectively opens a public command-execution entry point to this machine, so it needs strong authentication and a narrower tool set. It also needs an always-on process and tunnel, and opening new windows still needs a graphical session | decision needed | depends on "HTTP transport" in [§7](#7-optional); today the server is stdio only (`mcp.run()` in `main`, [fleetdeck/tools.py](fleetdeck/tools.py)) |
 | Test again if new Projects gets an option to run a thread locally | todo | the cloud-thread findings above |
 
-## 9. Done (12-11, 12-12)
+## 9. Done (12-11 – 12-15)
 
 - English translation of the code, docs and tool descriptions
 - Install entry point (`fleetdeck-mcp`), MIT license
@@ -110,3 +109,4 @@ Checked 12-12. Where each kind of Claude conversation runs, and whether it can r
 - Snapshot-test process and temp-folder leaks fixed, with a leak check
 - (12-12) Terminal launch: session environment, own scope, Ptyxis D-Bus activation, tab hint
 - (12-12) Tab hint: number only when the agent's children and Ptyxis's pseudo-terminals agree; Alt+number / Ctrl+Shift+O instead of Ctrl+PageUp/PageDown; the launcher process is reaped (no zombie)
+- (12-15) A turn ended by a refused permission prompt or Esc (Claude Code writes "[Request interrupted by user…]", no `turn_duration`) now ends fleetdeck's completion watch (`prompt_refused` / `interrupted` notice), shows as `turn_ended` in `get_reply` and `deck_status`, and no longer blocks `close_cli_window`

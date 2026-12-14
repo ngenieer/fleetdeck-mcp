@@ -63,6 +63,7 @@ def _notify_config() -> dict:
 _STATE_VERB = {
     "done": "finished", "failed": "failed", "cancelled": "was cancelled",
     "waiting_for_user": "needs your confirmation", "interrupted": "was interrupted",
+    "prompt_refused": "stopped (prompt refused)",
     "window_closed": "window closed", "timeout": "still running",
 }
 
@@ -95,7 +96,10 @@ def _format_event(ev: dict, include_text: bool) -> tuple[str, str]:
     if ev.get("where") and st not in ("window_closed", "timeout"):
         lines.append(_short(ev["where"], 200))
     if st == "interrupted":
-        lines.append("A new instruction was typed in that window before the answer finished.")
+        lines.append("Interrupted in that window (Esc) before the answer finished." if ev.get("ended_by") == "interrupted"
+                     else "A new instruction was typed in that window before the answer finished.")
+    elif st == "prompt_refused":
+        lines.append("A permission prompt was refused in that window, so its turn ended there.")
     elif st == "window_closed":
         lines.append("The window closed before the answer finished.")
     if st == "timeout":
@@ -207,7 +211,7 @@ def _watch_task(task_id: str, deadline: float, poll: float = _NOTIFY_POLL):
 def _watch_window(sid: str, source: str, window: str, instruction: str, body: str | None, since_ts: float,
                   typed: str | None, deadline: float, poll: float = _NOTIFY_POLL, where: str | None = None):
     """Yield events for one message/first instruction in a window: waiting_for_user (each time it starts waiting),
-    then exactly one end event: done / interrupted / window_closed / timeout. Reuses _reply_scan; the transcript is
+    then exactly one end event: done / prompt_refused / interrupted / window_closed / timeout. Reuses _reply_scan; the transcript is
     only re-read when it has grown."""
     base = {"source": source, "id": sid, "window": window, "instruction": instruction}
     if where:
@@ -224,8 +228,10 @@ def _watch_window(sid: str, source: str, window: str, instruction: str, body: st
             pass  # a freshly opened window may have no transcript yet
         elapsed = time.time() - since_ts
         if r.get("done"):
-            yield {**base, "state": "done" if r.get("ended_by") == "turn_end" else "interrupted",
-                   "answer": r.get("reply"), "elapsed_s": elapsed}
+            # turn_end → done; prompt_refused → its own state; Esc or a newly typed instruction → interrupted
+            ended = r.get("ended_by")
+            st = {"turn_end": "done", "prompt_refused": "prompt_refused"}.get(ended, "interrupted")
+            yield {**base, "state": st, "ended_by": ended, "answer": r.get("reply"), "elapsed_s": elapsed}
             return
         v = claude._open_sessions_registry().get(sid)
         seen_open = seen_open or v is not None
