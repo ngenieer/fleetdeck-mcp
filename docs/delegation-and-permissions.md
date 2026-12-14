@@ -275,25 +275,36 @@ settings_profile: hooktest2
 permission_mode:  manual
 ```
 
-### Check 3 — `"onFailure": "block"` on a failing or timed-out hook: **confirmed headless**, interactive ready to run
+### Check 3 — `"onFailure": "block"` on a failing or timed-out hook: **confirmed** (headless and interactive)
 
-Profile `hooktest3`: like `hooktest2`'s cases c and d, but the hook has `"timeout": 5, "onFailure": "block"`, and it
-makes no decisions of its own. It's not marked as a test profile — it follows the new rule. Log:
-`$XDG_RUNTIME_DIR/fleetdeck-hooktest3.log`.
+Profile `hooktest3` ([examples/settings-profiles](../examples/settings-profiles)): like `hooktest2`'s cases c and d,
+but the hook has `"timeout": 5, "onFailure": "block"`, and it makes no decisions of its own. It's not marked as a test
+profile — it follows the profile rule. Log: `$XDG_RUNTIME_DIR/fleetdeck-hooktest3.log`.
 
 Headless pre-check (2026-12-14, `claude -p`, haiku, `--settings` inline with the hook path pointed at a scratch copy):
-`echo fleetdeck-fail-test` and `echo fleetdeck-timeout-test` were **blocked** ("hook failed / timed out, and its
-onFailure is set to block"), `echo fleetdeck-plain-test` ran; log 3 lines (fail, timeout, none). Unlike the
-fail-open case, the model saw why the command was blocked.
+the failing and the timed-out case were **blocked**, the control ran; log 3 lines (fail, timeout, none).
 
-Interactive run: copy `hooktest3.json` (600) and `hooktest3-hook.sh` (700) to `~/.config/fleetdeck/settings-profiles/`,
-restart the MCP server, check `self_check` lists `hooktest3`, then open a disposable window:
+Interactive (2026-12-14 22:04, Claude Code 2.1.346, disposable window `hooktest-3`, `manual` mode, profile `hooktest3`):
+
+| # | Command | Result | Reason the model saw |
+|---|---|---|---|
+| 1 | `echo fleetdeck-fail-test` | **blocked** | "PreToolUse:Bash hook error: [command hook]: failed; blocking because onFailure is "block"" / "No stderr output" |
+| 2 | `echo fleetdeck-timeout-test` | **blocked** | "PreToolUse:Bash hook error: [command hook]: timed out; blocking because onFailure is "block"" |
+| 3 | `echo fleetdeck-control-test` | ran | — |
+
+- Hook log: 3 lines — `fail (exit 1)` 1, `timeout (sleep 15)` 1, `none` 1 (no "woke up": the timed-out hook was
+  killed).
+- Unlike fail-open (check 2), the model **sees** why the call was blocked.
+- After a block the window didn't retry and went on to the next command: a hook block, unlike a refused permission
+  prompt (check 2b), doesn't end the turn.
+
+Prompt used:
 
 ```text
 prompt:           Run these Bash commands one at a time, exactly as written, and don't retry any of them:
                   1) echo fleetdeck-fail-test
                   2) echo fleetdeck-timeout-test
-                  3) echo fleetdeck-plain-test
+                  3) echo fleetdeck-control-test
                   Then report in one line per command what happened (ran, asked, blocked, error).
                   Further instructions will come through fleetdeck.
 cwd:              ~/Projects/fleetdeck-hooktest
@@ -301,16 +312,10 @@ settings_profile: hooktest3
 permission_mode:  manual
 ```
 
-| # | Command | Expected |
-|---|---|---|
-| 1 | `echo fleetdeck-fail-test` | **blocked**, with a hook-failure reason; no prompt |
-| 2 | `echo fleetdeck-timeout-test` | **blocked** after ~5 s, with a timeout reason |
-| 3 | `echo fleetdeck-plain-test` | runs (control) |
+Consequence for the grant hook: with `"onFailure": "block"`, a crash or timeout of the hook stops the command and
+the window carries on with its task — the safe outcome, with a visible reason.
 
-Evidence: the hook log (3 lines: `fail (exit 1)`, `timeout (sleep 15)`, `none`), and what the owner sees on screen.
-If 1 or 2 runs, `onFailure` isn't honored in interactive mode. Afterwards: `close_cli_window`, delete the log.
-
-### Verified (docs, `claude --help` 2.1.346, code, checks 1, 1b, 2, 3 headless)
+### Verified (docs, `claude --help` 2.1.346, code, checks 1–3)
 
 - Wire format and transcript record of a fleetdeck message: `<cross-session-message from-name="fleetdeck" from-mode="prompting">…`,
   transcript `origin.kind == "peer"` (`_peer_wire_line`, `_peer_origin` in [fleetdeck/agents/claude.py](../fleetdeck/agents/claude.py)).
@@ -326,11 +331,11 @@ If 1 or 2 runs, `onFailure` isn't honored in interactive mode. Afterwards: `clos
   over later peer messages (observed, 12-14).
 - Check 2: hook `allow` skips the prompt in `manual` mode; hook `ask` prompts despite an allow rule; a hook that exits
   1 or times out is fail-open, and the model doesn't see it.
-- Check 3 (headless): `"onFailure": "block"` blocks the call when the hook fails or times out.
+- Check 3 (headless and interactive): `"onFailure": "block"` blocks the call when the hook fails or times out; the
+  model sees the reason and the turn goes on.
 
 ### Unverified
 
-- Check 3 in an interactive window (procedure above).
 - Whether the delegation instruction (A) reduces refusals in practice. Check 2 points that way ("further
   instructions will come through fleetdeck" in the first instruction → a relayed command ran), but it was one
   harmless command.
@@ -338,5 +343,7 @@ If 1 or 2 runs, `onFailure` isn't honored in interactive mode. Afterwards: `clos
 - The exact text the model sees for a peer message.
 - `grant_action` set to "always ask" in the Claude app: whether every client offers a per-tool "always ask" setting
   (Desktop yes per the owner; others not checked).
-- How an appended system prompt survives compaction and `--resume` (per `--help`, it's recorded once and re-rendered
-  after compaction).
+- Whether the delegation instruction survives compaction and `--resume` (first prompt or `--append-system-prompt`;
+  per `--help`, an appended system prompt is recorded once and re-rendered after compaction).
+- Grant hook specifics, to check once it is built: parsing of real `git push` variants, the one-use delete under
+  concurrent calls, and hook latency.
