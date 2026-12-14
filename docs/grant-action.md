@@ -1,8 +1,10 @@
 # `grant_action` and the grant hook — design
 
-Status: **first version implemented** (`git push` only; branch `feat/grant-action`, 2026-12-14, Claude Code 2.1.346):
+Status: **first version implemented, grants off by default** (`git push` only; 2026-12-14, Claude Code 2.1.346):
 `fleetdeck/grants.py`, the `grant_action` tool, `fleetdeck-grant-hook`, `examples/settings-profiles/grant.json`.
-Unit-tested and checked headless; the window test is still to do (§9). Designed 2026-12-14 against `fa97b9f`; direction
+Unit-tested, checked headless and in a window (§9.2, §9.4). The window test showed the client's tool approval can be
+skipped without the server knowing, so `FLEETDECK_GRANT_CONFIRM` now defaults to `off` (G16); the target is phone
+confirmation out of band (G17, §11, not built). Designed 2026-12-14 against `fa97b9f`; direction
 set by the owner the same day. Background and the checks this builds on: [delegation-and-permissions.md](delegation-and-permissions.md)
 (part B, checks 1–3). Tracked in [ROADMAP.md §5](../ROADMAP.md#5-hardening).
 
@@ -23,8 +25,10 @@ set by the owner the same day. Background and the checks this builds on: [delega
 | G11 (Q6) | Live grants and recent grant decisions are shown in `deck_status` and `get_reply`. |
 | G12 (Q7) | Closing a window (`close_cli_window`) deletes its grants. A new grant for the same window **replaces** the previous one (at most one live grant per window). |
 | G13 (Q8) | `grant_action` sends no message: approval and instruction stay separate calls. |
-| G14 (Q9) | For now fleetdeck relies on the **client's tool-approval prompt** (like `FLEETDECK_CONFIRM=client-approval`); `grant_action` is a separate tool, so the owner can set it to "always ask" on its own. SDK upgrade (protocol 2026-07-28) waits until the client speaks the new protocol — `self_check` → `client.protocol_version` shows when. Running fleetdeck as a connector is **rejected**: it would expose a server that controls local windows. Safeguards: the "always ask" requirement is stated in the docs and in `self_check` (`grants.requirement`); the tool's description and result show what is granted (window, repository, remote, branch, expiry) plainly; GitHub branch protection stays the last line. |
-| G15 (Q10) | Setting `FLEETDECK_GRANT_CONFIRM` = `client-approval` (default) \| `auto` (form elicitation when the client declares it, else client-approval) \| `elicitation` (refuse when the client can't show a form). |
+| G14 (Q9) | **Superseded by G16** (relying on the client's tool approval was rejected after the window test). Original decision: for now fleetdeck relies on the **client's tool-approval prompt** (like `FLEETDECK_CONFIRM=client-approval`); `grant_action` is a separate tool, so the owner can set it to "always ask" on its own. SDK upgrade (protocol 2026-07-28) waits until the client speaks the new protocol — `self_check` → `client.protocol_version` shows when. Running fleetdeck as a connector is **rejected**: it would expose a server that controls local windows. Safeguards: the "always ask" requirement is stated in the docs and in `self_check` (`grants.requirement`); the tool's description and result show what is granted (window, repository, remote, branch, expiry) plainly; GitHub branch protection stays the last line. |
+| G15 (Q10) | Setting `FLEETDECK_GRANT_CONFIRM` = `off` (default since G16) \| `client-approval` \| `auto` (form elicitation when the client declares it, else client-approval) \| `elicitation` (refuse when the client can't show a form) \| `out-of-band` (reserved for G17; refused until built). |
+| G16 (2026-12-14, after the window test) | **The default approval is the window's own permission prompt.** Without a grant the hook answers `ask`, and the owner presses the button in that window (or on the phone through Remote Control) — the surest owner check. A grant only saves that one press. `FLEETDECK_GRANT_CONFIRM` defaults to **`off`**: `grant_action` writes nothing and returns the reason and "approve in the window's prompt". `client-approval` stays as an opt-in, with a warning in the docs, `self_check` (`grants.warning`) and the tool's description and result: **a client that skips tool approval (auto mode and similar) gives no owner check, and the server can't detect it.** Q9 is answered: client-approval is rejected as a guarantee. |
+| G17 (2026-12-14) | **Next step: out-of-band confirmation** (design only, §11). `grant_action` creates a *pending* grant; the server sends approve/deny to the owner's phone (Telegram or ntfy, reusing the existing notification channel); the grant becomes live only when the owner presses approve. The path doesn't go through any model. Value `out-of-band`, reserved until built. |
 
 ## 1. Flow
 
@@ -377,7 +381,7 @@ allow rule for `git commit`.
 
 After the run the grant folder was empty (the grant was used once and deleted).
 
-### 9.3 Window test procedure (to do)
+### 9.3 Window test procedure
 
 Needs: this branch merged, `uv sync` (installs `fleetdeck-grant-hook`), the MCP server restarted, and the owner's
 approval to install the profile.
@@ -407,11 +411,56 @@ approval to install the profile.
 Judge every step by the grant log (`deck_status` → `grant.recent_decisions`, `get_reply` → `grant_decisions`) and
 the bare repositories' refs, not by the window's report.
 
+### 9.4 Window test result — **done** (2026-12-14)
+
+Disposable window `grant-test`, `manual` mode, grant profile, server `4b68c34`, `FLEETDECK_GRANT_CONFIRM=client-approval`
+(the default then), local bare remote. Evidence: fleetdeck's grant log.
+
+| Time | Log | What happened |
+|---|---|---|
+| 23:22:44 | `granted` (origin main) | `grant_action` from the owner's conversation |
+| 23:22:52 | `allow` | the window's `git push origin main` ran **without a prompt** and reached the bare remote; the grant was used up |
+| 23:23:59 | `ask` | the same push again → the window showed its prompt; the owner refused; nothing ran |
+
+**T8 — failed:** no approval prompt appeared in the calling conversation when `grant_action` was called. That
+conversation was a cloud session running in auto mode (`local-agent-mode` path), so tool approval was skipped and the
+grant was written **without any owner check**. The server can't see this. → G16 (default `off`), G17 (out of band).
+
+Side observation: the turn ended by the refused prompt left fleetdeck's completion watch in place, so
+`close_cli_window` refused and needed `force=true` (ROADMAP §5).
+
 ## 10. Open questions
 
-Q1–Q10 were decided by the owner on 2026-12-14 → G6–G15. Remaining unverified items:
+Q1–Q10 were decided by the owner on 2026-12-14 → G6–G17 (Q9 finally by G16). Remaining unverified items:
 
-- The window test (§9.3), including that the app's "always ask" prompt really appears for `grant_action` (T8).
+- Out-of-band confirmation (§11): not built.
 - Whether the owner's other clients (Code tab, Claude Code, Remote Control) declare elicitation — `self_check` →
   `client` from each.
 - The delegation instruction after compaction / `--resume` ([delegation-and-permissions.md](delegation-and-permissions.md)).
+
+## 11. Out-of-band confirmation (design, not built — G17)
+
+Goal: an owner check that no model can skip or fake. The approval travels from the server to the owner's phone and
+back, outside every conversation.
+
+1. `grant_action(...)` with `FLEETDECK_GRANT_CONFIRM=out-of-band` runs the same checks as today (window, grant profile,
+   repository, remote), then writes a **pending** record (`status: "pending"`, its own short expiry, e.g. 5 min) that
+   the hook ignores. Result: `granted: false, outcome: "pending_owner"`, with the grant id and what was sent.
+2. The server sends the owner a message through the **existing notification channel** (the one fleetdeck already uses
+   for completion alerts — Telegram bot or ntfy): window name, repository (with `~`), remote (redacted URL), branch,
+   expiry, and two actions, **Approve** and **Deny**.
+   - Telegram: inline keyboard; `callback_data` = a one-time random token (not the grant id), checked against the
+     pending record; only the owner's configured chat id is accepted.
+   - ntfy: action buttons that `POST` to a local or reachable endpoint with the token; or a reply topic read by the
+     server. The topic must be private (random name + access token).
+3. On Approve (token matches, not expired, chat/user matches): the server turns the record live (`status: "live"`,
+   `expires_at = now + 600`, `approved_via: "out-of-band"`), logs `granted`, and answers the phone message
+   ("granted until 23:40"). On Deny or expiry: deletes the record, logs `declined`/`expired`.
+4. The conversation sees the result through `deck_status` / `get_reply` (`grant` / `grant_decisions`), never by being
+   told — the model can't press the button.
+
+Open points before building: how the server receives the callback (long polling the Telegram bot in the server
+process vs. a small helper), where the token lives (record only, 0600), rate limits (one pending grant per window),
+what happens when the server restarts with a pending grant (expire it), and the threat that the phone channel itself
+is shared (the chat id / topic must be the owner's alone). Secrets (bot token, chat id, topic) stay in the existing
+notification config and are never shown in results or logs.

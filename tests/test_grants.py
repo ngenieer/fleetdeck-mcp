@@ -479,6 +479,31 @@ def test_confirm_modes(window, monkeypatch):
         _call()
 
 
+def test_grants_are_off_by_default(window, monkeypatch):
+    env = {k: v for k, v in os.environ.items() if k != "FLEETDECK_GRANT_CONFIRM"}
+    out = subprocess.run([sys.executable, "-c", "from fleetdeck import state; print(state.GRANT_CONFIRM)"], cwd=REPO_ROOT,
+                         env=env, capture_output=True, text=True, check=True).stdout.strip()
+    assert out == "off"
+    monkeypatch.setattr(state, "GRANT_CONFIRM", "off")
+    r = _call()
+    assert r["granted"] is False and r["outcome"] == "grants_off" and "window's own permission prompt" in r["next_step"]
+    assert grants.live_grants(STATE, SID) == [] and grants.read_log(STATE) == []
+    g = tools._grants_report({"form_elicitation": True})
+    assert g["effective_for_this_client"].startswith("off") and "can't detect" in g["warning"]
+
+
+def test_out_of_band_is_reserved(window, monkeypatch):
+    monkeypatch.setattr(state, "GRANT_CONFIRM", "out-of-band")
+    r = _call()
+    assert r["granted"] is False and r["outcome"] == "not_available" and grants.live_grants(STATE, SID) == []
+    assert "reserved" in tools._grants_report({})["effective_for_this_client"]
+
+
+def test_client_approval_result_carries_the_warning(window):
+    r = _call()
+    assert "can't detect" in r["warning"] and "always ask" in r["requirement"]
+
+
 def test_self_check_reports_grant_settings(window):
     g = tools._grants_report({"form_elicitation": False})
     assert g["confirm"]["value"] == "client-approval" and g["effective_for_this_client"] == "client-approval"
