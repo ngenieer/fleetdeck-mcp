@@ -16,6 +16,7 @@ dependencies = [
 
 [project.scripts]
 fleetdeck-mcp = "fleetdeck.tools:main"
+fleetdeck-grant-hook = "fleetdeck.grants:main"
 
 [build-system]
 requires = ["hatchling>=1.27"]  # PEP 639 license / license-files

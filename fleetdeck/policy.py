@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import time
@@ -171,7 +172,10 @@ _PROFILE_PERMISSION_KEYS = {"allow", "ask", "deny", "defaultMode"}
 # "fleetdeck" holds fleetdeck's own notes about the profile and is removed before the settings reach Claude Code.
 # Its only key, test_profile: true, marks a profile made for testing hook behavior: such a profile may have
 # PreToolUse hooks without "onFailure": "block" (see _pretooluse_problems).
-_PROFILE_META_KEYS = {"test_profile"}
+_PROFILE_META_KEYS = {"test_profile", "grant_hook"}
+# "grant_hook": true marks a grant profile (docs/grant-action.md §6): windows opened with it can receive grant_action
+# grants, so it must run the fleetdeck-grant-hook program on Bash calls and must not ask for git push by rule (an ask
+# rule wins over the hook's allow — check T5).
 
 
 def _settings_profiles_dir() -> Path:
@@ -216,6 +220,87 @@ def _pretooluse_problems(entries, *, test: bool) -> list[str]:
     return problems
 
 
+def _matcher_covers_bash(m) -> bool:
+    if m in (None, "", "*"):
+        return True
+    try:
+        return bool(re.fullmatch(str(m), "Bash"))
+    except re.error:
+        return False
+
+
+def _is_grant_hook_command(cmd) -> bool:
+    try:
+        first = shlex.split(str(cmd))[0]
+    except (ValueError, IndexError):
+        return False
+    return os.path.basename(first) == "fleetdeck-grant-hook"
+
+
+def _rule_may_cover_git_push(rule: str) -> bool:
+    """Could this permission rule apply to `git push <remote> <branch>`? Errs on the side of yes."""
+    m = _RULE_RE.match(rule.strip())
+    if not m:
+        return False
+    tool, spec = m.group(1), m.group(2)
+    if tool == "*" or (tool.endswith("*") and "bash".startswith(tool[:-1].lower())):
+        return True
+    if tool.lower() != "bash":
+        return False
+    if spec is None:
+        return True
+    pat = spec.strip()
+    pat = pat[:-2] + " *" if pat.endswith(":*") else pat
+    regex = "^" + re.escape(pat).replace(r"\*", ".*") + "$"
+    return any(re.match(regex, c) for c in ("git push origin main", "git push", "git push -u origin main"))
+
+
+def _grant_profile_problems(data: dict, meta: dict) -> list[str]:
+    problems = []
+    if meta.get("test_profile") is True:
+        problems.append("a grant profile can't also be a test profile")
+    entries = (data.get("hooks") or {}).get("PreToolUse") if isinstance(data.get("hooks"), dict) else None
+    found = False
+    for e in entries if isinstance(entries, list) else []:
+        if isinstance(e, dict) and _matcher_covers_bash(e.get("matcher")):
+            for h in e.get("hooks") if isinstance(e.get("hooks"), list) else []:
+                if isinstance(h, dict) and _is_grant_hook_command(h.get("command")) and h.get("onFailure") == "block":
+                    found = True
+    if not found:
+        problems.append("a grant profile needs a PreToolUse hook for Bash that runs fleetdeck-grant-hook "
+                        "with \"onFailure\": \"block\"")
+    perms = data.get("permissions") if isinstance(data.get("permissions"), dict) else {}
+    asks = perms.get("ask") if isinstance(perms.get("ask"), list) else []
+    for r in asks:
+        if isinstance(r, str) and _rule_may_cover_git_push(r):
+            problems.append(f"permissions.ask {r!r} covers git push: an ask rule wins over the grant hook's allow "
+                            "(check T5), so grants would never take effect")
+    return problems
+
+
+def _profile_meta(name: str) -> dict:
+    """The profile's "fleetdeck" block (removed from what goes to Claude Code); {} if unreadable."""
+    try:
+        data = json.loads((_settings_profiles_dir() / f"{name}.json").read_text())
+    except (OSError, ValueError):
+        return {}
+    meta = data.get("fleetdeck") if isinstance(data, dict) else None
+    return meta if isinstance(meta, dict) else {}
+
+
+def _grant_profile_refusal(name: str | None) -> str | None:
+    """Why a window opened with settings profile `name` can't receive grants; None if it can."""
+    if not name:
+        return "the window was opened without a settings profile, so it has no grant hook"
+    try:
+        _load_settings_profile(name)
+    except ValueError as e:
+        return f"its settings profile can't be used now: {e}"
+    if _profile_meta(name).get("grant_hook") is not True:
+        return f"its settings profile {name!r} isn't a grant profile (\"fleetdeck\": {{\"grant_hook\": true}})"
+    return None
+
+
 def _settings_profile_problems(data) -> list[str]:
     """Why a settings profile can't be used; empty when it's acceptable."""
     if not isinstance(data, dict):
@@ -228,8 +313,11 @@ def _settings_profile_problems(data) -> list[str]:
         meta = {}
     problems += [f"fleetdeck.{k} is not allowed (allowed: {', '.join(sorted(_PROFILE_META_KEYS))})"
                  for k in meta if k not in _PROFILE_META_KEYS]
-    if "test_profile" in meta and not isinstance(meta["test_profile"], bool):
-        problems.append("fleetdeck.test_profile must be true or false")
+    for k in ("test_profile", "grant_hook"):
+        if k in meta and not isinstance(meta[k], bool):
+            problems.append(f"fleetdeck.{k} must be true or false")
+    if meta.get("grant_hook") is True:
+        problems += _grant_profile_problems(data, meta)
     hooks = data.get("hooks")
     if hooks is not None and not isinstance(hooks, dict):
         problems.append("'hooks' must be an object")

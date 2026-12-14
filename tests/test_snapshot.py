@@ -169,6 +169,7 @@ class _Norm:
 
     def s(self, t: str) -> str:
         t = t.replace(str(HOME), "<HOME>")
+        t = t.replace(str(Path(sys.executable).parent), "<PYTHON_BIN>")  # where fleetdeck-grant-hook is installed
         t = _UUID_RE.sub(lambda m: self.uuids.setdefault(m.group(0), f"<uuid-{len(self.uuids) - 2}>"), t)
         t = _TASK_RE.sub(lambda m: self.tasks.setdefault(m.group(0), f"<task-{len(self.tasks) + 1}>"), t)
         return _TIME_RE.sub("<time>", t)

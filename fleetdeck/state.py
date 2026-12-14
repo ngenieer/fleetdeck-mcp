@@ -98,6 +98,11 @@ def _norm(t: str) -> str:
 #  3) if neither is possible, don't send.
 # With FLEETDECK_CONFIRM=client-approval, 2) is replaced by a target_label check + the client's approval UI (no guarantee of confirmation).
 CONFIRM_MODE = os.environ.get("FLEETDECK_CONFIRM", "auto")
+# How grant_action has the owner approve a grant (docs/grant-action.md, G6/Q10): client-approval (default) relies on the
+# client's tool-approval prompt — set grant_action to "always ask" in the client; elicitation requires a confirmation
+# form through the client (refused if the client can't show one); auto uses the form when the client declares it.
+GRANT_CONFIRM_MODES = ("client-approval", "auto", "elicitation")
+GRANT_CONFIRM = os.environ.get("FLEETDECK_GRANT_CONFIRM", "client-approval")
 NATIVE_TIMEOUT = int(os.environ.get("FLEETDECK_CONFIRM_TIMEOUT", "55"))  # keep below the client's tool timeout
 
 
@@ -111,10 +116,12 @@ def _opened_load() -> dict:
         return {}
 
 
-def _opened_save(sid: str, prompt: str, terminal: str | None = None, tmux_target: str | None = None) -> None:
+def _opened_save(sid: str, prompt: str, terminal: str | None = None, tmux_target: str | None = None,
+                 settings_profile: str | None = None) -> None:
     d = _opened_load()
     d[sid] = {"prompt": prompt[:4000], "at": datetime.now().isoformat(timespec="seconds"),
-              **({"terminal": terminal} if terminal else {}), **({"tmux_target": tmux_target} if tmux_target else {})}
+              **({"terminal": terminal} if terminal else {}), **({"tmux_target": tmux_target} if tmux_target else {}),
+              **({"settings_profile": settings_profile} if settings_profile else {})}
     d = dict(sorted(d.items(), key=lambda kv: kv[1]["at"])[-200:])  # keep the latest 200 only
     OPENED_FILE.parent.mkdir(parents=True, exist_ok=True)
     tmp = OPENED_FILE.with_suffix(".tmp")
