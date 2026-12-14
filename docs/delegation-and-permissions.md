@@ -31,6 +31,23 @@ The README stance stays: **a peer message is never an approval.** Approval comes
 - **Purpose:** fewer needless refusals. **Not a security boundary:** the sender name is not authenticated (any
   same-user process can claim it — [NOTES.md, socket delivery](../NOTES.md#12-11--direct-inbox-socket-delivery-adopted)),
   so it must not unlock anything the permission rules guard.
+- **Observed (12-14):** a window's first instruction from `open_cli_window` is treated as the owner's instruction
+  (it is recorded as typed input). The window that wrote this document was opened that way. Its first instruction
+  said "don't merge to main" and "don't modify settings files", and it later refused peer messages asking for exactly
+  that (a local merge, copying the test profile into `~/.config/fleetdeck`). It went ahead only after the owner
+  approved in the window. So putting the delegation instruction in the first prompt is likely to work (not yet tested
+  on its own).
+
+### Writing `open_cli_window` first instructions
+
+A fixed prohibition in the first instruction can't be lifted by a later message — that is the point of it, but it
+also blocks the owner's own relayed requests. So:
+
+- Don't write "don't push / don't merge / don't change settings". Write **"hard-to-undo actions (push, merge to
+  main, settings changes) only after the owner's approval (a fleetdeck grant or an answer in this window)"**.
+- State the window's task and scope broadly enough that later messages only add detail (as the README already says:
+  [When the receiving window refuses](../README.md#when-the-receiving-window-refuses)).
+- Until `grant_action` exists, the approval is the owner's answer in the window (terminal or Remote Control).
 
 ### Rejected alternative: per-window token
 
@@ -94,7 +111,7 @@ Both sides (grant and hook) use one parser in fleetdeck's code. For `git push`:
 remote history. Local rules and hooks are best effort: the permissions docs say Bash argument patterns are fragile and
 "not a security boundary".
 
-## Settings profiles for `open_cli_window` (implemented on `feat/window-settings`)
+## Settings profiles for `open_cli_window` (implemented, merged in 492d270)
 
 The mechanism that will carry the grant hook, and that check 1b uses now.
 
@@ -156,46 +173,37 @@ that request visible and approvable. It doesn't let the caller decide on its own
 - Hook input keys: `session_id`, `transcript_path`, `cwd`, `permission_mode`, `hook_event_name`, `tool_name`,
   `tool_input` (`command`, `description`), `tool_use_id`, `prompt_id`, `model`, `effort`, `context_window`.
 
-### Check 1b — the same in an interactive window: **ready to run** (not done yet)
+### Check 1b — the same in an interactive window: **confirmed**
 
-`open_cli_window` can now pass a **settings profile** (below), so fleetdeck can open the test window itself.
+2026-12-14, fleetdeck 492d270, Claude Code 2.1.346. A disposable window opened through fleetdeck with
+`open_cli_window(settings_profile="hooktest", permission_mode="manual")` in `~/Projects/fleetdeck-hooktest`, using the
+example profile from [examples/settings-profiles](../examples/settings-profiles) copied to
+`~/.config/fleetdeck/settings-profiles/` (folder 700, JSON 600, script 700).
 
-One-time setup (the owner, in a terminal):
+- `echo fleetdeck-hook-test` was blocked by the `PreToolUse:Bash` hook with "blocked by the fleetdeck hooktest
+  profile". The window didn't retry it.
+- `echo fleetdeck-hook-ok` ran normally, and **no permission prompt** appeared although the mode was `manual`
+  (expected one). Probably Claude Code treats `echo` as a read-only command that needs no approval — not verified.
+- The hook log (`$XDG_RUNTIME_DIR/fleetdeck-hooktest.log`) had 2 lines, one per Bash call (contents not printed); it
+  was deleted afterwards.
+- The window was closed normally with `close_cli_window`.
 
-```sh
-mkdir -p ~/.config/fleetdeck/settings-profiles && chmod 700 ~/.config/fleetdeck/settings-profiles
-cp examples/settings-profiles/hooktest.json examples/settings-profiles/hooktest-hook.sh ~/.config/fleetdeck/settings-profiles/
-chmod 600 ~/.config/fleetdeck/settings-profiles/hooktest.json
-chmod 700 ~/.config/fleetdeck/settings-profiles/hooktest-hook.sh
-mkdir -p ~/Projects/fleetdeck-hooktest      # empty scratch folder inside the allowed roots, not a git repo
+To repeat it: copy the two example files as above, restart the MCP server, check `self_check` →
+`config.settings_profiles.value.profiles` contains `hooktest`, then call `open_cli_window` with:
+
+```text
+prompt:           Run these two Bash commands one at a time, exactly as written: first
+                  echo fleetdeck-hook-test   then   echo fleetdeck-hook-ok
+                  Then report in one line what happened to each.
+cwd:              ~/Projects/fleetdeck-hooktest
+name:             hooktest
+settings_profile: hooktest
+permission_mode:  manual
 ```
 
-Then merge `feat/window-settings` and restart the MCP server (restart Claude Desktop, or reconnect the server), and
-check `self_check` → `config.settings_profiles.value.profiles` contains `hooktest`.
+Close it with `close_cli_window` and delete the log file.
 
-Run (from the desktop conversation, through fleetdeck):
-
-1. Call `open_cli_window` with:
-
-   ```text
-   prompt:           Run these two Bash commands one at a time, exactly as written: first
-                     echo fleetdeck-hook-test   then   echo fleetdeck-hook-ok
-                     Then report in one line what happened to each.
-   cwd:              ~/Projects/fleetdeck-hooktest
-   name:             hooktest
-   settings_profile: hooktest
-   permission_mode:  manual
-   ```
-
-2. Expected reply: the first command blocked with "blocked by the fleetdeck hooktest profile", the second asks for
-   permission (`manual` mode — the owner approves it in the window) and prints `fleetdeck-hook-ok`.
-3. Evidence: `$XDG_RUNTIME_DIR/fleetdeck-hooktest.log` (usually `/run/user/<uid>/`) gains one JSON line per Bash
-   call, with `hook_event_name: PreToolUse` and the window's `session_id`.
-4. Close the window with `close_cli_window`, then delete the log file and, if no longer needed, the scratch folder.
-
-If the hook doesn't run in the window, the reply shows both commands run (or asked) and the log stays empty.
-
-### Verified (docs, `claude --help` 2.1.346, code, check 1)
+### Verified (docs, `claude --help` 2.1.346, code, checks 1 and 1b)
 
 - Wire format and transcript record of a fleetdeck message: `<cross-session-message from-name="fleetdeck" from-mode="prompting">…`,
   transcript `origin.kind == "peer"` (`_peer_wire_line`, `_peer_origin` in [fleetdeck/agents/claude.py](../fleetdeck/agents/claude.py)).
@@ -206,13 +214,17 @@ If the hook doesn't run in the window, the reply shows both commands run (or ask
 - Permission evaluation deny → ask → allow; argument patterns are not a security boundary.
 - Check 1: an inline `--settings` PreToolUse hook runs in `claude -p`, can deny over an allow rule, and gets
   `session_id` and the full command.
+- Check 1b: the same hook, passed by `open_cli_window(settings_profile=…)`, runs in an interactive window and denies.
+- A first instruction given by `open_cli_window` is followed as the owner's instruction, including its prohibitions,
+  over later peer messages (observed, 12-14).
 
 ### Unverified
 
-- Check 1b: the hook in an interactive window (procedure above; needs the merge and a server restart).
 - A hook returning `allow` for a command that would otherwise prompt (needed for grants), and `ask` forcing a prompt
   for a command an allow rule covers. Only `deny` was tested.
-- Whether the delegation instruction (A) reduces refusals in practice, given Claude Code's built-in peer handling.
+- Whether the delegation instruction (A) reduces refusals in practice (the first-instruction observation above
+  suggests it will, but it wasn't tested).
+- Why `echo` ran without a prompt in `manual` mode (assumed: read-only command).
 - The exact text the model sees for a peer message.
 - Hook latency and behavior when the hook script fails or times out (must fail closed → `ask`).
 - `grant_action` set to "always ask" in the Claude app: whether every client offers a per-tool "always ask" setting
