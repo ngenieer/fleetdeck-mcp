@@ -481,9 +481,12 @@ def test_confirm_modes(window, monkeypatch):
 
 def test_grants_are_off_by_default(window, monkeypatch):
     env = {k: v for k, v in os.environ.items() if k != "FLEETDECK_GRANT_CONFIRM"}
-    out = subprocess.run([sys.executable, "-c", "from fleetdeck import state; print(state.GRANT_CONFIRM)"], cwd=REPO_ROOT,
-                         env=env, capture_output=True, text=True, check=True).stdout.strip()
-    assert out == "off"
+    out = subprocess.run([sys.executable, "-c", "from fleetdeck import tools; print(tools.state.GRANT_CONFIRM, tools._grant_mode())"],
+                         cwd=REPO_ROOT, env=env, capture_output=True, text=True, check=True).stdout.strip()
+    assert out == "default off"  # D3: no approval bot configured → off
+    monkeypatch.setattr(state, "GRANT_CONFIRM", "default")
+    r = _call()
+    assert r["granted"] is False and r["outcome"] == "grants_off"
     monkeypatch.setattr(state, "GRANT_CONFIRM", "off")
     r = _call()
     assert r["granted"] is False and r["outcome"] == "grants_off" and "window's own permission prompt" in r["next_step"]
@@ -492,11 +495,12 @@ def test_grants_are_off_by_default(window, monkeypatch):
     assert g["effective_for_this_client"].startswith("off") and "can't detect" in g["warning"]
 
 
-def test_out_of_band_is_reserved(window, monkeypatch):
+def test_out_of_band_without_a_bot_writes_nothing(window, monkeypatch):
     monkeypatch.setattr(state, "GRANT_CONFIRM", "out-of-band")
     r = _call()
-    assert r["granted"] is False and r["outcome"] == "not_available" and grants.live_grants(STATE, SID) == []
-    assert "reserved" in tools._grants_report({})["effective_for_this_client"]
+    assert r["granted"] is False and r["outcome"] == "approval_unavailable" and grants.live_grants(STATE, SID) == []
+    assert "window's own permission prompt" in r["next_step"]
+    assert "neither the approval bot nor the desktop dialog" in tools._grants_report({})["effective_for_this_client"]
 
 
 def test_client_approval_result_carries_the_warning(window):
@@ -526,3 +530,100 @@ def test_ids_are_uuid_shaped():
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-q"]))
+
+
+# --- grant_action through out-of-band approval (docs/oob-approval.md) ----------------------------------------------
+from fakes.fake_telegram import CHAT, FakeAPI  # noqa: E402
+
+from fleetdeck import approvals  # noqa: E402
+
+BOT = {"token": "123456789:AAH" + "x" * 32, "chat_id": CHAT, "user_id": CHAT, "source": "test"}
+
+
+@pytest.fixture
+def phone(window, monkeypatch):
+    """The approval bot 'configured' with a fake Telegram; auto=None until a test sets it."""
+    api = FakeAPI(approvals.ChannelError)
+    svc = approvals.ApprovalService(STATE, BOT, api=api, poll_timeout=0, sleep=lambda s: time.sleep(0.01),
+                                    handlers={"grant": tools._approve_grant, "close_window": tools._approve_close})
+    api.svc = svc
+    monkeypatch.setattr(tools, "_approval_service", lambda: (svc, {"configured": True, "source": "test", "problem": None}))
+    monkeypatch.setattr(approvals, "load_config", lambda env=None: (BOT, {"configured": True, "source": "test", "problem": None}))
+    monkeypatch.setattr(state, "GRANT_CONFIRM", "default")  # D3: default = out-of-band when the bot is configured
+    monkeypatch.setattr(state, "APPROVAL_WAIT", 3)
+    yield svc, api
+    svc.stop()
+
+
+def test_oob_approve_writes_the_grant(phone):
+    svc, api = phone
+    api.auto = "a"
+    r = _call()
+    assert r["granted"] is True and r["approved_via"] == "out-of-band" and r["approval"]["status"] == "approved"
+    assert r["command"] == "git push origin main" and 590 <= r["expires_in_s"] <= 600
+    text = api.sent[-1]["text"]
+    assert "git push" in text and "Branch: main" in text and "Remote: origin" in text and r["approval"]["match_code"] in text
+    live = grants.live_grants(STATE, SID)
+    assert len(live) == 1 and live[0]["approved_via"] == "out-of-band" and live[0]["window_pid"] == 4242
+    assert _hook(_bash("git push origin main"))[1]["hookSpecificOutput"]["permissionDecision"] == "allow"
+    assert tools._approval_view(SID)["approval"]["status"] == "used"  # the hook consumed it
+
+
+def test_oob_deny_writes_nothing(phone):
+    svc, api = phone
+    api.auto = "d"
+    r = _call()
+    assert r["granted"] is False and r["outcome"] == "denied_by_owner" and grants.live_grants(STATE, SID) == []
+    assert "window's own permission prompt" in r["next_step"]
+    r = _call()
+    assert r["outcome"] == "refused" and "denied this a moment ago" in r["reason"]
+
+
+def test_oob_pending_then_approved_later_shows_in_deck_and_get_reply(phone, monkeypatch):
+    svc, api = phone
+    monkeypatch.setattr(state, "APPROVAL_WAIT", 0)
+    r = _call()
+    assert r["granted"] is False and r["outcome"] == "pending_owner" and "Don't call again" in r["next_step"]
+    assert grants.live_grants(STATE, SID) == []
+    view = tools._approval_view(SID)["approval"]
+    assert view["status"] == "pending" and view["match_code"] == r["approval"]["match_code"] and view["expires_in_s"] > 100
+    monkeypatch.setattr(tools, "_get_reply", lambda sid, w: {"reply_status": "done"})
+    assert tools.get_reply(SID, 0)["approval"]["status"] == "pending"
+    assert svc.handle_update(api.press("a")) == "approved"
+    assert len(grants.live_grants(STATE, SID)) == 1
+    assert tools.get_reply(SID, 0)["approval"]["status"] == "approved"
+
+
+def test_oob_timeout_and_channel_failure_write_nothing(phone, monkeypatch):
+    svc, api = phone
+    api.fail_send = "URLError"
+    r = _call()
+    assert r["granted"] is False and r["outcome"] == "approval_channel_error" and grants.live_grants(STATE, SID) == []
+    assert "window's own permission prompt" in r["next_step"]
+    api.fail_send = None
+    monkeypatch.setattr(state, "APPROVAL_WAIT", 0)
+    r = _call()
+    svc.clock = lambda: time.time() + approvals.PENDING_TTL + 1
+    svc.expire_due()
+    assert tools._approval_view(SID)["approval"]["status"] == "expired" and grants.live_grants(STATE, SID) == []
+
+
+def test_oob_approval_rechecks_the_remote(phone, monkeypatch):
+    svc, api = phone
+    monkeypatch.setattr(state, "APPROVAL_WAIT", 0)
+    _call()
+    git("remote", "set-url", "--push", "origin", str(TMP / "other.git"), cwd=TMP / "work")
+    try:
+        assert svc.handle_update(api.press("a")) == "failed"
+    finally:
+        git("remote", "set-url", "--push", "origin", str(TMP / "origin.git"), cwd=TMP / "work")
+    assert grants.live_grants(STATE, SID) == [] and "changed" in tools._approval_view(SID)["approval"]["detail"]
+
+
+def test_oob_self_check_shows_the_channel_without_secrets(phone):
+    rep = tools._approval_report()
+    assert rep["phone"]["configured"] is True and rep["phone"]["poller"] in ("idle", "polling") and "last_poll_ok" in rep["phone"]
+    assert rep["in_use"] == ["phone"] and rep["desktop"]["available"] is False and "turned off" in rep["desktop"]["reason"]
+    assert tools._grants_report({})["effective_for_this_client"] == "out-of-band (phone)"
+    dump = json.dumps(rep)
+    assert BOT["token"] not in dump and str(CHAT) not in dump

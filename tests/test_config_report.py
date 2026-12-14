@@ -15,6 +15,7 @@ for d in ("projects/p", "reg", "state", "home/Projects"):
     (TMP / d).mkdir(parents=True)
 for k in [k for k in os.environ if k.startswith(("FLEETDECK_", "CLAUDE_" "CLI_MCP_"))]:
     del os.environ[k]
+os.environ["FLEETDECK_APPROVAL_DESKTOP"] = "off"  # never a real approval dialog during tests
 os.environ.update(HOME=str(TMP / "home"), SHELL="/bin/bash", FLEETDECK_PROJECTS_DIR=str(TMP / "projects"),
                   FLEETDECK_REGISTRY_DIR=str(TMP / "reg"), FLEETDECK_STATE=str(TMP / "state"), FLEETDECK_NO_FALLBACK="1",
                   FLEETDECK_REMOTE_CONTROL="1")
