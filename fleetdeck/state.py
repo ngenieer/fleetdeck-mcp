@@ -98,14 +98,25 @@ def _norm(t: str) -> str:
 #  3) if neither is possible, don't send.
 # With FLEETDECK_CONFIRM=client-approval, 2) is replaced by a target_label check + the client's approval UI (no guarantee of confirmation).
 CONFIRM_MODE = os.environ.get("FLEETDECK_CONFIRM", "auto")
-# How grant_action has the owner approve a grant (docs/grant-action.md, G15/G16): off (default) writes no grants — the
-# owner approves pushes in the window's own prompt; client-approval relies on the client's tool-approval prompt, which a
-# client in auto mode skips without the server knowing; elicitation requires a confirmation form through the client;
-# auto uses the form when the client declares it, else client-approval. out-of-band (phone confirmation) is reserved and
-# refused until it is built.
-GRANT_CONFIRM_MODES = ("off", "client-approval", "auto", "elicitation")
-GRANT_CONFIRM_RESERVED = ("out-of-band",)
-GRANT_CONFIRM = os.environ.get("FLEETDECK_GRANT_CONFIRM", "off")
+# How grant_action has the owner approve a grant (docs/grant-action.md G15/G16, docs/oob-approval.md D3): unset
+# ("default") = out-of-band when the approval bot is configured, else off. off writes no grants — the owner approves
+# pushes in the window's own prompt; out-of-band asks the owner's phone through the dedicated approval bot;
+# client-approval relies on the client's tool-approval prompt, which a client in auto mode skips without the server
+# knowing; elicitation requires a confirmation form through the client; auto uses the form when the client declares
+# it, else client-approval.
+GRANT_CONFIRM_MODES = ("off", "out-of-band", "client-approval", "auto", "elicitation")
+GRANT_CONFIRM = os.environ.get("FLEETDECK_GRANT_CONFIRM", "default")
+
+
+def _env_wait(name: str, default: int, hi: int) -> int:
+    try:
+        return max(0, min(hi, int(os.environ.get(name, default))))
+    except ValueError:
+        return default
+
+
+# How long grant_action / close_cli_window(force) wait for the owner's phone answer before returning "pending_owner"
+APPROVAL_WAIT = _env_wait("FLEETDECK_APPROVAL_WAIT", 45, 55)
 NATIVE_TIMEOUT = int(os.environ.get("FLEETDECK_CONFIRM_TIMEOUT", "55"))  # keep below the client's tool timeout
 
 
@@ -187,6 +198,8 @@ def _code_freshness() -> dict:
 
 # Settings whose values must never appear in self_check (or logs): only whether they are set.
 _SECRET_ENV = ("NTFY_TOPIC", "NTFY_TOKEN", "NTFY_URL", "TELEGRAM_TOKEN", "TELEGRAM_CHAT_ID", "WEBHOOK_URL", "WEBHOOK_TOKEN")
+# The approval bot's settings (docs/oob-approval.md): kept apart from the notification bot's
+_APPROVAL_SECRET_ENV = ("APPROVAL_TELEGRAM_TOKEN", "APPROVAL_TELEGRAM_CHAT_ID", "APPROVAL_TELEGRAM_USER_ID")
 
 
 def _env_source(suffix: str) -> str:

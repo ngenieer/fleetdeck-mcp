@@ -6,6 +6,10 @@ import os
 
 import pytest
 
+# Never let tests see a real approval bot: no secrets from the environment, and a config path that doesn't exist.
+for _k in ("FLEETDECK_APPROVAL_TELEGRAM_TOKEN", "FLEETDECK_APPROVAL_TELEGRAM_CHAT_ID", "FLEETDECK_APPROVAL_TELEGRAM_USER_ID"):
+    os.environ.pop(_k, None)
+os.environ["FLEETDECK_APPROVAL_CONFIG"] = "/nonexistent/fleetdeck-tests/approval-telegram.json"
 _BASE = dict(os.environ)
 
 

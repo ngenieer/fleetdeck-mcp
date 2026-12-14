@@ -4,6 +4,7 @@ for windows; no Claude Code window is touched.
     uv run pytest tests/test_close_window.py
 """
 import asyncio
+import contextlib
 import json
 import os
 import subprocess
@@ -12,6 +13,7 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
+from unittest import mock
 
 import pytest
 
@@ -86,9 +88,17 @@ def fake(monkeypatch):
     PROCS.clear()
 
 
-def close(sid, force=False, label=None):
+def close(sid, force=False, label=None, dialog=None):
+    """force=True is confirmed by the desktop dialog (accepted) unless dialog=False: force needs a confirmation the
+    server can verify; client-approval alone is refused (docs/oob-approval.md D1)."""
     o = next(o for o in opts() if o["sid"] == sid)
-    return asyncio.run(tools.close_cli_window(Ctx(), target=sid, target_label=label or o["label"], force=force))
+    use_dialog = force if dialog is None else dialog
+    with contextlib.ExitStack() as st:
+        if use_dialog:
+            st.enter_context(mock.patch.object(state, "CONFIRM_MODE", "auto"))
+            st.enter_context(mock.patch.object(policy, "_native_dialog_available", lambda: True))
+            st.enter_context(mock.patch.object(policy, "_native_confirm", lambda *a: "accept"))
+        return asyncio.run(tools.close_cli_window(Ctx(), target=sid, target_label=label or o["label"], force=force))
 
 
 def test_normal_close():
@@ -146,6 +156,13 @@ def test_pending_watch_refused(monkeypatch):
     assert close(sid, force=True)["closed"] is True
 
 
+def test_force_refused_with_client_approval_only():
+    sid, p = window(status="busy")
+    r = close(sid, force=True, dialog=False)
+    assert r["closed"] is False and r["outcome"] == "force_refused" and "auto mode" in r["reason"] and p.poll() is None
+    assert "/exit" in r["next_step"]
+
+
 def test_timeout_without_force_leaves_it():
     sid, p = window(code=IGNORES_TERM)
     r = close(sid)
@@ -193,3 +210,79 @@ def test_tmux_cleanup(monkeypatch):
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-q"]))
+
+
+# --- force through out-of-band approval (docs/oob-approval.md D1, D4) ---------------------------------------------
+from fakes.fake_telegram import CHAT, FakeAPI  # noqa: E402
+
+from fleetdeck import approvals  # noqa: E402
+
+BOT = {"token": "123456789:AAH" + "x" * 32, "chat_id": CHAT, "user_id": CHAT, "source": "test"}
+
+
+@pytest.fixture
+def phone(monkeypatch):
+    import shutil
+    shutil.rmtree(approvals.approvals_dir(tools._grant_root()), ignore_errors=True)
+    api = FakeAPI(approvals.ChannelError)
+    svc = approvals.ApprovalService(tools._grant_root(), BOT, api=api, poll_timeout=0, sleep=lambda s: time.sleep(0.01),
+                                    handlers={"grant": tools._approve_grant, "close_window": tools._approve_close})
+    api.svc = svc
+    monkeypatch.setattr(tools, "_approval_service", lambda: (svc, {"configured": True, "source": "test", "problem": None}))
+    monkeypatch.setattr(state, "APPROVAL_WAIT", 3)
+    yield svc, api
+    svc.stop()
+
+
+def test_force_with_phone_approval_closes(phone):
+    svc, api = phone
+    api.auto = "a"
+    sid, p = window(status="busy")
+    r = close(sid, force=True, dialog=False)  # no desktop dialog: the phone is the confirmation
+    assert r["closed"] is True and "out of band" in r["confirmed"] and r["approval"]["status"] == "used", r
+    assert p.poll() is not None and "force" in api.sent[-1]["text"] and "working" in api.sent[-1]["text"]
+
+
+def test_force_phone_is_used_even_when_the_dialog_exists(phone):
+    svc, api = phone
+    api.auto = "d"
+    sid, p = window(status="busy")
+    r = close(sid, force=True)  # the desktop dialog would accept, but the configured phone decides
+    assert r["closed"] is False and r["outcome"] == "denied_by_owner" and p.poll() is None and len(api.sent) == 1
+
+
+def test_force_pending_then_approved_later(phone, monkeypatch):
+    svc, api = phone
+    monkeypatch.setattr(state, "APPROVAL_WAIT", 0)
+    sid, p = window(status="busy")
+    r = close(sid, force=True, dialog=False)
+    assert r["closed"] is False and r["outcome"] == "pending_owner" and p.poll() is None
+    assert tools._approval_view(sid)["approval"]["status"] == "pending"
+    assert svc.handle_update(api.press("a")) == "approved"
+    assert p.poll() is not None or p.wait(5) is not None
+    assert tools._approval_view(sid)["approval"]["status"] == "used"
+
+
+def test_force_not_closed_when_the_window_changed_meanwhile(phone, monkeypatch):
+    svc, api = phone
+    monkeypatch.setattr(state, "APPROVAL_WAIT", 0)
+    sid, p = window(status="busy")
+    close(sid, force=True, dialog=False)
+    ENTRIES[sid]["status"], ENTRIES[sid]["waitingFor"] = "waiting", "permission prompt"
+    assert svc.handle_update(api.press("a")) == "failed"
+    assert p.poll() is None and "permission prompt" in tools._approval_view(sid)["approval"]["detail"]
+
+
+def test_force_channel_failure_is_refused(phone):
+    svc, api = phone
+    api.fail_send = "http 401"
+    sid, p = window(status="busy")
+    r = close(sid, force=True)
+    assert r["closed"] is False and r["outcome"] == "approval_channel_error" and p.poll() is None
+    assert "Don't retry with force" in r["next_step"]
+
+
+def test_normal_close_doesnt_ask_the_phone(phone):
+    svc, api = phone
+    sid, p = window()
+    assert close(sid)["closed"] is True and api.sent == []

@@ -183,14 +183,14 @@ What still holds a person in the loop, because it runs outside the calling conve
 | MCP elicitation form | the client | not known — whether an auto-mode client auto-accepts a form is unverified; the owner's Desktop client doesn't declare elicitation (grant-action.md §9.1) |
 | the window's own permission prompt (grant hook `ask`, `manual` mode) | the window / Remote Control | no — enforced by Claude Code in that window |
 | client tool approval (`client-approval`) | the client | **yes**, silently |
-| phone approval (out of band) | the owner's phone | no — designed in [oob-approval.md](oob-approval.md), not built |
+| phone approval (out of band) | the owner's phone | no — [oob-approval.md](oob-approval.md), built 2026-12-15 for `grant_action` and `close_cli_window(force=true)` |
 
 Consequence: `client-approval` is a convenience setting, not an owner check. Use it only where a wrong guess is cheap
 (window choice for an ordinary message) and keep hard-to-undo steps on a check from the table above.
 
 ### Mitigation: refuse `close_cli_window(force=true)` until out-of-band exists
 
-Considered 2026-12-15, **not implemented** (no code change; owner to decide).
+Considered 2026-12-15. **Decided and built the same day: the middle option** ([oob-approval.md D1](oob-approval.md#decisions-owner-2026-12-15)) — with the approval bot configured, `force=true` needs the owner's phone; without it, the form or desktop dialog; client-approval alone is refused. The analysis below is kept for the record.
 
 Proposal: while the only confirmation available is client-approval, refuse `force=true` (the desktop dialog or an
 elicitation form would still allow it); after out-of-band is built, `force=true` needs a phone Approve or the desktop
