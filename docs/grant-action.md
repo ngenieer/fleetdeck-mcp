@@ -440,6 +440,8 @@ Q1–Q10 were decided by the owner on 2026-12-14 → G6–G17 (Q9 finally by G16
 
 ## 11. Out-of-band confirmation (design, not built — G17)
 
+Detailed design (2026-12-15): **[oob-approval.md](oob-approval.md)** — it supersedes the sketch below where they differ (Telegram only at first, a dedicated bot, a general request store also used by `close_cli_window`).
+
 Goal: an owner check that no model can skip or fake. The approval travels from the server to the owner's phone and
 back, outside every conversation.
 

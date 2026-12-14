@@ -161,6 +161,51 @@ events aren't checked: their failure doesn't let a tool call skip permission che
 Limit: a hook can return `allow`, and hook scripts aren't analyzed. That is why profiles (and the scripts they name)
 must be the user's own files; the server never creates one.
 
+## Client-side confirmation can be skipped
+
+Added 2026-12-15. The same limit that made grants off by default (G16) applies to everything confirmed with
+`FLEETDECK_CONFIRM=client-approval`:
+
+- **Window choice for `send_to_session`**: the server only checks that `target` and `target_label` name the same open
+  window. Whether a person saw a picker is not known to the server.
+- **`close_cli_window`**: with `client-approval` (and no elicitation form, or the desktop dialog not used) the window is
+  closed on the caller's word. The result's `confirmed: "the client reports the user picked it — the server cannot
+  verify this"` is a statement by the calling model, **not a guarantee** that anyone confirmed.
+- **Observed 2026-12-14**: a conversation in auto mode called `close_cli_window` four times; no confirmation appeared
+  on the conversation's screen at any point. In auto mode (and in any client set to run tools without asking) the
+  client's tool approval is skipped, and the MCP server can't detect that.
+
+What still holds a person in the loop, because it runs outside the calling conversation:
+
+| Check | Where it shows | Skippable by the client? |
+|---|---|---|
+| desktop dialog (zenity), `FLEETDECK_CONFIRM=auto`/`native` | this computer's screen | no — the server runs it; but only useful when the owner is at this computer |
+| MCP elicitation form | the client | not known — whether an auto-mode client auto-accepts a form is unverified; the owner's Desktop client doesn't declare elicitation (grant-action.md §9.1) |
+| the window's own permission prompt (grant hook `ask`, `manual` mode) | the window / Remote Control | no — enforced by Claude Code in that window |
+| client tool approval (`client-approval`) | the client | **yes**, silently |
+| phone approval (out of band) | the owner's phone | no — designed in [oob-approval.md](oob-approval.md), not built |
+
+Consequence: `client-approval` is a convenience setting, not an owner check. Use it only where a wrong guess is cheap
+(window choice for an ordinary message) and keep hard-to-undo steps on a check from the table above.
+
+### Mitigation: refuse `close_cli_window(force=true)` until out-of-band exists
+
+Considered 2026-12-15, **not implemented** (no code change; owner to decide).
+
+Proposal: while the only confirmation available is client-approval, refuse `force=true` (the desktop dialog or an
+elicitation form would still allow it); after out-of-band is built, `force=true` needs a phone Approve or the desktop
+dialog ([oob-approval.md §8](oob-approval.md#8-fallback-when-there-is-no-answer-or-no-channel)).
+
+| For | Against |
+|---|---|
+| `force` is the only close that loses something: it interrupts a working or waiting window (the turn in progress is cut off) and kills it after 10 s if SIGTERM doesn't end it. Without force, only idle windows close, and `claude --resume` continues them — cheap to undo | The owner can't close a stuck window from a client in auto mode; they have to close it by hand (`/exit`, close the tab) — slower when away from the computer |
+| A prompt-injected conversation in auto mode could otherwise stop any working window that fleetdeck opened, with no one asked | Removes the workaround used on 12-14 (a window whose refused prompt left the completion watch in place). That cause is fixed on `fix/interrupted-watch`, which makes `force` needed less often |
+| Small change: one more condition in `policy._close_refusal` / `close_cli_window`, easy to lift later | Remote Control users without the desktop dialog lose `force` entirely until out-of-band is built |
+| A window stopped on a permission prompt is already never closed, even with force; this extends the same idea | Doesn't touch non-force closes, which have the same unverified confirmation (but are reversible) |
+
+Middle option: refuse `force=true` only when `FLEETDECK_CONFIRM=client-approval` is what would confirm it, and say in
+the refusal how to close the window by hand.
+
 ## Caller rules (unchanged)
 
 The desktop conversation still asks for push or main merge **only when the owner asks for it**. `grant_action` makes
@@ -348,6 +393,7 @@ the window carries on with its task — the safe outcome, with a visible reason.
   harmless command.
 - Why `echo` ran without a prompt in `manual` mode (assumed: read-only command).
 - The exact text the model sees for a peer message.
+- Whether an MCP elicitation form is auto-accepted or skipped by a client in auto mode (no client here declares elicitation yet).
 - ~~`grant_action` set to "always ask" in the Claude app~~ — answered 2026-12-14: not reliable; a client in auto mode
   skips it (grant-action.md §9.4). Grants default to off.
 - Whether the delegation instruction survives compaction and `--resume` (first prompt or `--append-system-prompt`;
