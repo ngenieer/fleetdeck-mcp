@@ -979,11 +979,45 @@ def _config_report() -> dict:
     }
 
 
+def _client_report(ctx: Context | None) -> dict:
+    """What the connected MCP client declared at initialize: name, version, protocol version and capabilities —
+    in particular whether it can show elicitation forms (docs/grant-action.md, T9). Names only, no values."""
+    try:
+        p = ctx.session.client_params if ctx is not None else None
+    except (AttributeError, ValueError):
+        p = None
+    if p is None:
+        return {"known": False, "note": "no initialize data for this call (not called through an MCP session)"}
+    caps = p.capabilities
+    e = getattr(caps, "elicitation", None)
+    try:
+        declared = sorted(caps.model_dump(exclude_none=True).keys())
+    except Exception:  # noqa: BLE001 — informational only
+        declared = []
+    info = getattr(p, "clientInfo", None)
+    return {
+        "known": True,
+        "name": getattr(info, "name", None),
+        "version": getattr(info, "version", None),
+        "protocol_version": getattr(p, "protocolVersion", None),
+        "capabilities": {
+            "declared": declared,
+            # per the spec, an elicitation capability with neither form nor url set means form only
+            "elicitation": None if e is None else {
+                "form": getattr(e, "form", None) is not None or getattr(e, "url", None) is None,
+                "url": getattr(e, "url", None) is not None},
+        },
+        "form_elicitation": policy._form_elicitation_supported(ctx),
+    }
+
+
 @mcp.tool()
-def self_check() -> dict:
+def self_check(ctx: Context | None = None) -> dict:
     """Check that the Claude Code internal formats this server relies on still match.
     status: ok | degraded (partly incomplete) | broken (don't trust that feature's results).
-    If tool results look wrong after a Claude Code update, call this first."""
+    If tool results look wrong after a Claude Code update, call this first.
+    Also reports, under "client", what the calling MCP client declared (name, protocol version, capabilities such as
+    elicitation)."""
     out: dict = {"cli_version": claude._cli_version(), "known_good_version": claude.KNOWN_GOOD_CLI_VERSION}
     out["cli_version_changed"] = out["cli_version"] != claude.KNOWN_GOOD_CLI_VERSION
     cbin, csrc = claude._claude_bin_source()
@@ -1003,6 +1037,7 @@ def self_check() -> dict:
     out["desktop_sessions_dir"] = state.DESKTOP_SESSIONS_DIR.exists()
     out["default_cwd"] = state._default_cwd_info()
     out["server_code"] = state._code_freshness()
+    out["client"] = _client_report(ctx)
     try:
         out["config"] = _config_report()
     except Exception as e:  # noqa: BLE001 — informational only
