@@ -369,6 +369,22 @@ Manual dialog test (shows real dialogs on the screen — the owner runs it, at t
 7. With the bot set up (§17): `grant_action` → dialog and phone message together; press on the phone → the dialog
    disappears; next time press in the dialog → the phone message changes to "approved on the desktop".
 
+**Result of the manual dialog test (2026-12-15, server `f348d86`, disposable window `dialog-test`, grant profile, no
+phone channel):**
+
+| Step | Result |
+|---|---|
+| 1st `grant_action` | dialog shown; the owner pressed Deny → `denied_by_owner` (`decided_via: desktop`); match code `VD7H` matched the dialog |
+| asked again at once | no dialog, `refused` (2-minute deny cool-down, "114 s left") — as designed |
+| 2nd, after 2 minutes | Approve in the dialog → `granted` (code `4V3U`, live until 09:09) |
+| the window's push | it ran `cd ~/Projects/fleetdeck-hooktest && git push origin main`: not the simple form → the hook **asked** in the window; the owner pressed No; the window took that as the owner refusing the push and refused to retry when told through fleetdeck to use the exact form ("bypassing a refusal"). Only after the owner told it directly in the window did it run plain `git push origin main` (09:01:42 allow, grant `used`). |
+| close | the test window was closed normally, without force |
+
+Dialog, lock-free path, deny, cool-down and approve worked. The push step showed a hook problem, fixed afterwards
+(grant-action.md §4.1 step 3a, §4.3): while a grant is live, other push forms are **denied** with the exact form to
+use instead of asked, and `cd <the granted repo> && git push <remote> <branch>` is accepted. Not yet tested: locked
+screen (step 5), force close (step 6), phone together (step 7).
+
 With the real bot (after §17; disposable window, local bare remote as in grant-action.md §9.3):
 
 1. `self_check` → `approval.phone.configured: true`, `grants.effective_for_this_client` mentions `phone`, no
