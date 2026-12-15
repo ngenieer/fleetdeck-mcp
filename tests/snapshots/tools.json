@@ -266,7 +266,7 @@
   },
   {
    "name": "send_to_session",
-   "description": "Send a message to a Claude Code window that is open right now (terminal, VS Code, Desktop Code tab).\nThe message appears on the receiving window's screen, and that window's Claude handles it within its own permissions\n(it is shown as \"a message sent by another session\", not as something the user typed).\n\n**The user picks the receiving window — you (the model) cannot pick it.**\nCalling this shows the user the list of open windows (window name, app, folder, last instruction typed in it) and the start\nof the message: either a dropdown in the chat (clients that support it) or a desktop confirmation dialog on the user's computer.\nIt is sent only after the user picks a window and presses 'Send'. If sent=false, look at outcome:\ndeclined_by_user (the user declined — don't send again) / no_response (no answer for about 55 seconds — ask the user first).\nchosen_by_user in the result is the window it was actually sent to — report it to the user by that window name.\n\n- message: the content to send (max 4000 characters).\n- target: (optional) session_id of the window to suggest (from list_cli_sessions, 8+ leading characters). It is only preselected.\n- target_label: (usually unnecessary) used only when the server is in client-approval mode. list_cli_sessions' target_label as-is\n  (e.g. \"Explain how Laravel works — VS Code · ~/laravel.io · last instruction “in artisan ...”\").\n  The user recognizes the window by this description (especially the last instruction typed in it).\n- expect_cwd: (optional) refuse before asking if the suggested window's working folder doesn't contain this string (e.g. \"my-project\").\n- Result: chosen_by_user (the window the user picked), changed_from_suggestion (whether they picked a different window than suggested);\n  delivered=true means the same body was confirmed to have actually arrived in the receiving window's transcript.\n- wait_reply_seconds: how long to wait for the receiving window to finish answering (default 40, 0 = don't wait). The receiving\n  window can't answer with SendMessage (the helper session ends after delivery), so the server reads the answer from that\n  window's transcript and returns it as reply.\n  If reply_status=still_working, fetch it later with get_reply(cli_session_id=target_session_id).\n- Delivery: written straight to the receiving window's inbox socket (about 0.2 s, no model involved), confirmed\n  against its transcript; if that isn't possible or isn't confirmed within 5 s, a short helper session\n  (claude -p, haiku by default, messaging tools only, about 4 s) sends it instead. The result's via says which\n  (\"socket\" | \"helper\" | \"socket→helper\") and fallback_reason why. The sender shows as \"fleetdeck\".\n- notify: when the server has notifications configured, it pushes a notice when that window finishes answering\n  (or stops for a confirmation). Default true; false = no notice for this message. The result then has a \"notify\" key.",
+   "description": "Send a message to a Claude Code window that is open right now (terminal, VS Code, Desktop Code tab).\nThe message appears on the receiving window's screen, and that window's Claude handles it within its own permissions\n(it is shown as \"a message sent by another session\", not as something the user typed).\n\n**The user picks the receiving window — you (the model) cannot pick it.**\nCalling this shows the user the list of open windows (window name, app, folder, last instruction typed in it) and the start\nof the message: either a dropdown in the chat (clients that support it) or a desktop confirmation dialog on the user's computer.\nIt is sent only after the user picks a window and presses 'Send'. If sent=false, look at outcome:\ndeclined_by_user (the user declined — don't send again) / no_response (no answer for about 55 seconds — ask the user first).\nchosen_by_user in the result is the window it was actually sent to — report it to the user by that window name.\n\n- message: the content to send (max 4000 characters).\n- target: (optional) session_id of the window to suggest (from list_cli_sessions, 8+ leading characters). It is only preselected.\n- target_label: (usually unnecessary) used only when the server is in client-approval mode. list_cli_sessions' target_label as-is\n  (e.g. \"Explain how Laravel works — VS Code · ~/laravel.io · last instruction “in artisan ...”\").\n  The user recognizes the window by this description (especially the last instruction typed in it).\n- expect_cwd: (optional) refuse before asking if the suggested window's working folder doesn't contain this string (e.g. \"my-project\").\n- Result: chosen_by_user (the window the user picked), changed_from_suggestion (whether they picked a different window than suggested);\n  delivered=true means the same body was confirmed to have actually arrived in the receiving window's transcript.\n- wait_reply_seconds: how long to wait for the receiving window to finish answering (default 40, 0 = don't wait). The receiving\n  window can't answer with SendMessage (the helper session ends after delivery), so the server reads the answer from that\n  window's transcript and returns it as reply.\n  If reply_status=still_working, fetch it later with get_reply(cli_session_id=target_session_id).\n- Delivery: sent straight into the receiving window (well under a second, no model involved) and confirmed against\n  its transcript; if that isn't possible or isn't confirmed within 5 s, a short helper session (claude -p, about\n  4 s) sends it instead. Result: stage = delivered | queued (waits behind that window's current work) | held\n  (waits for the user's approval there; not resent) | not_seen; via names the path, fallback_reason why.\n  The sender shows as \"fleetdeck\".\n- notify: when the server has notifications configured, it pushes a notice when that window finishes answering\n  (or stops for a confirmation). Default true; false = no notice for this message. The result then has a \"notify\" key.",
    "inputSchema": {
     "properties": {
      "message": {
@@ -1315,6 +1315,7 @@
     "via": "socket",
     "fallback_reason": null,
     "msg_id": "<uuid-3>",
+    "stage": "delivered",
     "confirm_ms": "<volatile>",
     "reply_status": "done",
     "reply": "fake reply to peer: Any lint errors left?",
@@ -1714,27 +1715,48 @@
       }
      }
     },
-    "socket_delivery": {
+    "delivery": {
      "mode": "auto",
-     "known_peer_protocol": 1,
-     "open_windows": 1,
-     "socket_usable": 1,
-     "windows": [
-      {
-       "window_name": "background window",
-       "version": "2.1.345",
-       "peer_protocol": 1,
-       "socket_ok": true
-      }
+     "status": "ok",
+     "summary": "direct (inbox socket), helper session as fallback",
+     "transports": [
+      "socket",
+      "helper"
      ],
-     "status": "ok"
+     "affects": "send_to_session — the only tool that delivers to an open window. When the direct path (inbox socket) can't be used it sends through the helper session instead (slower, a model call); with FLEETDECK_DELIVERY=direct it refuses. Every other tool (run_task, list_cli_sessions, read_cli_session, get_reply, deck_status, open_cli_window, close_cli_window, grant_action) doesn't use the socket.",
+     "socket": {
+      "known_peer_protocol": 1,
+      "open_windows": 1,
+      "socket_usable": 1,
+      "windows": [
+       {
+        "window_name": "background window",
+        "version": "2.1.345",
+        "peer_protocol": 1,
+        "socket_ok": true,
+        "listening": true
+       }
+      ],
+      "last_confirmed": {
+       "at": "<time>",
+       "version": "2.1.345"
+      },
+      "recent": {
+       "confirmed": 1,
+       "unconfirmed": 0,
+       "write_failed": 0,
+       "held": 0
+      },
+      "format": "ok: last confirmed on 2.1.345"
+     }
     },
+    "socket_delivery": "moved to delivery (inbox-socket details: delivery.socket); this pointer will be removed",
     "state_dir_writable": true,
     "status": "ok",
     "effects": {
      "read_cli_session": "normal",
      "open_windows": "registry files",
-     "send_to_session": "inbox socket, helper session as fallback"
+     "send_to_session": "direct (inbox socket), helper session as fallback"
     }
    }
   ],

@@ -78,7 +78,7 @@ def test_secrets_never_shown(monkeypatch):
 
 def test_existing_keys_kept():
     sc = tools.self_check()
-    for k in ("cli_version", "known_good_version", "claude_binary", "registry", "transcripts", "socket_delivery",
+    for k in ("cli_version", "known_good_version", "claude_binary", "registry", "transcripts", "delivery", "socket_delivery",
               "default_cwd", "server_code", "status", "effects"):
         assert k in sc, k
 
