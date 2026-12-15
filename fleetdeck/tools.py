@@ -598,7 +598,7 @@ def _startup_prompt_for(raw: str) -> dict | None:
     return {"cli_session_id": hits[0], "reply_status": sp.pop("state"), "startup_prompt": sp}
 
 
-def _startup_rows(reg: dict, now: float) -> list[dict]:
+def _startup_rows(reg: set[str], now: float) -> list[dict]:
     """deck_status rows for windows fleetdeck opened in the last STARTUP_PROMPT_WINDOW_S that aren't registered yet."""
     rows = []
     home = str(Path.home())
@@ -644,8 +644,9 @@ async def close_cli_window(ctx: Context, target: str | None = None, target_label
         raise ValueError("Both target (session_id) and target_label are required — values from deck_status or "
                          "list_cli_sessions(open_only=true), picked by the user.")
     opts = await anyio.to_thread.run_sync(_window_options)
+    agent = registry.for_session(target)
     try:
-        sid = claude._session_id(target)
+        sid = agent.resolve(target)
     except ValueError:
         sid = None
     opt = next((o for o in opts if sid and o["sid"] == sid), None)
@@ -654,7 +655,7 @@ async def close_cli_window(ctx: Context, target: str | None = None, target_label
     if not _label_matches(target_label, opt):
         raise ValueError(f"target_label doesn't match that window. The window for this session_id is '{opt['label']}'. "
                          "Call again with exactly this value as target_label.")
-    entry = await anyio.to_thread.run_sync(lambda: claude._registry_entry(opt["sid"]))
+    entry = await anyio.to_thread.run_sync(lambda: agent.registration(opt["sid"]))
     why = policy._close_refusal(opt, entry, force, state._opened_load())
     if why:
         return {"closed": False, "session_id": opt["sid"], "window_name": (opt.get("window_name") or "").strip(), "reason": why}
@@ -692,7 +693,7 @@ async def close_cli_window(ctx: Context, target: str | None = None, target_label
         confirmed = "the client reports the user picked it — the server cannot verify this"
     else:
         raise ValueError("There is no way to have a person confirm closing the window. Ask the user to close it themselves.")
-    out = await anyio.to_thread.run_sync(lambda: claude._close_window(opt, force))
+    out = dict((await anyio.to_thread.run_sync(lambda: agent.close(opt["sid"], force=force, target=_target(opt)))).extra)
     out["confirmed"] = confirmed
     if out.get("closed"):
         removed = grants.delete_session(_grant_root(), opt["sid"])  # a closed window's grants go with it (G12)
@@ -821,7 +822,7 @@ async def grant_action(ctx: Context, target: str, target_label: str, remote: str
                          "list_cli_sessions(open_only=true).")
     opts = await anyio.to_thread.run_sync(_window_options)
     try:
-        sid = claude._session_id(target)
+        sid = registry.for_session(target).resolve(target)
     except ValueError:
         sid = None
     opt = next((o for o in opts if sid and o["sid"] == sid), None)
@@ -831,7 +832,7 @@ async def grant_action(ctx: Context, target: str, target_label: str, remote: str
         raise ValueError(f"target_label doesn't match that window. The window for this session_id is '{opt['label']}'. "
                          "Call again with exactly this value as target_label.")
     sid = opt["sid"]
-    entry = await anyio.to_thread.run_sync(lambda: claude._registry_entry(sid))
+    entry = await anyio.to_thread.run_sync(lambda: registry.for_session(sid).registration(sid))
     if entry is None:
         raise ValueError("The window's registration can't be verified (pid/start time), so no grant is written.")
     opened = state._opened_load().get(sid)
@@ -1018,7 +1019,7 @@ def _approve_grant(rec: dict) -> dict:
     """Runs on Approve (poller thread): re-check the window and the remote, then write the live grant."""
     w, p = rec["window"], rec["params"]
     sid = w["session_id"]
-    if not _same_process(claude._registry_entry(sid), w):
+    if not _same_process(registry.for_session(sid).registration(sid), w):
         return {"ok": False, "reason": "the window closed or changed since the request"}
     if p.get("action") == grants.GIT_MERGE:
         if grants.branch_tip(p["repo"], p["source"]) != p["source_sha"]:
@@ -1051,13 +1052,14 @@ def _approve_close(rec: dict) -> dict:
     w = rec["window"]
     sid = w["session_id"]
     opt = next((o for o in _window_options() if o.get("sid") == sid), None)
-    entry = claude._registry_entry(sid)
+    agent = registry.for_session(sid)
+    entry = agent.registration(sid)
     if opt is None or not _same_process(entry, w):
         return {"ok": False, "reason": "the window closed or changed since the request"}
     why = policy._close_refusal(opt, entry, True, state._opened_load())
     if why:
         return {"ok": False, "reason": why[:200]}
-    out = claude._close_window(opt, True)
+    out = dict(agent.close(sid, force=True, target=_target(opt)).extra)
     if not out.get("closed"):
         return {"ok": False, "reason": str(out.get("reason") or "the window didn't close")[:200], "close": out}
     removed = grants.delete_session(_grant_root(), sid)
@@ -1212,31 +1214,25 @@ def _deck_state(v: dict | None) -> str:
     return "unknown"
 
 
-def _deck_row(sid: str, v: dict | None, f: Path | None, now: float, watched: set[str]) -> dict:
-    scan = claude._deck_scan(f) if f else {}
+def _deck_row(w: base.Session, now: float, watched: set[str]) -> dict:
+    sid, scan = w.session_id, w.extra
+    v = {"window_status": None if w.status == "unknown" else w.status, "window_waiting_for": w.waiting_for} if w.open else None
     at = scan.get("instruction_at")
-    entry = claude._registry_entry(sid) if v else None
     home = str(Path.home())
-    cwd, name = (v or {}).get("window_cwd"), (v or {}).get("window_name")
-    if f and not (cwd and name):  # a closed session: take folder and name from the transcript's first records
-        head = claude._read_head(f, 64 * 1024)
-        cwd = cwd or next((r.get("cwd") for r in head if r.get("cwd")), None)
-        titles = [r.get("customTitle") or r.get("agentName") for r in head if r.get("type") in ("custom-title", "agent-name")]
-        name = name or next((t for t in reversed(titles) if t), None)
     return {
         "session_id": sid,
-        "window_name": name,
-        "host": (v or {}).get("host"),
-        "cwd": cwd.replace(home, "~", 1) if cwd else None,
+        "window_name": w.name,
+        "host": w.host,
+        "cwd": w.cwd.replace(home, "~", 1) if w.cwd else None,
         "state": _deck_state(v),
-        "waiting_for": (v or {}).get("window_waiting_for") if (v or {}).get("window_status") == "waiting" else None,
+        "waiting_for": w.waiting_for if w.open and w.status == "waiting" else None,
         "last_instruction": scan.get("last_instruction"),
         "instruction_from": scan.get("instruction_from"),  # user / fleetdeck / other_session
         "from_session": scan.get("from_session"),
         "instruction_sender": scan.get("instruction_sender"),  # {sender, client} of a fleetdeck message (a label, not verified)
         "since_instruction_s": int(now - at) if at else None,
         "reply_first_line": scan.get("reply_first_line"),
-        "remote_control": bool(entry and entry.get("bridgeSessionId")),
+        "remote_control": bool(scan.get("remote_control")),
         "fleetdeck_watch": sid in watched,
         # only when the last turn was cut off by a refused permission prompt or Esc
         **({"turn_ended": scan["turn_ended"]} if scan.get("turn_ended") else {}),
@@ -1276,37 +1272,27 @@ def deck_status(cwd_contains: str | None = None, include_recent_closed: int = 0)
     Follow up with read_cli_session / get_reply (session_id) or send_to_session."""
     t0 = time.time()
     now = t0
-    reg = claude._open_sessions_registry()
+    agent = registry.get()
+    n_closed = max(0, min(int(include_recent_closed or 0), 20))
+    seen = agent.overview(closed=n_closed)
     with state._watch_lock:
         keys = list(state._watches)
     watched = {k.split(":")[1] for k in keys if k.startswith(("open:", "msg:"))}
-    files: dict[str, Path] = {}
-    for sid in reg:
-        try:
-            files[sid] = claude._resolve_session(sid)
-        except ValueError:
-            pass  # a brand-new window may not have a transcript yet
-    rows = [_deck_row(sid, v, files.get(sid), now, watched) for sid, v in reg.items()]
+    reg = {w.session_id for w in seen if w.open}
+    rows = [_deck_row(w, now, watched) for w in seen if w.open]
     rows += _startup_rows(reg, now)  # opened by fleetdeck, not registered: maybe stopped on a startup question
-    n_closed = max(0, min(int(include_recent_closed or 0), 20))
-    if n_closed:
-        cands = sorted(claude.PROJECTS_DIR.glob("*/*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
-        for f in cands:
-            if len([r for r in rows if r["state"] == "closed"]) >= n_closed:
-                break
-            if claude._UUID.match(f.stem) and f.stem not in reg:
-                rows.append(_deck_row(f.stem, None, f, now, watched))
+    rows += [_deck_row(w, now, watched) for w in seen if not w.open]
     if cwd_contains:
         rows = [r for r in rows if cwd_contains in (r["cwd"] or "") or cwd_contains in os.path.expanduser(r["cwd"] or "")]
     rows.sort(key=lambda r: (_DECK_ORDER[r["state"]], -(r["since_instruction_s"] or 0) if r["state"] == "working" else 0,
                              (r["window_name"] or "")))
     tasks = []
     if state.STATE_DIR.exists():
-        helper_prefixes = (claude._SEND_PROMPT.split("{", 1)[0][:40], claude._LIST_PROMPT[:40])
         for tid in sorted((p.name for p in state.STATE_DIR.iterdir() if p.is_dir()), reverse=True)[:50]:
-            st = claude._status(tid)
-            if st.get("status") != "running" or str(st.get("prompt", "")).startswith(helper_prefixes):
+            t = agent.task_status(base.TaskHandle(tid))
+            if t.status != "running" or t.internal:
                 continue
+            st = t.extra
             tasks.append({"task_id": tid, "started_at": st.get("started_at"), "cwd": st.get("cwd"),
                           "prompt": state._deck_line(st.get("prompt"), 120), "fleetdeck_watch": f"task:{tid}" in keys})
     counts: dict[str, int] = {}

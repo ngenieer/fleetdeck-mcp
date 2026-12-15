@@ -2030,6 +2030,25 @@ def _read_view(session_id: str, last_n: int, include_tools: bool, cap: int) -> t
 _ROLES = {"user": "user", "peer": "peer", "claude": "assistant", "tool": "tool", "tool_output": "tool"}
 
 
+def _overview_row(sid: str, v: dict | None, f: Path | None) -> base.Session:
+    """One deck_status window (v: its registry entry if open; f: its transcript if any) as a Session."""
+    scan = _deck_scan(f) if f else {}
+    entry = _registry_entry(sid) if v else None
+    cwd, name = (v or {}).get("window_cwd"), (v or {}).get("window_name")
+    if f and not (cwd and name):  # a closed session: take folder and name from the transcript's first records
+        head = _read_head(f, 64 * 1024)
+        cwd = cwd or next((r.get("cwd") for r in head if r.get("cwd")), None)
+        titles = [r.get("customTitle") or r.get("agentName") for r in head if r.get("type") in ("custom-title", "agent-name")]
+        name = name or next((t for t in reversed(titles) if t), None)
+    return base.Session(agent="claude", session_id=sid, name=name, cwd=cwd, open=v is not None,
+                        status=(v or {}).get("window_status") or "unknown",
+                        waiting_for=(v or {}).get("window_waiting_for"), host=(v or {}).get("host"),
+                        extra={**scan, "remote_control": bool(entry and entry.get("bridgeSessionId"))})
+
+
+_HELPER_PREFIXES = (_SEND_PROMPT.split("{", 1)[0][:40], _LIST_PROMPT[:40])  # tasks this adapter starts for itself
+
+
 class ClaudeAdapter:
     name = "claude"
     interface_version = base.INTERFACE_VERSION
@@ -2151,7 +2170,8 @@ class ClaudeAdapter:
         status = st["status"] if st["status"] in ("running", "done", "failed", "cancelled") else "lost"
         return base.TaskStatus(task_id=st["task_id"], status=status, result=st.get("result"), error=st.get("error"),
                                session_id=st.get("session_id"), cost_usd=st.get("cost_usd"),
-                               duration_s=st.get("duration_s"))
+                               duration_s=st.get("duration_s"),
+                               internal=str(st.get("prompt", "")).startswith(_HELPER_PREFIXES), extra=st)
 
     def task_status(self, handle: base.TaskHandle) -> base.TaskStatus:
         return self._task(_status(handle.task_id))
@@ -2159,12 +2179,40 @@ class ClaudeAdapter:
     def cancel(self, handle: base.TaskHandle) -> base.TaskStatus:
         return self._task({"task_id": handle.task_id, **_cancel(handle.task_id)})
 
-    def close(self, session_id: str, *, force: bool) -> base.Close:
-        # the caller has already applied the close policy (policy._close_refusal) and asked the human (D6)
-        r = _close_window(_window_opt(session_id), force)
+    def close(self, session_id: str, *, force: bool, target: base.Session | None = None) -> base.Close:
+        # the caller has already applied the close policy (policy._close_refusal) and asked the human (D6);
+        # target: the window the person picked (from discover); without it the open window is looked up by id
+        r = _close_window(_opt_from_session(target) if target is not None else _window_opt(session_id), force)
         return base.Close(closed=r["closed"], method=r.get("method") or r.get("signal"), exit_ms=r.get("exit_ms"),
                           transcript_kept=r.get("transcript_kept", True), registry=r.get("registry"),
-                          terminal=r.get("terminal"), resume=r.get("resume"))
+                          terminal=r.get("terminal"), resume=r.get("resume"), extra=r)
+
+    def registration(self, session_id: str) -> dict | None:
+        """Step 4: the agent's own record of an open window (for Claude Code its registry entry: pid, procStart,
+        status, waitingFor, bridgeSessionId, …), or None. The close policy and the approval checks read it."""
+        return _registry_entry(session_id)
+
+    def overview(self, *, closed: int = 0) -> list[base.Session]:
+        """Step 4 (deck_status): every registered open window, then up to `closed` recently active sessions that are no
+        longer open. extra = what the window was last asked and answered (last_instruction, instruction_from,
+        from_session, instruction_sender, instruction_at, reply_first_line, turn_ended) and remote_control."""
+        reg = _open_sessions_registry()
+        out = []
+        for sid, v in reg.items():
+            try:
+                f = _resolve_session(sid)
+            except ValueError:
+                f = None  # a brand-new window may not have a transcript yet
+            out.append(_overview_row(sid, v, f))
+        if closed > 0:
+            n = 0
+            for f in sorted(PROJECTS_DIR.glob("*/*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True):
+                if n >= closed:
+                    break
+                if _UUID.match(f.stem) and f.stem not in reg:
+                    out.append(_overview_row(f.stem, None, f))
+                    n += 1
+        return out
 
     def health(self) -> base.Health:
         reg, dlv = _registry_health(), delivery_health()

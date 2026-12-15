@@ -257,3 +257,85 @@ def test_get_reply_reaches_patched_claude_functions(monkeypatch, name):
     monkeypatch.setattr(claude, name, boom)
     with pytest.raises(Boom):
         tools.get_reply(sid, wait_seconds=0)
+
+
+# ── deck_status / close_cli_window ──────────────────────────────────────────────────────────────────────────────────
+
+DECK_KEYS = ["session_id", "window_name", "host", "cwd", "state", "waiting_for", "last_instruction", "instruction_from",
+             "from_session", "instruction_sender", "since_instruction_s", "reply_first_line", "remote_control",
+             "fleetdeck_watch"]
+
+
+def test_deck_rows_open_waiting_closed_and_no_transcript(monkeypatch):
+    monkeypatch.setattr(claude, "_registry_entry", lambda sid: {"pid": 4242, "bridgeSessionId": "b"})
+    a = transcript(str(uuid.uuid4()), prompt="deploy it")
+    window(a, name="ops", status="waiting", window_waiting_for="permission prompt")
+    fresh = str(uuid.uuid4())  # registered, no transcript yet
+    window(fresh, name="new")
+    gone = str(uuid.uuid4())  # closed: name from the transcript's own records
+    transcript(gone, extra=[{"type": "custom-title", "customTitle": "old one"}])
+    d = tools.deck_status(include_recent_closed=5)
+    rows = {r["session_id"]: r for r in d["windows"]}
+    assert list(rows[a]) == DECK_KEYS and rows[a]["state"] == "waiting_for_approval"
+    assert rows[a]["waiting_for"] == "permission prompt" and rows[a]["remote_control"] is True
+    assert rows[a]["last_instruction"] == "deploy it" and rows[a]["instruction_from"] == "user"
+    assert rows[fresh]["state"] == "idle" and rows[fresh]["last_instruction"] is None
+    assert rows[gone]["state"] == "closed" and rows[gone]["window_name"] == "old one"
+    assert rows[gone]["remote_control"] is False and rows[gone]["host"] is None
+    assert list(d) == ["windows", "counts", "running_tasks", "needs_attention", "elapsed_ms"]
+    assert d["needs_attention"] == ["ops"]
+
+
+def test_deck_lists_running_tasks_but_not_helpers(monkeypatch):
+    sts = {"0101-000001-aaaaaa": {"task_id": "0101-000001-aaaaaa", "status": "running", "prompt": "fix it",
+                                  "cwd": "/w", "started_at": "t"},
+           "0101-000002-bbbbbb": {"task_id": "0101-000002-bbbbbb", "status": "running",
+                                  "prompt": claude._SEND_PROMPT.format(target="x", body="y"), "cwd": "/w"}}
+    for tid in sts:
+        (state.STATE_DIR / tid).mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(claude, "_status", lambda tid: dict(sts.get(tid) or {"task_id": tid, "status": "done"}))
+    tasks = tools.deck_status()["running_tasks"]
+    assert [t["task_id"] for t in tasks] == ["0101-000001-aaaaaa"]
+    assert list(tasks[0]) == ["task_id", "started_at", "cwd", "prompt", "fleetdeck_watch"]
+
+
+@pytest.mark.parametrize("name", ["_deck_scan", "_registry_entry", "_open_sessions_registry", "_read_head", "_status"])
+def test_deck_reaches_patched_claude_functions(monkeypatch, name):
+    sid = transcript(str(uuid.uuid4()))
+    window(sid)
+    (state.STATE_DIR / "0101-000003-cccccc").mkdir(parents=True, exist_ok=True)
+    gone = transcript(str(uuid.uuid4()))
+    tools.deck_status(include_recent_closed=1)
+    monkeypatch.setattr(claude, name, boom)
+    with pytest.raises(Boom):
+        tools.deck_status(include_recent_closed=1)
+    assert gone
+
+
+def close(sid, **kw):
+    import asyncio
+    label = next(o["label"] for o in tools._window_options() if o["sid"] == sid)
+    return asyncio.run(tools.close_cli_window(_ctx(), target=sid, target_label=label, **kw))
+
+
+def test_close_refusal_and_result_keys(monkeypatch, sendable):
+    sid = transcript(str(uuid.uuid4()))
+    window(sid)
+    monkeypatch.setattr(claude, "_registry_entry", lambda s: {"pid": 4242, "procStart": "1", "status": "idle"})
+    r = close(sid)  # not opened by fleetdeck
+    assert list(r) == ["closed", "session_id", "window_name", "reason"] and r["closed"] is False
+    monkeypatch.setattr(state, "_opened_load", lambda: {sid: {"prompt": "x", "cwd": str(TMP), "at": time.time()}})
+    seen = {}
+
+    def fake_close(opt, force):
+        seen.update(opt=opt, force=force)
+        return {"closed": True, "session_id": opt["sid"], "window_name": opt["window_name"], "method": "SIGTERM",
+                "exit_ms": 5, "registry": "removed by Claude Code", "terminal": None, "resume": "claude --resume x"}
+    monkeypatch.setattr(claude, "_close_window", fake_close)
+    r = close(sid)
+    assert seen["opt"]["sid"] == sid and seen["opt"]["window_name"] == "api" and seen["force"] is False
+    assert list(r) == ["closed", "session_id", "window_name", "method", "exit_ms", "registry", "terminal", "resume",
+                       "confirmed"]
+    monkeypatch.setattr(claude, "_close_window", boom)
+    with pytest.raises(Boom):
+        close(sid)
