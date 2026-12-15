@@ -288,6 +288,88 @@ def test_api_request_shape():
     assert body == {"timeout": 25, "allowed_updates": ["callback_query"], "offset": 5}
 
 
+# --- webhook: a bot with a webhook is not a dedicated approval bot (§17) ------------------------------------------------
+HOOK_URL = "https://hc.example.invalid/secret-path"  # fake
+
+
+def test_api_webhook_info_keeps_no_url():
+    class Resp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    for url, active in ((HOOK_URL, True), ("", False)):
+        seen = []
+
+        def opener(req, timeout, url=url, seen=seen):
+            seen.append(req)
+            return Resp(json.dumps({"ok": True, "result": {"url": url, "pending_update_count": 0}}).encode())
+        assert approvals.TelegramAPI(TOKEN, opener).webhook_active() is active
+        assert seen[-1].full_url.endswith("/getWebhookInfo")
+
+
+def test_webhook_makes_the_phone_unusable(env, monkeypatch):
+    svc, api, clock, calls, root = env
+    api.webhook = True  # the fake has no deleteWebhook: removing it would fail the test
+    monkeypatch.setattr(approvals._channels.telegram, "WEBHOOK_CHECK_EVERY", 0)
+    ch = svc.channel("phone")
+    st = ch.status()
+    assert st["available"] is False and st["reason"] == "webhook active, unusable" and st["webhook"] == "active"
+    r = make(svc)
+    assert r["status"] == "expired" and r["decided_via"] == "channel_error" and api.sent == []
+    assert "webhook active, unusable" in r["result"]["reason"]
+
+
+def test_webhook_check_is_cached_and_repeated(env, monkeypatch):
+    svc, api, clock, calls, root = env
+    ch = svc.channel("phone")
+    for _ in range(5):
+        assert ch.status()["available"] is True and ch.status()["webhook"] == "none"
+    assert api.webhook_checks == 1
+    api.webhook = True  # set later, e.g. by another service
+    monkeypatch.setattr(approvals._channels.telegram, "WEBHOOK_CHECK_EVERY", 0)
+    assert ch.status()["available"] is False
+    api.webhook = False
+    assert ch.status()["available"] is True  # removed by the owner: usable again without a restart
+
+
+def test_failed_webhook_check_keeps_the_last_answer(env, monkeypatch):
+    svc, api, clock, calls, root = env
+    ch = svc.channel("phone")
+    assert ch.status()["webhook"] == "none"
+    monkeypatch.setattr(approvals._channels.telegram, "WEBHOOK_CHECK_EVERY", 0)
+    api.fail_send = "URLError"
+    assert ch.status()["webhook"] == "none" and ch.status()["available"] is True
+    api.webhook, api.fail_send = True, None
+    assert ch.status()["webhook"] == "active"
+    api.fail_send = "URLError"
+    assert ch.status()["available"] is False
+
+
+def test_get_updates_conflict_reports_the_same_state(env):
+    svc, api, clock, calls, root = env
+    ch = svc.channel("phone")
+    assert ch.status()["available"] is True
+    api.fail_poll = "http 409"
+    with pytest.raises(ChannelError):
+        svc.poll_once()
+    st = ch.status()
+    assert st["available"] is False and st["reason"] == "webhook active, unusable"
+    assert st["webhook"] == "active (getUpdates 409 Conflict)"
+
+
+def test_webhook_in_build_report_and_self_check_section(tmp_path):
+    api = FakeAPI(ChannelError)
+    api.webhook = True
+    chans, reports = approvals._channels.build({}, given={"phone": {"cfg": CFG, "api": api}})
+    assert reports["phone"]["available"] is False and reports["phone"]["reason"] == "webhook active, unusable"
+    sec = approvals._channels.telegram.TelegramChannel.describe({}, chans[0], reports["phone"])
+    assert sec["available"] is False and sec["webhook"] == "active" and "separate bot" in sec["note"]
+    assert HOOK_URL not in json.dumps(sec) and TOKEN not in json.dumps(sec)
+
+
 # --- configuration -----------------------------------------------------------------------------------------------------
 def _cfg_file(tmp_path, data, mode=0o600, dmode=0o700):
     d = tmp_path / "cfg"

@@ -4,10 +4,15 @@ Secrets (bot token, chat id) are read from a 0600 file or the environment, kept 
 results, logs or exception texts: every Bot API call goes through `TelegramAPI.call`, which reports failures as
 `ChannelError("http 409")` / `ChannelError("URLError")` and nothing more. Answers are read by long-polling getUpdates
 (outbound only, no inbound port) while a request is pending.
+
+A bot with a webhook can't be read with getUpdates, and the webhook may belong to another service of the owner, so
+the channel checks getWebhookInfo at start and every WEBHOOK_CHECK_EVERY seconds after (also on a getUpdates 409
+Conflict) and stays unused while a webhook is set. It never deletes the webhook and never reports its URL.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -23,6 +28,8 @@ from fleetdeck import approvals as core
 from fleetdeck.approval_channels.base import ChannelError
 
 POLL_TIMEOUT = 25          # getUpdates long-poll seconds
+WEBHOOK_CHECK_EVERY = 300  # seconds between getWebhookInfo checks
+WEBHOOK_UNUSABLE = "webhook active, unusable"
 CALLBACK_PREFIX = "fd1"
 _TOKEN_RE = re.compile(r"^\d{3,20}:[A-Za-z0-9_-]{20,100}$")
 _CB_RE = re.compile(r"^fd1:([ad]):([A-Za-z0-9_-]{16,43})$")
@@ -101,8 +108,11 @@ def load_config(env=os.environ) -> tuple[dict | None, dict]:
 class TelegramAPI:
     BASE = "https://api.telegram.org"
 
-    def __init__(self, token: str, opener: Callable = urllib.request.urlopen):
-        self._token, self._open = token, opener
+    def __init__(self, token: str, opener: Callable | None = None):
+        self._token, self._opener = token, opener
+
+    def _open(self, req, timeout):
+        return (self._opener or urllib.request.urlopen)(req, timeout=timeout)  # looked up per call: tests block it
 
     def call(self, method: str, payload: dict, timeout: float = 15) -> object:
         req = urllib.request.Request(f"{self.BASE}/bot{self._token}/{method}", method="POST",
@@ -140,6 +150,11 @@ class TelegramAPI:
         res = self.call("getUpdates", p, timeout=timeout + 15)
         return res if isinstance(res, list) else []
 
+    def webhook_active(self) -> bool:
+        """Whether the bot has a webhook set (getWebhookInfo url non-empty). The URL itself is not kept."""
+        res = self.call("getWebhookInfo", {})
+        return bool(isinstance(res, dict) and res.get("url"))
+
     def chat_type(self, chat_id: int) -> str | None:
         res = self.call("getChat", {"chat_id": chat_id})
         return res.get("type") if isinstance(res, dict) else None
@@ -156,6 +171,20 @@ def parse_callback(data) -> tuple[str, str] | None:
     if not m:
         return None
     return ("approve" if m.group(1) == "a" else "deny"), m.group(2)
+
+
+# ── webhook state, per bot (process-wide: the channel objects are rebuilt on every check) ─────────────────────────────
+_webhooks: dict = {}
+_webhooks_lock = threading.Lock()
+
+
+def _bot_key(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()[:16]
+
+
+def reset_webhook_state() -> None:
+    with _webhooks_lock:
+        _webhooks.clear()
 
 
 # ── the channel ──────────────────────────────────────────────────────────────────────────────────────────────────
@@ -180,6 +209,7 @@ class TelegramChannel:
         self.last_error: str | None = None
         self.last_error_at: float | None = None
         self.polling = False
+        self._key = _bot_key(str(cfg.get("token", "")))
 
     @classmethod
     def from_settings(cls, env, given: dict, tuning: dict):
@@ -192,7 +222,11 @@ class TelegramChannel:
             g = {}
         if cfg is None:
             return None, report
-        return cls(cfg, api=g.get("api"), **{k: tuning[k] for k in ("poll_timeout", "sleep") if k in tuning}), report
+        ch = cls(cfg, api=g.get("api"), **{k: tuning[k] for k in ("poll_timeout", "sleep") if k in tuning})
+        st = ch.status()
+        if not st["available"]:
+            report = {**report, "available": False, "reason": st["reason"]}
+        return ch, report
 
     @classmethod
     def describe(cls, env, ch, report: dict) -> dict:
@@ -204,7 +238,14 @@ class TelegramChannel:
                "env_vars": {k: ("set" if env.get(k) else "not set") for k in (ENV_TOKEN, ENV_CHAT, ENV_USER)}}
         if ch is not None:
             st = ch.status()
-            out.update({k: st[k] for k in ("poller", "last_poll_ok", "last_error", "last_error_at")})
+            out["available"] = st["available"]
+            if st["reason"]:
+                out["reason"] = st["reason"]
+            out.update({k: st[k] for k in ("webhook", "webhook_checked_at", "poller", "last_poll_ok", "last_error",
+                                           "last_error_at")})
+            if st["webhook"] == "active":
+                out["note"] = ("The bot has a webhook, so it isn't a dedicated approval bot and can't be used. fleetdeck "
+                               "doesn't remove it (another service may rely on it): use a separate bot (§17).")
         return out
 
     # -- contract
@@ -214,11 +255,50 @@ class TelegramChannel:
     def status(self) -> dict:
         def iso(t):
             return None if t is None else time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(t))
-        return {"available": True, "reason": None, "poller": "polling" if self.polling else "idle",
+        w = self.webhook()
+        active = w["active"] is True
+        return {"available": not active, "reason": WEBHOOK_UNUSABLE if active else None,
+                "webhook": {True: "active", False: "none", None: "unknown"}[w["active"]]
+                           + (f" ({w['source']})" if active and w["source"] != "getWebhookInfo" else ""),
+                "webhook_checked_at": iso(w["checked_at"]) if w["checked_at"] else None,
+                "poller": "polling" if self.polling else "idle",
                 "last_poll_ok": iso(self.last_poll_ok), "last_error": self.last_error,
                 "last_error_at": iso(self.last_error_at)}
 
+    def webhook(self, force: bool = False) -> dict:
+        """{"active": True/False/None (unknown), "source", "checked_at", "error"} for this bot, from getWebhookInfo at
+        most every WEBHOOK_CHECK_EVERY seconds. A failed check keeps the last known answer."""
+        now = time.time()
+        with _webhooks_lock:
+            cur = _webhooks.get(self._key)
+        if cur and not force and now - cur["checked_at"] < WEBHOOK_CHECK_EVERY:
+            return cur
+        check = getattr(self.api, "webhook_active", None)
+        try:
+            if check is None:
+                raise ChannelError("not supported")
+            new = {"active": bool(check()), "source": "getWebhookInfo", "checked_at": now, "error": None}
+        except ChannelError as e:
+            new = {"active": cur["active"] if cur else None, "source": cur["source"] if cur else None,
+                   "checked_at": now, "error": str(e)}
+        if new["active"] and not (cur and cur["active"]):
+            core._log("approval_webhook_active", source=new["source"])
+        with _webhooks_lock:
+            _webhooks[self._key] = new
+        return new
+
+    def _conflict(self) -> None:
+        """getUpdates answered 409: a webhook is set (or another program reads this bot's updates)."""
+        with _webhooks_lock:
+            was = _webhooks.get(self._key)
+            _webhooks[self._key] = {"active": True, "source": "getUpdates 409 Conflict", "checked_at": time.time(),
+                                    "error": None}
+        if not (was and was["active"]):
+            core._log("approval_webhook_active", source="getUpdates 409 Conflict")
+
     def ask(self, rec: dict, nonce: str) -> tuple[bool, str]:
+        if self.webhook()["active"]:
+            return False, f"failed ({WEBHOOK_UNUSABLE})"
         try:
             if not self._chat_checked:
                 if self.api.chat_type(self.cfg["chat_id"]) != "private":
@@ -283,7 +363,12 @@ class TelegramChannel:
 
     def poll_once(self, timeout: int | None = None) -> int:
         """One getUpdates round. → number of updates handled. Raises ChannelError."""
-        ups = self.api.updates(self._offset(), self.poll_timeout if timeout is None else timeout)
+        try:
+            ups = self.api.updates(self._offset(), self.poll_timeout if timeout is None else timeout)
+        except ChannelError as e:
+            if str(e) == "http 409" and not (self.hub and self.hub.stopped()):
+                self._conflict()
+            raise
         self.last_poll_ok = self.hub.clock()
         n = 0
         for u in ups:
