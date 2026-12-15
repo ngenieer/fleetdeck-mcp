@@ -37,6 +37,7 @@ os.environ.update(HOME=str(TMP / "home"), FLEETDECK_CWD=str(TMP / "home/Projects
                   FLEETDECK_REGISTRY_DIR=str(TMP / "reg"), FLEETDECK_STATE=str(TMP / "state"),
                   FLEETDECK_NO_FALLBACK="1", FLEETDECK_CLAUDE_BIN=str(FAKE))
 os.environ.pop("FLEETDECK_NOTIFY", None)
+ENV = dict(os.environ)  # restored by conftest while this file's tests run
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 for _m in [m for m in sys.modules if m in ("fleetdeck", "fleetdeck_mcp") or m.startswith("fleetdeck.")]:
     del sys.modules[_m]  # each test file gets fresh server modules (paths are read at import)
@@ -339,3 +340,36 @@ def test_close_refusal_and_result_keys(monkeypatch, sendable):
     monkeypatch.setattr(claude, "_close_window", boom)
     with pytest.raises(Boom):
         close(sid)
+
+
+# ── run_task / get_task / list_tasks / cancel_task ──────────────────────────────────────────────────────────────────
+
+def test_task_tools_unknown_and_bad_ids():
+    assert tools.get_task("0101-000000-ffffff") == {"task_id": "0101-000000-ffffff", "status": "unknown",
+                                                     "error": "no such task"}
+    assert tools.cancel_task("0101-000000-ffffff") == {"task_id": "0101-000000-ffffff", "status": "unknown"}
+    with pytest.raises(ValueError, match="bad task_id"):
+        tools.get_task("../etc")
+
+
+def test_run_task_and_list_keep_their_keys(monkeypatch):
+    monkeypatch.setattr(claude, "_wait", lambda tid, w: {"task_id": tid, "status": "running", "cwd": "/w"})
+    r = tools.run_task("hi", cwd=str(TMP), wait_seconds=0, notify=False)
+    assert list(r) == ["task_id", "status", "cwd"] and r["status"] == "running"
+    monkeypatch.setattr(claude, "_status", lambda tid: {"task_id": tid, "status": "done", "result": "R", "error": None,
+                                                        "prompt": "hi"})
+    rows = tools.list_tasks(limit=50)
+    assert rows and all(list(x) == ["task_id", "status", "prompt"] for x in rows)
+
+
+@pytest.mark.parametrize("name,call", [
+    ("_start", lambda: tools.run_task("hi", cwd=str(TMP), wait_seconds=0, notify=False)),
+    ("_wait", lambda: tools.get_task("0101-000000-ffffff")),
+    ("_status", lambda: tools.list_tasks()),
+    ("_cancel", lambda: tools.cancel_task("0101-000000-ffffff")),
+])
+def test_task_tools_reach_patched_claude_functions(monkeypatch, name, call):
+    (state.STATE_DIR / "0101-000004-dddddd").mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(claude, name, boom)
+    with pytest.raises(Boom):
+        call()

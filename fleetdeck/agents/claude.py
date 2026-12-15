@@ -6,6 +6,7 @@ adapter interface around it comes in step 2."""
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import re
@@ -2176,8 +2177,15 @@ class ClaudeAdapter:
     def task_status(self, handle: base.TaskHandle) -> base.TaskStatus:
         return self._task(_status(handle.task_id))
 
+    def wait_task(self, handle: base.TaskHandle, *, timeout: float) -> base.TaskStatus:
+        """Step 4 (run_task / get_task): the task's status after waiting up to `timeout` seconds (≤50) for it to end.
+        extra = the tool result."""
+        r = _wait(handle.task_id, int(timeout))
+        return dataclasses.replace(self._task({"task_id": handle.task_id, **r}), extra=r)
+
     def cancel(self, handle: base.TaskHandle) -> base.TaskStatus:
-        return self._task({"task_id": handle.task_id, **_cancel(handle.task_id)})
+        r = _cancel(handle.task_id)
+        return dataclasses.replace(self._task({"task_id": handle.task_id, **r}), extra=r)
 
     def close(self, session_id: str, *, force: bool, target: base.Session | None = None) -> base.Close:
         # the caller has already applied the close policy (policy._close_refusal) and asked the human (D6);

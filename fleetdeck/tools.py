@@ -108,9 +108,12 @@ def run_task(
     """
     wd = policy._check_cwd(cwd)
     policy._check_allowed_tools(allowed_tools)
-    task_id = claude._start(prompt, str(wd), permission_mode, allowed_tools, resume_session_id, model)
+    agent = registry.get()
+    task_id = agent.run(base.RunRequest(prompt=prompt, cwd=str(wd), permission=permission_mode,
+                                        allowed_tools=allowed_tools, resume_session_id=resume_session_id,
+                                        model=model)).task_id
     watch = notifications._start_watch(f"task:{task_id}", "run_task", lambda dl: notifications._watch_task(task_id, dl), notify)
-    out = claude._wait(task_id, wait_seconds)
+    out = dict(agent.wait_task(base.TaskHandle(task_id), timeout=wait_seconds).extra)
     if watch:
         out["notify"] = watch
     if not cwd and (dc := state._default_cwd_info())["fallback"]:
@@ -124,7 +127,7 @@ def get_task(task_id: str, wait_seconds: int = 0) -> dict:
 
     status: running | done | failed | cancelled | unknown
     """
-    return claude._wait(task_id, wait_seconds)
+    return dict(registry.get().wait_task(base.TaskHandle(task_id), timeout=wait_seconds).extra)
 
 
 @mcp.tool()
@@ -135,7 +138,7 @@ def list_tasks(limit: int = 10) -> list[dict]:
     ids = sorted((p.name for p in state.STATE_DIR.iterdir() if p.is_dir()), reverse=True)
     rows = []
     for tid in ids[: max(1, min(limit, 50))]:
-        st = claude._status(tid)
+        st = dict(registry.get().task_status(base.TaskHandle(tid)).extra)
         st.pop("result", None)
         st.pop("error", None)
         rows.append(st)
@@ -145,7 +148,7 @@ def list_tasks(limit: int = 10) -> list[dict]:
 @mcp.tool()
 def cancel_task(task_id: str) -> dict:
     """Stop a running task (SIGTERM to its process group)."""
-    return claude._cancel(task_id)
+    return dict(registry.get().cancel(base.TaskHandle(task_id)).extra)
 
 
 @mcp.tool()
