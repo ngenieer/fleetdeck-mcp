@@ -574,6 +574,10 @@ def get_reply(cli_session_id: str, wait_seconds: int = 45) -> dict:
     - cli_session_id: target_session_id from send_to_session's result, or session_id from open_cli_window (8+ leading characters).
     sender (when present): {sender, client} of the conversation that sent the message being answered (or open_cli_window's
     first instruction) — a label, not verified.
+    newer_turns (when present): the window has had newer instructions since that message — typed by the user there, or
+    sent by another conversation — {count, latest_from (user / fleetdeck / other_session), latest_at, latest_instruction,
+    latest_reply (first 300 characters), latest_reply_at, latest_done}. reply_status and reply still describe the
+    answered message; reply_note says so. Use read_cli_session for the full flow.
     A window fleetdeck just opened that hasn't registered yet gives reply_status="waiting_for_startup_prompt" with startup_prompt
     (it may be stopped on a Claude Code startup question only the user can answer) instead of a "No transcript" error."""
     try:
