@@ -46,6 +46,7 @@ F = TMP / f"projects/p/{SID}.jsonl"
 SOCK = TMP / "inbox.sock"
 listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 listener.bind(str(SOCK))  # a real socket file, never connected to (the send itself is stubbed)
+listener.listen(1)  # listening, as a live window's inbox is (self_check reads /proc/net/unix)
 REG = TMP / "reg/4242.json"
 claude._proc_start = lambda pid: "777"
 
@@ -294,6 +295,125 @@ def test_self_check():
           and "peerProtocol" in sc["windows"][0]["problem"])
 
     listener.close()
+
+
+
+# --- resilience: a broken socket (docs/adapters.md §3.1) ---------------------------------------------------------------
+def _reset_history():
+    claude._socket_history_file().unlink(missing_ok=True)
+
+
+def test_listening_is_read_without_connecting():
+    stale = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    path = str(TMP / "stale.sock")
+    stale.bind(path)  # bound, never listening: what a crashed window can leave behind
+    live = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    live.bind(str(TMP / "live.sock"))
+    live.listen(1)
+    try:
+        check("a listening socket is seen in /proc/net/unix", claude._socket_listening(str(TMP / "live.sock")) is True)
+        check("a bound but not listening socket isn't", claude._socket_listening(path) is False)
+        check("an unknown path isn't", claude._socket_listening(str(TMP / "none.sock")) is False)
+        registry(messagingSocketPath=path)
+        claude._open_sessions_registry = lambda: {SID: {"window_name": "test window"}}
+        sc = claude._socket_delivery_check()
+        check("self_check: a stale socket file counts as unusable, with the reason",
+              sc["socket_usable"] == 0 and "stale" in sc["windows"][0]["problem"] and "unavailable" in sc["status"])
+    finally:
+        stale.close()
+        live.close()
+
+
+def test_no_open_windows_is_reported_as_unknown():
+    claude._open_sessions_registry = lambda: {}
+    sc = claude._socket_delivery_check()
+    check("no open window: can't check, said so", sc["status"].startswith("unknown") and sc["open_windows"] == 0)
+    check("the affected tools are named", "send_to_session" in sc["affects"] and "run_task" in sc["affects"])
+
+
+def test_a_changed_format_shows_as_suspect_and_send_still_works():
+    _reset_history()
+    claude._open_sessions_registry = lambda: {SID: {"window_name": "test window"}}
+    r = run("deliver")
+    check("a confirmed delivery is recorded", claude._socket_history()[-1]["outcome"] == "confirmed")
+    check("format ok after a confirmed send", claude._socket_delivery_check()["format"].startswith("ok"))
+    for _ in range(3):  # the receiver drops the line silently — what a format change looks like — the helper's copy arrives
+        r = run("drop")
+        check("each send still delivered, through the helper", r["delivered"] and r["via"] == "socket→helper")
+    check("the result hints at a format change", "inbox format" in r["socket_note"] and "2.1.345" in r["socket_note"])
+    sc = claude._socket_delivery_check()
+    check("self_check: format suspect after 3 unconfirmed sends the helper delivered",
+          sc["format"].startswith("suspect") and sc["status"].startswith("suspect") and sc["recent"]["unconfirmed"] == 3)
+    check("the history holds no message text or path", "please summarize" not in claude._socket_history_file().read_text()
+          and str(SOCK) not in claude._socket_history_file().read_text())
+    sc_tools = tools.self_check()
+    check("self_check effects say send_to_session goes through the helper", "helper" in sc_tools["effects"]["send_to_session"])
+    run("deliver")
+    check("one confirmed send clears the suspicion", claude._socket_delivery_check()["format"].startswith("ok"))
+    _reset_history()
+
+
+def test_a_write_failure_is_not_a_format_suspicion():
+    _reset_history()
+    for _ in range(3):
+        run("error")
+    sc = claude._socket_delivery_check()
+    check("write failures are counted apart", sc["recent"]["write_failed"] == 3 and not sc["format"].startswith("suspect"))
+    _reset_history()
+
+
+def test_other_tools_never_touch_the_socket():
+    def trap(*a, **k):
+        raise AssertionError("socket touched")
+    saved = {n: getattr(claude, n) for n in ("_socket_send", "_deliver_socket", "_peer_wire_line")}
+    saved_opts = claude._window_options
+    claude._window_options = lambda: [{"window_name": "test window", "sid": SID, "label": "test window — tty",
+                                       "stable_label": "test window — tty"}]
+    for n in saved:
+        setattr(claude, n, trap)
+    try:
+        registry(peerProtocol=99, messagingSocketPath=str(TMP / "gone.sock"))  # a Claude Code that changed everything
+        transcript()
+        append({"type": "assistant", "timestamp": now_iso(), "message": {"content": [{"type": "text", "text": "hi"}]}})
+        check("list_cli_sessions works", isinstance(tools.list_cli_sessions(), (dict, list)))
+        check("read_cli_session works", "items" in tools.read_cli_session(SID))
+        check("deck_status works", isinstance(tools.deck_status().get("windows"), list))
+        r = claude._deliver(OPT, MSG, 5)
+        check("send_to_session's delivery falls back to the helper with the socket reason",
+              r["via"] == "helper" and r["delivered"] and "peerProtocol" in r["fallback_reason"])
+    finally:
+        for n, f in saved.items():
+            setattr(claude, n, f)
+        claude._window_options = saved_opts
+
+
+def test_only_send_to_session_and_self_check_reach_the_socket():
+    """Call graph over the package: which MCP tools can reach the socket primitives. Anything new here is a leak of
+    the socket dependency out of the delivery path (docs/adapters.md §3.1)."""
+    import ast
+    pkg = Path(claude.__file__).resolve().parents[1]
+    refs, tool_names = {}, set()
+    for f in list(pkg.glob("*.py")) + list(pkg.glob("agents/*.py")):
+        for node in ast.walk(ast.parse(f.read_text())):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                names = {n.id for n in ast.walk(node) if isinstance(n, ast.Name)} | \
+                        {n.attr for n in ast.walk(node) if isinstance(n, ast.Attribute)}
+                refs.setdefault(node.name, set()).update(names)
+                if any("tool" in ast.unparse(d) for d in node.decorator_list):
+                    tool_names.add(node.name)
+    prims = {"_socket_send", "_deliver_socket", "_socket_target", "_peer_wire_line", "_socket_listening"}
+
+    def reaches(fn, seen):
+        if fn in prims:
+            return True
+        if fn in seen or fn not in refs:
+            return False
+        seen.add(fn)
+        return any(reaches(n, seen) for n in refs[fn])
+    hit = {t for t in tool_names if reaches(t, set())}
+    check(f"socket reached only from send_to_session and self_check, got {sorted(hit)}",
+          hit == {"send_to_session", "self_check"})
+    check("the tool layer has no socket code of its own", not (prims & refs.get("send_to_session", set())))
 
 
 if __name__ == "__main__":

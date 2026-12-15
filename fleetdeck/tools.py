@@ -1737,6 +1737,8 @@ def self_check(ctx: Context | None = None) -> dict:
         "read_cli_session": {"ok": "normal", "degraded": "format_warning in results", "broken": "refused with an error"}[worst],
         "open_windows": "registry files" if out["registry"]["status"] != "broken" else "ListAgents fallback (about $0.005 per lookup, 30s cache)",
         "send_to_session": ("helper session only" if out["socket_delivery"].get("mode") == "helper"
+                            else "helper session (the inbox socket looks broken: socket_delivery.format)"
+                            if str(out["socket_delivery"].get("status", "")).startswith("suspect")
                             else "inbox socket, helper session as fallback"),
     }
     return out

@@ -179,6 +179,52 @@ Already separate: terminal adapters (2380–2528) — becomes `fleetdeck/termina
 | `deck_status` (2225) | tool | `discover` (open sessions + registry entry for `remote_control`), `read` (`_deck_scan`: last instruction, first answer line), `task_status` of running `run_task` tasks; pending notification watches from the notification module. Per-agent rows will carry `agent`. Agents without `discover_open` contribute only sessions fleetdeck launched. |
 | `close_cli_window` (2067) | tool | target check like `send_to_session` (`_window_options`, `_label_matches`); **policy**: `_close_refusal` (scope `opened`/`all`, never a window on a permission prompt, busy/waiting/pending watch unless `force`) and the human confirmation (form or desktop dialog); **adapter** `close` capability does the actual shutdown. Agents without `close` → `AgentUnsupported`. |
 
+### 3.2 Delivery and the inbox socket: can an official path be swapped in? (review 2026-12-15)
+
+Question: if Anthropic opens an official way to message another session, can fleetdeck switch to it by changing the
+Claude adapter only? Checked against the code on `main` (`86398cc`). (The line numbers in the table above are from
+before the package split and are stale; the names are still right.)
+
+**Where the socket knowledge lives — all in `fleetdeck/agents/claude.py`**: `_peer_wire_line` (the only code that
+knows the wire format), `_socket_target` (registry `peerProtocol` / `messagingSocketPath`), `_socket_send`,
+`_socket_listening` (`/proc/net/unix`), `_deliver_socket`, `_socket_confirm`, the outcome history
+(`_socket_history`, `_socket_record`, `_format_verdict`), `_socket_delivery_check`, and the choice of path in
+`_deliver`. A test (`test_only_send_to_session_and_self_check_reach_the_socket`) checks over the whole package that
+only `send_to_session` and `self_check` can reach the socket code, and a runtime test checks that `list_cli_sessions`,
+`read_cli_session` and `deck_status` work with a broken socket.
+
+**Swapping the path**: today a new transport means one more branch in `_deliver` (before or instead of the socket),
+its own confirmation (the transcript check `_socket_confirm` / `_find_peer_delivery` is transport-neutral and can be
+reused), and a health section. Nothing in `run_task`, `open_cli_window`, `read_cli_session`, `deck_status`, grants or
+approvals depends on the socket.
+
+**Where the socket leaks out of the adapter** (all small; none blocks a swap, but each would need a touch):
+
+| # | Where | What |
+|---|---|---|
+| 1 | `tools.send_to_session` | calls `claude._deliver` directly (there is no adapter interface yet — §7 step 2) |
+| 2 | `tools.send_to_session` | `out.get("via") == "socket"` decides that a missing message means "queued behind the current work" — a transport check in the tool layer; should be a transport-neutral `stage == "queued"` from `Delivery` (§2.1) |
+| 3 | `tools.self_check` | the section is named `socket_delivery`, and `effects.send_to_session` reads its `status` and says "inbox socket, helper session as fallback" |
+| 4 | tool descriptions of `send_to_session` / `send_to_session_by_name` | say "written straight to the receiving window's inbox socket" and list `via` values `socket` / `helper` / `socket→helper` (snapshot-tested) |
+| 5 | result keys | `socket_problem`, `socket_note` (and `msg_id`, `held_for_approval`) name the transport; §2.1's `Delivery` has `via` + `notes` instead |
+| 6 | setting | `FLEETDECK_DELIVERY=auto\|socket\|helper` names the mechanisms; an official path needs a new value (e.g. `official`) and a decision on what `auto` prefers |
+| 7 | `fleetdeck/state.py` | `SEND_MODEL` comment ("when the inbox socket can't be used") — wording only |
+
+**Proposal (not done — a structural change, best with §7 step 2):** add the `Delivery` shape and a `deliver()` /
+`delivery_health()` pair on the Claude adapter; have `send_to_session` read `delivery.stage` instead of `via`;
+rename the self_check section to `delivery` (keeping `socket_delivery` as an alias for one release); move
+`socket_problem`/`socket_note` into `notes`. Then an official transport is a new class behind `deliver()`, chosen by
+`FLEETDECK_DELIVERY` (`auto` = official when available, socket next, helper last).
+
+**What `self_check` can and can't tell** (added 2026-12-15): registry fields, the socket file, and whether a process
+listens on it — all read-only, no connection made. The wire format can only be confirmed by a real send, so
+`socket_delivery.format` reports the recorded outcomes of earlier sends (kept in `<state>/socket_history.json`, last
+20, no message text or path): `ok` (last confirmed on a version), `not yet confirmed on <version>` (windows run a
+newer Claude Code than the last confirmed send), `unknown` (no send recorded yet) or `suspect` (the last 3 socket
+writes were never recorded by the receivers while the helper's copies arrived — the pattern of a format change).
+With no open window the status is `unknown: no open windows to check`. `socket_delivery.affects` names the tools that
+depend on it.
+
 ## 4. Registration, versioning, conformance tests
 
 **Registration.** Python entry points, group **`fleetdeck.agents`**:

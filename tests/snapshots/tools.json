@@ -1724,10 +1724,23 @@
        "window_name": "background window",
        "version": "2.1.345",
        "peer_protocol": 1,
-       "socket_ok": true
+       "socket_ok": true,
+       "listening": true
       }
      ],
-     "status": "ok"
+     "status": "ok",
+     "last_confirmed": {
+      "at": "<time>",
+      "version": "2.1.345"
+     },
+     "recent": {
+      "confirmed": 1,
+      "unconfirmed": 0,
+      "write_failed": 0,
+      "held": 0
+     },
+     "format": "ok: last confirmed on 2.1.345",
+     "affects": "send_to_session — the only tool that writes to a window's inbox socket. When the socket can't be used it sends through the helper session instead (slower, a model call); with FLEETDECK_DELIVERY=socket it refuses. Every other tool (run_task, list_cli_sessions, read_cli_session, get_reply, deck_status, open_cli_window, close_cli_window, grant_action) doesn't use the socket."
     },
     "state_dir_writable": true,
     "status": "ok",
