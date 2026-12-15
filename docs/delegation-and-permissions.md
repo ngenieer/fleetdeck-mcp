@@ -231,13 +231,21 @@ user's settings (`claude --help` only skips it for `-p` / non-TTY output), so fl
 
 ### Checking it for real (not run by the tests: they open no window)
 
+**Result (2026-12-15 11:20, server `1252817`, `window_mcp: strict`):** a disposable window `startup-test-2` was opened
+in `~/Projects/fleetdeck-hooktest` **without a profile**, while `~/Projects/.mcp.json` and the folder's
+`.claude/settings.local.json` (`enabledMcpjsonServers`) were still there. Neither the MCP question nor the folder trust
+question appeared; the window started at once and answered "ready". The result's `mcp` was
+`{"mode": "strict", "servers": []}`. `self_check`: `window_mcp: strict`, phone channel available, webhook none.
+So step 3 is **confirmed (observed)**: with `--strict-mcp-config` the trust question with the "pre-approves MCP
+servers" warning doesn't appear either. Steps 4 and 5 (a profile's `mcp_servers`, `inherit`) weren't run.
+
 1. Keep `~/Projects/.mcp.json` and the folder's `.claude/settings.local.json` as they are.
 2. `open_cli_window(cwd="~/Projects/fleetdeck-hooktest", settings_profile="grant", …)` with the default
    (`FLEETDECK_WINDOW_MCP` unset). Expect: no MCP question, `opened: true`, `mcp.mode: "strict"`, and `/mcp` in the
    window lists no servers.
-3. Whether the folder trust question with "pre-approves MCP servers" also disappears is **not confirmed**:
-   `--strict-mcp-config` ignores the MCP configuration, but the trust check reads `settings.local.json` itself. If it
-   still appears, the result should show `waiting_for_startup_prompt`; record that here.
+3. The folder trust question with "pre-approves MCP servers" also disappears — **confirmed 12-15 (observed, see the
+   result above)**, although the trust check could have read `settings.local.json` itself. If it ever appears again,
+   the result should show `waiting_for_startup_prompt`; record that here.
 4. A profile with `mcp_servers: {"miriboa-ops": …}`: the window's `/mcp` lists only that server, and
    `~/.local/state/fleetdeck/mcp-configs/<session_id>.json` is mode 0600.
 5. `FLEETDECK_WINDOW_MCP=inherit`: the old behavior comes back (the MCP question, if `.mcp.json` servers are unanswered).
@@ -474,6 +482,9 @@ the window carries on with its task — the safe outcome, with a visible reason.
   harmless command.
 - Why `echo` ran without a prompt in `manual` mode (assumed: read-only command).
 - The exact text the model sees for a peer message.
+- ~~Whether `--strict-mcp-config` also removes the folder trust question with the "pre-approves MCP servers"
+  warning~~ — answered 2026-12-15: yes, observed ([MCP servers in fleetdeck windows](#mcp-servers-in-fleetdeck-windows-12-15)).
+  Folder trust for a folder with no trusted parent is still asked (not tested; reported as `waiting_for_startup_prompt`).
 - Whether an MCP elicitation form is auto-accepted or skipped by a client in auto mode (no client here declares elicitation yet).
 - ~~`grant_action` set to "always ask" in the Claude app~~ — answered 2026-12-14: not reliable; a client in auto mode
   skips it (grant-action.md §9.4). Grants default to off.
