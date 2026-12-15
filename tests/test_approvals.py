@@ -209,6 +209,39 @@ def test_poll_failure_until_expiry_is_a_channel_error(env):
     assert approvals.load(root, r["request_id"])["decided_via"] == "channel_error"
 
 
+def test_failing_since_orders_by_event_not_by_timestamp(env):
+    """The fake clock is frozen, so a successful background poll and the later error carry the same timestamp; the
+    order of events, not equal timestamps, decides whether the channel is failing (was flaky in CI)."""
+    svc, api, clock, calls, root = env
+    ch = svc.channel("phone")
+    t = clock()
+    ch.poll_once(timeout=0)  # the poller's successful round, at t
+    ch._error("http 409")  # then the error, also at t
+    assert ch.failing_since(t) is True
+    ch.poll_once(timeout=0)  # recovered: a later success clears it, even at the same timestamp
+    assert ch.failing_since(t) is False
+
+
+def test_fake_auto_press_waits_until_the_message_is_recorded(env, monkeypatch):
+    """The fake phone's auto-press must not land before the server has recorded the message's id — a real owner can't
+    press a message before it exists. When the save was slow (CI), the press came first, was answered as unknown and
+    the request stayed pending (test_close_window::test_force_with_phone_approval_closes was flaky)."""
+    svc, api, clock, calls, root = env
+    real_update = approvals.update
+
+    def slow_update(r, rid, **fields):
+        if "message_id" in fields:
+            time.sleep(0.3)  # longer than the fake's press delay
+        return real_update(r, rid, **fields)
+    monkeypatch.setattr(approvals, "update", slow_update)
+    api.svc, api.auto, api.delay = svc, "a", 0.0
+    r = make(svc)
+    end = time.monotonic() + 3  # real time: the fixture's clock is frozen, so svc.wait would never time out
+    while approvals.load(root, r["request_id"])["status"] == approvals.PENDING and time.monotonic() < end:
+        time.sleep(0.02)
+    assert approvals.load(root, r["request_id"])["status"] != approvals.PENDING and calls == [r["request_id"]]
+
+
 # --- limits ----------------------------------------------------------------------------------------------------------
 def test_one_pending_per_window_and_three_in_total(env):
     svc, api, clock, calls, root = env

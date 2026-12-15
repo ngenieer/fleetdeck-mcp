@@ -6,6 +6,7 @@ until get_task/list_tasks/deck_status polled it), and its result is still report
 import os
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -46,6 +47,11 @@ def test_finished_task_is_reaped_without_polling(monkeypatch):
     while _proc_state(p.pid) is not None and time.time() < deadline:
         time.sleep(0.05)  # don't call poll()/_status: only the background reaper may wait for it
     assert _proc_state(p.pid) is None, "finished task left as a zombie"
+    # The /proc entry goes when the reaper's waitpid returns, a moment before that thread sets p.returncode — reading
+    # it right away was flaky (about 1 in 7 when run alone). Wait for the reaper thread to finish, not for /proc.
+    reaper = next((t for t in threading.enumerate() if t.name == f"fleetdeck-reap-{p.pid}"), None)
+    if reaper is not None:
+        reaper.join(5)
     assert p.returncode == 0
     st = claude._status(task_id)  # the result is still there after the reap
     assert st["status"] == "done" and st["result"] == "PONG" and st["session_id"] == "s-1", st

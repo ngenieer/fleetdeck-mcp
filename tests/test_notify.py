@@ -336,11 +336,22 @@ def test_close_is_not_refused_once_the_watched_reply_is_done():
     registry[SID] = {"window_status": "busy"}
     write(PEER)
     key = f"msg:{SID}:2"
+    # The watch registers its reply check before its first poll. Waiting only for that registration was flaky: if the
+    # watch thread's first poll ran after the answer below was appended, it saw the reply done and ended at once.
+    # So wait for the watch thread to have read the transcript (its first poll) before appending the answer.
+    real_scan, looked = claude._reply_scan, threading.Event()
+
+    def scan(*a, **kw):
+        out = real_scan(*a, **kw)
+        if threading.current_thread().name == f"notify-{key}":
+            looked.set()
+        return out
+    claude._reply_scan = scan
     status = notify._start_watch(key, "send_to_session", lambda dl: notify._watch_window(
         SID, "send_to_session", "my window", "please run the tests", BODY, TS0, None, dl, poll=5.0), True)
     try:
         check("the watch starts", status.startswith("watching"))
-        check("the watch has taken its first look", _wait_until(lambda: SID in state._watch_checks))
+        check("the watch has taken its first look", looked.wait(3) and SID in state._watch_checks)
         check("working (busy) → refused", policy._close_refusal({"sid": SID}, {"status": "busy"}, False, {SID: {}}))
         check("registry idle but the reply isn't finished → still refused as watched",
               "watching" in (policy._close_refusal({"sid": SID}, {"status": "idle"}, False, {SID: {}}) or ""))
@@ -350,6 +361,7 @@ def test_close_is_not_refused_once_the_watched_reply_is_done():
         check("reply done → close not refused, without waiting for the watch's next poll",
               policy._close_refusal({"sid": SID}, {"status": "idle"}, False, {SID: {}}) is None)
     finally:
+        claude._reply_scan = real_scan
         with state._watch_lock:
             state._watches.pop(key, None)
 

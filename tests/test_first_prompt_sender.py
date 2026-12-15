@@ -101,7 +101,11 @@ def open_window(**kw):
     return tools.open_cli_window(PROMPT, cwd=str(TMP), name="win", wait_seconds=0, wait_reply_seconds=0, notify=False, **kw)
 
 
-def test_open_cli_window_appends_the_sender_line(launch, capsys):
+def test_open_cli_window_appends_the_sender_line(launch, monkeypatch):
+    logged = []
+    # the log record itself, not stderr: the printed line is cut at 600 characters, so with long temp paths (CI) the
+    # argv's "<prompt>" fell past the cut and the check failed
+    monkeypatch.setattr(state, "_log", lambda event, **kw: logged.append((event, kw)))
     r = open_window(sender="  planner\nbot ", ctx=_ctx("claude-ai"))
     arg = launch.launched[-1][-1]
     assert arg.startswith(PROMPT) and arg != PROMPT
@@ -110,8 +114,8 @@ def test_open_cli_window_appends_the_sender_line(launch, capsys):
     a, kw = launch.saved[-1]
     assert a[1] == PROMPT, "the saved prompt stays the bare instruction (reply matching uses it)"
     assert kw["sender"] == r["sender"]
-    log = next(ln for ln in capsys.readouterr().err.splitlines() if "open_window" in ln)
-    assert "<prompt>" in log and "Implement X" not in log, "no prompt in the log"
+    log = next(kw for e, kw in logged if e == "open_window")
+    assert log["argv"][-1] == "<prompt>" and "Implement X" not in json.dumps(log), "no prompt in the log"
 
 
 def test_open_cli_window_without_sender_or_client_still_marks_fleetdeck(launch):
