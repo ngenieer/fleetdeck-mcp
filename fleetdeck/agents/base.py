@@ -70,6 +70,7 @@ class Transcript:
     items: list[Item]
     format_warning: str | None = None
     truncated: bool = False
+    extra: dict = field(default_factory=dict)  # adapter-specific; the tool layer spreads it into the result (step 4)
 
 
 DeliveryStage = Literal["delivered", "queued", "held", "not_seen"]
@@ -84,6 +85,7 @@ class Delivery:
     confirm_ms: int | None = None
     held_for_approval: bool = False
     notes: list[str] = field(default_factory=list)
+    extra: dict = field(default_factory=dict)  # adapter-specific; the tool layer spreads it into the result (step 4)
 
 
 @dataclass(frozen=True)
@@ -95,11 +97,12 @@ class ReplyAnchor:
 
 @dataclass(frozen=True)
 class Reply:
-    status: Literal["done", "still_working", "waiting_for_user", "message_not_found"]
+    status: Literal["done", "still_working", "waiting_for_user", "waiting_for_background", "message_not_found"]
     text: str | None = None
     message_at: str | None = None
     ended_by: str | None = None
     waiting_for: str | None = None
+    extra: dict = field(default_factory=dict)  # adapter-specific; the tool layer spreads it into the result (step 4)
 
 
 @dataclass(frozen=True)
@@ -131,6 +134,7 @@ class Close:
     registry: str | None = None
     terminal: str | None = None
     resume: str | None = None
+    extra: dict = field(default_factory=dict)  # adapter-specific; the tool layer spreads it into the result (step 4)
 
 
 @dataclass(frozen=True)
@@ -157,6 +161,8 @@ class TaskStatus:
     session_id: str | None = None
     cost_usd: float | None = None
     duration_s: int | None = None
+    internal: bool = False          # a task the adapter started for its own use (e.g. a delivery helper)
+    extra: dict = field(default_factory=dict)  # adapter-specific; the tool layer spreads it into the result (step 4)
 
 
 @dataclass(frozen=True)
