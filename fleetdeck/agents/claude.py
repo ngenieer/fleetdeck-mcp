@@ -56,7 +56,10 @@ def _is_running(task_id: str, meta: dict) -> bool:
     p = _procs.get(task_id)
     if p is not None:
         return p.poll() is None
-    # after a server restart it is no longer our child, so init reaps it → checking the pid is enough
+    # after a server restart it is no longer our child, so init reaps it → check the pid, and that it is still the
+    # same process (start time recorded at launch; tasks recorded before that have none and keep the older checks)
+    if meta.get("proc_start") and _proc_start(meta["pid"]) != meta["proc_start"]:
+        return False
     try:
         os.kill(meta["pid"], 0)
     except (ProcessLookupError, KeyError):
@@ -138,12 +141,15 @@ def _start(prompt: str, cwd: str | None, permission_mode: str | None,
             start_new_session=True,  # the task keeps running if the server dies; cancel kills the whole group
         )
     _procs[task_id] = p
+    # Its start time, read before the reaper can let the pid go: after a server restart (no Popen object) the pid alone
+    # could belong to another process by then; _is_running and _cancel compare this before trusting or signalling it.
+    proc_start = _proc_start(p.pid)
     # Reap it when it exits even if nobody polls its status, so it doesn't stay a zombie of the server. The entry stays
     # in _procs (returncode set), so _is_running keeps trusting the Popen object rather than a pid that could be
     # reused; the result itself is in stdout.json, written by the task, so reaping loses nothing.
     terminals._reap_in_background(p)
     (d / "meta.json").write_text(json.dumps({
-        "pid": p.pid, "cwd": cwd, "prompt": prompt,
+        "pid": p.pid, "proc_start": proc_start, "cwd": cwd, "prompt": prompt,
         "started_at": datetime.now().isoformat(timespec="seconds"),
         "started_ts": time.time(), "permission_mode": permission_mode,
         "allowed_tools": allowed_tools, "resume_session_id": resume_session_id,
@@ -167,6 +173,10 @@ def _cancel(task_id: str) -> dict:
     if not _is_running(task_id, meta):
         return _status(task_id)
     (d / "cancelled").touch()
+    if meta.get("proc_start") and _proc_start(meta["pid"]) != meta["proc_start"]:
+        # it ended between the check above and now, and the pid may already be someone else's: signal nothing
+        (d / "cancelled").unlink(missing_ok=True)
+        return _status(task_id)
     try:
         os.killpg(meta["pid"], signal.SIGTERM)
     except ProcessLookupError:
