@@ -15,11 +15,15 @@ Status:
 
 Nothing open (the last three items were done 12-15, see [§9](#9-done-12-11--12-15)).
 
-## 2. Adapter phase 2
+## 2. Adapter
 
 | Item | Status | Background |
 |---|---|---|
-| Step 2 is done (12-15, branch `feat/adapter-phase2`, see [§9](#9-done-12-11--12-15)). Left from it: the tools still call Claude functions directly except for the window list (full routing with step 4), `launch` isn't behind the interface yet (`open_cli_window` builds the argv), `PermissionLevel.read_only` has no Claude mode | todo | [docs/adapters.md §7 step 2](docs/adapters.md#7-migration-plan) |
+| Step 4, session → agent routing, without the result changes (12-16, branch `feat/adapter-phase4`, not merged). Every tool except the launch side goes through the adapter (`registry.for_session` / `registry.get`); the Claude adapter returns the common shapes with its own result in `extra`, which the tools spread into their results, so results are unchanged (snapshot byte-identical). New adapter methods and what is left: [docs/adapters.md §7 step 4](docs/adapters.md#7-migration-plan) | done (12-16, branch `feat/adapter-phase4`) | owner decisions 12-16 (selection card) |
+| Results carry an `agent` key; `run_task` / `open_cli_window` get an optional `agent=` argument (default `claude`). Changes every session result and two tool schemas (snapshot), so it waits for a second adapter (owner, 12-16) | todo — with the second adapter | [docs/adapters.md §7 step 4](docs/adapters.md#7-migration-plan) |
+| Move `launch` behind the adapter interface: `open_cli_window` / `suggest_window_setup` still build the claude argv (session id, name, Remote Control, window MCP config, first-prompt envelope) and pick the terminal themselves; `ClaudeAdapter.launch` raises `AgentUnsupported`. Separate branch (owner, 12-16) | todo | [docs/adapters.md §7 step 2](docs/adapters.md#7-migration-plan) |
+| Step 3, abstract permission levels: `run` still takes Claude's mode string; `PermissionLevel.read_only` has no Claude mode. Later (owner, 12-16) | todo | [docs/adapters.md §7 step 3](docs/adapters.md#7-migration-plan) |
+| Tests: a test file that imports a server module inside a test function gets another file's fresh copy, so its patches miss (12-16: that let `send_to_session` show the real desktop dialog on full runs). `tests/conftest.py` now refuses real screen programs (zenity, notify-send, terminals, gdbus, tmux) in every non-live test | done (12-16, branch `feat/adapter-phase4`) | observed 12-16 |
 
 The later steps (abstract permission levels, session → agent routing, conformance suite, entry points) are listed in
 [docs/adapters.md §7](docs/adapters.md#7-migration-plan).
