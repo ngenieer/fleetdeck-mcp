@@ -510,7 +510,8 @@ def _native_choose(opts: list[dict], suggested: dict | None, message: str) -> tu
                 (o.get("window_name") or "(no name)").strip(), o.get("host") or "?",
                 (o.get("window_cwd") or "?").replace(home, "~"),
                 o.get("recent_display") or "",
-                {"busy": "working", "waiting": "awaiting confirmation"}.get(o.get("window_status") or "", "idle"),
+                {"busy": "working", "waiting": "awaiting confirmation",
+                 "shell": "background work"}.get(o.get("window_status") or "", "idle"),
                 str(i)]  # hidden column: the item's index
     t0 = time.monotonic()
     try:
@@ -571,6 +572,9 @@ def _close_refusal(opt: dict, entry: dict | None, force: bool, opened: dict) -> 
         return "The window is working. Wait until it is idle (deck_status / get_reply), or pass force=true to interrupt it."
     if status == "waiting":
         return f"The window is waiting for the user ({waiting_for or 'input'}). Pass force=true to close it anyway."
+    if status == "shell":
+        return ("Background work the window started is still running (closing would end it), and the window answers "
+                "again when it finishes. Wait for that (deck_status / get_reply), or pass force=true.")
     if status != "idle":
         return f"The window's state is {status!r}, not idle. Pass force=true to close it anyway."
     if state._window_watch_pending(sid):  # a watch whose reply is already done doesn't block (12-15)

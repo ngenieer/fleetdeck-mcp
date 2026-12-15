@@ -267,6 +267,8 @@ def _transcript_check(recs: list[dict], bad_lines: int = 0) -> dict:
         issues.append(f"records with an unfamiliar message.content shape {bad_struct}/{len(conv)}")
     if conv and bad_ts / len(conv) > 0.2:
         issues.append(f"records with an unreadable timestamp {bad_ts}/{len(conv)}")
+    issues += [f"background work: {i} (waiting_for_background is off)"
+               for i in _background_format_issues([r for r in recs if isinstance(r, dict)])]
     if conv and bad_struct / len(conv) > 0.8:
         return {"status": "broken", "issues": issues, "checked": len(recs)}
     return {"status": "degraded" if issues else "ok", "issues": issues, "checked": len(recs)}
@@ -916,6 +918,76 @@ def _ts(r: dict) -> float | None:
         return None
 
 
+# ── Background work a window started (Bash run_in_background, or a command moved to the background on timeout) ──────
+# PRIVATE-FORMAT DEPENDENCY, observed on Claude Code 2.1.347 (12-16):
+#  - started: the tool_result's user record carries toolUseResult.backgroundTaskId (and backgroundOutputPath);
+#  - ended: a completion notice whose text holds <task-id>…</task-id> and <status>…</status>, either as a user record
+#    with origin.kind "task-notification" (it opens a new turn when the window was idle) or, when the window was busy,
+#    as an attachment of type "queued_command" with commandMode "task-notification";
+#  - a TaskStop tool call (input task_id) ends a task without any notice.
+# While such work runs after the turn ended, the registry's status is "shell" (not idle). When the format no longer
+# matches (_background_format_issues), the feature is off and replies behave as before; self_check reports it.
+BACKGROUND_WAIT_MAX_S = 3600  # a completion watch stays up to this long for a window waiting on background work
+_TASK_ID_RE = re.compile(r"<task-id>\s*([^<\s]+)\s*</task-id>")
+
+
+def _content_text(c) -> str | None:
+    if isinstance(c, str):
+        return c
+    if isinstance(c, list):
+        return "\n".join(b.get("text", "") for b in c if isinstance(b, dict) and b.get("type") == "text")
+    return None
+
+
+def _bg_started(rec: dict) -> str | None:
+    tur = rec.get("toolUseResult")
+    if rec.get("type") == "user" and isinstance(tur, dict):
+        tid = tur.get("backgroundTaskId")
+        if isinstance(tid, str) and tid.strip():
+            return tid.strip()
+    return None
+
+
+def _notification_text(rec: dict) -> str | None:
+    """The text of a background-task completion notice, in either of its two shapes, else None."""
+    if rec.get("type") == "user" and not rec.get("isSidechain"):
+        if (rec.get("origin") or {}).get("kind") == "task-notification":
+            return _content_text((rec.get("message") or {}).get("content")) or ""
+    a = rec.get("attachment") if rec.get("type") == "attachment" else None
+    if isinstance(a, dict) and a.get("type") == "queued_command" and a.get("commandMode") == "task-notification":
+        return _content_text(a.get("prompt")) or ""
+    return None
+
+
+def _bg_ended(rec: dict) -> list[str]:
+    """Background task ids this record ends: a completion notice, or a TaskStop call."""
+    if (t := _notification_text(rec)) is not None:
+        return _TASK_ID_RE.findall(t)
+    out = []
+    if rec.get("type") == "assistant" and not rec.get("isSidechain"):
+        for b in (rec.get("message") or {}).get("content") or []:
+            if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") == "TaskStop":
+                inp = b.get("input") or {}
+                tid = inp.get("task_id") or inp.get("shell_id")
+                if isinstance(tid, str) and tid.strip():
+                    out.append(tid.strip())
+    return out
+
+
+def _background_format_issues(recs: list[dict]) -> list[str]:
+    """Signs that the background-work records changed shape (then the feature is off). Empty when nothing looks off
+    or there is no background work at all."""
+    issues = []
+    for r in recs:
+        tur = r.get("toolUseResult") if isinstance(r, dict) else None
+        if isinstance(tur, dict) and "backgroundOutputPath" in tur and not _bg_started(r):
+            issues.append("a background command result without toolUseResult.backgroundTaskId")
+        t = _notification_text(r) if isinstance(r, dict) else None
+        if t is not None and not _TASK_ID_RE.search(t):
+            issues.append("a task-notification record without <task-id>")
+    return sorted(set(issues))
+
+
 def _reply_scan(f: Path, body: str | None = None, since_ts: float = 0.0, typed: str | None = None) -> dict:
     """Collect what the receiving window wrote after the last peer message (with the same body) in its transcript.
     With typed, anchor on a human-typed input starting with that text instead of a peer message
@@ -948,12 +1020,25 @@ def _reply_scan(f: Path, body: str | None = None, since_ts: float = 0.0, typed: 
     peer = recs[idx]
     anchor_text = (_user_text(peer) if typed is not None else str((_peer_origin(peer) or {}).get("body") or ""))
     texts, done, ended_by, rest = [], False, None, len(recs)
+    # Background work started while answering: a turn that ends with some of it still running isn't the end — the
+    # window answers again when that work finishes (its notice opens a new turn), so the reply goes on there.
+    bg_on, pending, bg_idle, bg_since = not _background_format_issues(recs[idx:]), set(), False, None
     for j in range(idx + 1, len(recs)):
         r = recs[j]
         if r.get("isSidechain"):
             continue
         t = r.get("type")
+        if bg_on:
+            if (tid := _bg_started(r)):
+                pending.add(tid)
+            if (ended := _bg_ended(r)):
+                pending.difference_update(ended)
+            if bg_idle and (t == "assistant" or _notification_text(r) is not None):
+                bg_idle = False  # the window is working again
         if t == "system" and r.get("subtype") == "turn_duration":
+            if pending:
+                bg_idle, bg_since = True, _ts(r)
+                continue
             done, ended_by, rest = True, "turn_end", j + 1
             break
         if (kind := _interrupt_kind(r)):  # refused prompt / Esc: the turn ends with no turn_duration record
@@ -974,10 +1059,12 @@ def _reply_scan(f: Path, body: str | None = None, since_ts: float = 0.0, typed: 
     else:
         who = (_split_first_prompt(anchor_text) or (None, None))[1]
     newer = _newer_turns(recs[rest:]) if done else None
+    background = ({"tasks": len(pending), "since": bg_since} if not done and bg_idle else None)
     return {"found": True, "message_at": _local_ts(peer.get("timestamp", "")),
             "message": (anchor_text or "")[:300],
             "reply": "\n\n".join(texts), "done": done, "ended_by": ended_by,
-            **({"sender": who} if who else {}), **({"newer": newer} if newer else {})}
+            **({"sender": who} if who else {}), **({"newer": newer} if newer else {}),
+            **({"background": background} if background else {})}
 
 
 NEWER_REPLY_MAX = 300
@@ -1050,6 +1137,8 @@ def _wait_reply(sid: str, body: str | None, since_ts: float, wait_seconds: int, 
         return {"reply_status": "message_not_found"}
     if r["done"]:
         st = "done"
+    elif r.get("background"):
+        st = "waiting_for_background"
     elif status == "waiting":
         st = "waiting_for_user"
     else:
@@ -1072,6 +1161,11 @@ def _wait_reply(sid: str, body: str | None, since_ts: float, wait_seconds: int, 
         out["reply_note"] = (f"That window is stopped, waiting for the user's confirmation ({waiting_for or 'confirmation'}). "
                              "Tell the user to go to that window and approve or deny it. Until then, repeating get_reply makes no progress. "
                              "Don't send the approval from another session — a person confirms it in that window.")
+    elif st == "waiting_for_background":
+        out["background_tasks"] = r["background"]["tasks"]
+        out["reply_note"] = ("That window ended its turn while background work it started is still running "
+                             f"({r['background']['tasks']} task(s)); it answers again by itself when that finishes. "
+                             "reply has what it wrote so far. Fetch the rest later with get_reply(cli_session_id=...).")
     elif st == "still_working":
         out["reply_note"] = ("That window is still working. Fetch the finished answer later with get_reply(cli_session_id=...) "
                              "(what it has written so far is in reply).")
