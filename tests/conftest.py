@@ -51,3 +51,60 @@ def _no_network(monkeypatch, request):
         if core is not None and hasattr(core, "_channels"):
             core._channels.telegram.reset_webhook_state()
             break
+
+
+# Programs that put something on the user's screen (a dialog, a notification, a terminal window) or reach into the
+# desktop session (gdbus can open Ptyxis tabs). No test may start one for real: a test that does fails, and the
+# program is not started. Tests that need them replace them (monkeypatch on the module's subprocess or a fake runner);
+# only live tests (-m live, FLEETDECK_LIVE_TESTS=1) are exempt. Observed 12-16: a test whose CONFIRM_MODE patch hit
+# another copy of the modules showed the real zenity "send a message" dialog on every full run.
+SCREEN_PROGRAMS = frozenset({
+    "zenity", "kdialog", "yad", "xmessage", "notify-send", "gdbus",
+    "ptyxis", "gnome-terminal", "konsole", "kitty", "wezterm", "alacritty", "foot", "xterm", "tmux",
+})
+
+
+_FAKE_HOMES = (os.path.realpath(__import__("tempfile").gettempdir()), os.path.dirname(os.path.realpath(__file__)))
+
+
+def _screen_program(args, env: dict | None = None) -> str | None:
+    """The screen program `args` would start for real, or None. A stand-in with the same name in a temporary folder or
+    under tests/ (e.g. the snapshot test's fake xterm) is not a real one."""
+    import shutil
+    argv = [args] if isinstance(args, (str, bytes, os.PathLike)) else list(args or [])
+    if not argv:
+        return None
+    first = os.fsdecode(argv[0])
+    if isinstance(args, str):
+        first = first.split()[0] if first.split() else ""
+    name = os.path.basename(first)
+    if name not in SCREEN_PROGRAMS:
+        return None
+    path = first if os.sep in first else shutil.which(first, path=(env or os.environ).get("PATH"))
+    real = os.path.realpath(path) if path else None
+    if real and real.startswith(tuple(h + os.sep for h in _FAKE_HOMES)):
+        return None
+    return name
+
+
+@pytest.fixture(autouse=True)
+def _no_screen_programs(monkeypatch, request):
+    if request.node.get_closest_marker("live"):
+        yield
+        return
+    import subprocess
+    started: list[str] = []
+    real = subprocess.Popen
+
+    class GuardedPopen(real):
+        def __init__(self, args, *a, **kw):
+            name = _screen_program(args, kw.get("env"))
+            if name:
+                started.append(name)
+                raise FileNotFoundError(f"tests may not start {name} (it would show on the user's screen)")
+            super().__init__(args, *a, **kw)
+    monkeypatch.setattr(subprocess, "Popen", GuardedPopen)
+    request.node.screen_programs_started = started  # for the guard's own test
+    yield
+    if started:
+        pytest.fail(f"this test tried to start {sorted(set(started))} for real; replace it with a fake")
