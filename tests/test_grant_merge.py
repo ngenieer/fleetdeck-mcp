@@ -297,7 +297,7 @@ def window(monkeypatch):
     shutil.copy(REPO_ROOT / "examples/settings-profiles/grant.json", PROFILES / "grant.json")
     (PROFILES / "grant.json").chmod(0o600)
     opt = {"sid": SID, "window_name": "w", "window_cwd": WORK, "label": "w — xterm · work", "stable_label": "w — xterm · work"}
-    monkeypatch.setattr(claude, "_window_options", lambda: [opt])
+    monkeypatch.setattr(tools, "_window_options", lambda: [opt])
     monkeypatch.setattr(claude, "_session_id", lambda t: t)
     monkeypatch.setattr(claude, "_registry_entry", lambda sid: {"pid": 4242, "procStart": "99", "cwd": WORK} if sid == SID else None)
     monkeypatch.setattr(state, "_opened_load", lambda: {SID: {"prompt": "p", "at": "x", "settings_profile": "grant"}})

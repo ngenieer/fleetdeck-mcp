@@ -76,7 +76,7 @@ def fake(monkeypatch):
     ENTRIES.clear()
     OPENED.clear()
     monkeypatch.setattr(claude, "_registry_entry", lambda sid: ENTRIES.get(sid))
-    monkeypatch.setattr(claude, "_window_options", opts)
+    monkeypatch.setattr(tools, "_window_options", opts)
     monkeypatch.setattr(state, "_opened_load", lambda: dict(OPENED))
     monkeypatch.setattr(policy, "_form_elicitation_supported", lambda ctx: False)
     monkeypatch.setattr(state, "CONFIRM_MODE", "client-approval")

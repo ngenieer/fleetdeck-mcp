@@ -38,7 +38,7 @@ OPEN: set[str] = set()  # session IDs the fake registry reports as open
 def stubs(monkeypatch):
     OPEN.clear()
     monkeypatch.setattr(claude, "_open_sessions_registry", lambda: {s: {"pid": 1} for s in OPEN})
-    monkeypatch.setattr(claude, "_window_options", lambda: [{"sid": s, "label": f"win {s[:8]}", "host": "Test"} for s in OPEN])
+    monkeypatch.setattr(tools, "_window_options", lambda: [{"sid": s, "label": f"win {s[:8]}", "host": "Test"} for s in OPEN])
     monkeypatch.setattr(notify, "_start_watch", lambda *a: None)
     monkeypatch.setattr(terminals, "_pick_terminal", lambda env: "ptyxis")
     monkeypatch.setattr(policy, "_native_env", lambda: {"WAYLAND_DISPLAY": "wayland-0"})

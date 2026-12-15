@@ -119,7 +119,6 @@ claude._start = fake_start
 claude._wait = lambda task_id, wait_seconds: {"status": "done", "result": "SENT"}
 window_state = {"status": "idle", "waiting_for": None}
 claude._window_state = lambda sid: (window_state["status"], window_state["waiting_for"])
-claude._window_options = lambda: [{"window_name": "test window", "sid": SID}]
 claude.SOCKET_CONFIRM_SECONDS = 0.3
 OPT = {"sid": SID, "window_name": "test window", "host": "tty", "window_cwd": "/w", "window_status": "idle"}
 MSG = "please summarize the diff" + claude.REPLY_NOTE
@@ -375,8 +374,8 @@ def test_other_tools_never_touch_the_socket():
     def trap(*a, **k):
         raise AssertionError("socket touched")
     saved = {n: getattr(claude, n) for n in ("_socket_send", "_deliver_socket", "_peer_wire_line")}
-    saved_opts = claude._window_options
-    claude._window_options = lambda: [{"window_name": "test window", "sid": SID, "label": "test window — tty",
+    saved_opts = tools._window_options
+    tools._window_options = lambda: [{"window_name": "test window", "sid": SID, "label": "test window — tty",
                                        "stable_label": "test window — tty"}]
     for n in saved:
         setattr(claude, n, trap)
@@ -393,7 +392,7 @@ def test_other_tools_never_touch_the_socket():
     finally:
         for n, f in saved.items():
             setattr(claude, n, f)
-        claude._window_options = saved_opts
+        tools._window_options = saved_opts
 
 
 def test_only_send_to_session_and_self_check_reach_the_socket():

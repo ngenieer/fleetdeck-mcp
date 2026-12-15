@@ -53,7 +53,7 @@ def test_open_window_answers(window):
 def test_socket_delivery_to_own_window(window):
     if claude._delivery_mode() == "helper":
         pytest.skip("FLEETDECK_DELIVERY=helper")
-    opt = next(o for o in claude._window_options() if o["sid"] == window["session_id"])
+    opt = next(o for o in tools._window_options() if o["sid"] == window["session_id"])
     msg = "Reply with exactly one word: PONG-2"
     t0 = time.time()
     r = claude._deliver(opt, msg, 20)
@@ -84,7 +84,7 @@ def test_close_window_opened_by_fleetdeck(monkeypatch):
         class Ctx:
             session = None
 
-        opt = next(o for o in claude._window_options() if o["sid"] == sid)
+        opt = next(o for o in tools._window_options() if o["sid"] == sid)
         out = asyncio.run(tools.close_cli_window(Ctx(), target=sid, target_label=opt["label"]))
         assert out["closed"] is True and out["method"] == "SIGTERM" and out["transcript_kept"] is True, out
         assert not claude._pid_alive(entry["pid"], str(entry["procStart"]))
