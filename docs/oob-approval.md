@@ -314,6 +314,14 @@ request's expiry; an empty answer that comes back at once is followed by a 0.5 s
 `<state>/approvals/offset` (0600). Any fleetdeck process sharing the state folder can act on any pending request
 (the action is built from the record alone). The server never calls `deleteWebhook`.
 
+**Webhook check.** getUpdates doesn't work on a bot that has a webhook (Telegram answers 409 Conflict). The phone
+channel calls `getWebhookInfo` when it is built at server start and again at most every 5 minutes after (on the next
+`self_check` or approval request), and a 409 from getUpdates counts the same. While a webhook is set the channel is
+**not used**: `self_check` shows `approval.phone.available: false`, `reason: "webhook active, unusable"` and
+`webhook: "active"` (or `"active (getUpdates 409 Conflict)"`) — never the webhook URL. fleetdeck doesn't remove the
+webhook: it may belong to another service of the owner (it did on this machine: a Healthchecks integration on another
+bot of the same account). Once the webhook is gone, the next check makes the channel usable again, without a restart.
+
 ## 11. Returning the outcome to the conversation
 
 The tool waits up to `FLEETDECK_APPROVAL_WAIT` seconds (default 45, max 55) and returns:
@@ -377,7 +385,10 @@ Unit tests (no network; fake Bot API in `tests/fakes/fake_telegram.py`):
   `channel_error`; poll failure until expiry → `channel_error`; one pending per window, three in total; the poller
   delivers an answer to a waiting call and stops; offset file 0600; API errors carry no URL or token; request shape
   (no parse mode, `allowed_updates`); config file permission checks, bad values, environment and file precedence;
-  control characters removed.
+  control characters removed; webhook: `getWebhookInfo` keeps no URL, a webhook makes the phone unusable (request →
+  `channel_error`, nothing sent), the check is cached and repeated (a webhook set or removed later is noticed), a
+  failed check keeps the last answer, getUpdates 409 reports the same state, the `self_check` section shows it
+  without URL or token.
 - `tests/test_grants.py`: `grant_action` approve → live grant (`approved_via: out-of-band`) that the hook accepts, then
   `used`; deny → nothing, then cool-down; pending → `deck_status`/`get_reply` show it, a later Approve writes the grant;
   channel failure and expiry → nothing; a remote changed before Approve → not done; `self_check` without secrets;
@@ -426,8 +437,22 @@ phone channel):**
 
 Dialog, lock-free path, deny, cool-down and approve worked. The push step showed a hook problem, fixed afterwards
 (grant-action.md §4.1 step 3a, §4.3): while a grant is live, other push forms are **denied** with the exact form to
-use instead of asked, and `cd <the granted repo> && git push <remote> <branch>` is accepted. Not yet tested: locked
-screen (step 5), force close (step 6), phone together (step 7).
+use instead of asked, and `cd <the granted repo> && git push <remote> <branch>` is accepted. Steps 5–7 were tested
+with the phone below.
+
+**Result of the phone and desktop test (2026-12-15, server `18ad312`, dedicated approval bot from the config file,
+disposable window `phone-test`, grant profile):**
+
+| Test | Result |
+|---|---|
+| 1. phone approve | match code `7UHN` the same in both places; 10:39:29 Approve on the phone → `approved` (`decided_via: telegram`); the owner saw the desktop dialog close by itself. 10:39:57 hook `allow`, grant `used`. The window ran the plain push on the first try (the first instruction told it to run the push on its own) |
+| 2. desktop deny | match code `FVD4`; Deny in the dialog → `denied_by_owner` (`decided_via: desktop`); the owner saw the phone message updated |
+| 3. locked screen | desktop `skipped (screen locked)`, only the phone asked; match code `JH3X`; Approve on the phone → `approved` (`telegram`) |
+| 4. force close | screen locked → only the phone asked; match code `U6EE`; Approve → the window closed, `grants_removed: 1`, `confirmed: "owner approved on the phone (out of band)"` |
+
+Seen during the setup (§17): the config folder `~/.config/fleetdeck` was writable by group/others, so the file was
+refused (`problem: folder writable by group or others`); the owner fixed it with `chmod 700`. A malformed token was
+refused too. Both fixes took effect without a restart (the file is read on every check).
 
 With the real bot (after §17; disposable window, local bare remote as in grant-action.md §9.3):
 
@@ -473,7 +498,9 @@ a new channel is a new file in `fleetdeck/approval_channels/` plus one line in i
 Do these steps yourself; fleetdeck never creates the file.
 
 1. **Create a new bot** (not the notification bot): in Telegram, open **@BotFather**, send `/newbot`, choose a name and
-   a username ending in `bot`. BotFather replies with the bot's **token** — keep it secret.
+   a username ending in `bot`. BotFather replies with the bot's **token** — keep it secret. Use this bot for approvals
+   only. **A bot that has a webhook is not a dedicated approval bot**: another service receives its updates, and
+   fleetdeck refuses it (`reason: "webhook active, unusable"`, §10) rather than remove the webhook.
 2. **Keep the bot out of groups**: in BotFather, `/mybots` → your bot → *Bot Settings* → *Allow Groups?* → **Turn
    groups off**.
 3. **Start a chat with it**: open your new bot in Telegram and press **Start** (or send any message). A bot can only
@@ -482,7 +509,9 @@ Do these steps yourself; fleetdeck never creates the file.
    `https://api.telegram.org/bot<TOKEN>/getUpdates` in a browser (replace `<TOKEN>`; don't paste it anywhere else).
    In the answer, `"chat":{"id": 123456789, … "type":"private"}` — that number is your chat id (in a private chat it is
    also your user id). If the list is empty, send the bot another message and reload.
-5. **Write the config file** with your editor, not on the command line (so the token stays out of shell history):
+5. **Write the config file** with your editor, not on the command line (so the token stays out of shell history).
+   The folder must be **700** and the file **600**: a folder writable by group or others is refused, even if the file
+   itself is 0600 (check with `ls -ld ~/.config/fleetdeck`; fix with `chmod 700 ~/.config/fleetdeck`):
 
    ```sh
    mkdir -p ~/.config/fleetdeck && chmod 700 ~/.config/fleetdeck
@@ -499,7 +528,8 @@ Do these steps yourself; fleetdeck never creates the file.
    (`"user_id"` is optional; it defaults to `chat_id`.)
 6. **Restart the MCP client** (e.g. quit and reopen Claude Desktop) so the new server code runs, then call `self_check`:
    `approval.phone.configured` must be `true` and `approval.phone.problem` absent; `grants.effective_for_this_client`
-   must mention `phone`. Grants are on whenever a channel exists (D10) — already with the desktop dialog alone; to keep
+   must mention `phone`, and `approval.phone.webhook` must be `"none"`. A fix to the file (permissions, token) is
+   picked up on the next `self_check` without another restart. Grants are on whenever a channel exists (D10) — already with the desktop dialog alone; to keep
    them off, set `FLEETDECK_GRANT_CONFIRM=off`.
 7. **Protect the account**: turn on Telegram's two-step verification (cloud password) and a passcode lock, and hide
    message previews on the lock screen.

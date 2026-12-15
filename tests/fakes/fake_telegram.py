@@ -15,7 +15,15 @@ class FakeAPI:
         self.sent, self.edits, self.answers, self.queue = [], [], [], []
         self.fail_send = self.fail_poll = None
         self.chat = "private"
+        self.webhook = False  # True: getWebhookInfo reports a webhook
+        self.webhook_checks = 0
         self.mid, self.uid = 100, 0
+
+    def webhook_active(self):
+        self.webhook_checks += 1
+        if self.fail_send:
+            raise self.error(self.fail_send)
+        return self.webhook
 
     def chat_type(self, chat_id):
         if self.fail_send:

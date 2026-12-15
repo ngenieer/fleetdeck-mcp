@@ -33,3 +33,21 @@ def _module_env(request):
         _set_env(env)
     yield
     _set_env(_BASE)
+
+
+@pytest.fixture(autouse=True)
+def _no_network(monkeypatch, request):
+    """No test reaches the real Telegram Bot API (e.g. the webhook check of a channel built from a patched config):
+    the default opener fails, the way an offline machine would. Tests that need answers pass their own opener."""
+    import urllib.request
+
+    def refuse(*a, **k):
+        raise OSError("network disabled in tests")
+    monkeypatch.setattr(urllib.request, "urlopen", refuse)
+    # a bot's webhook state is kept per process: start each test without it, in this file's own copy of the modules
+    for v in list(vars(request.module).values()):
+        name = getattr(v, "__name__", "")
+        core = v if name == "fleetdeck.approvals" else getattr(v, "approvals", None) if name.startswith("fleetdeck") else None
+        if core is not None and hasattr(core, "_channels"):
+            core._channels.telegram.reset_webhook_state()
+            break

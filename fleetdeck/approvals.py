@@ -553,6 +553,7 @@ def reset_for_tests() -> None:
     with _lock:
         _service, _service_key = None, None
         _started_roots.clear()
+    _channels.telegram.reset_webhook_state()
 
 
 # ── the channel package (bound once, at import: each test file loads its own copy of the modules), and the names
