@@ -178,11 +178,11 @@ def list_cli_sessions(
     Pass the session_id as cli_session_id to read_cli_session or cli_session_tools, or continue it with run_task(resume_session_id=...).
     Avoid continuing a session with open=true, though: its transcript would mix with the open window's.
     """
-    if not state.PROJECTS_DIR.exists():
+    if not claude.PROJECTS_DIR.exists():
         return []
     opened = claude._open_sessions()
     labels = {o["sid"]: o["label"] for o in claude._window_options() if o["sid"]}
-    files = [f for f in state.PROJECTS_DIR.glob("*/*.jsonl") if claude._UUID.match(f.stem)]
+    files = [f for f in claude.PROJECTS_DIR.glob("*/*.jsonl") if claude._UUID.match(f.stem)]
     if open_only:
         files = [f for f in files if f.stem in opened]
     files.sort(key=lambda p: (p.stem in opened, p.stat().st_mtime), reverse=True)
@@ -1260,7 +1260,7 @@ def deck_status(cwd_contains: str | None = None, include_recent_closed: int = 0)
     rows += _startup_rows(reg, now)  # opened by fleetdeck, not registered: maybe stopped on a startup question
     n_closed = max(0, min(int(include_recent_closed or 0), 20))
     if n_closed:
-        cands = sorted(state.PROJECTS_DIR.glob("*/*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
+        cands = sorted(claude.PROJECTS_DIR.glob("*/*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
         for f in cands:
             if len([r for r in rows if r["state"] == "closed"]) >= n_closed:
                 break
@@ -1694,8 +1694,8 @@ def self_check(ctx: Context | None = None) -> dict:
     out["claude_binary"] = os.path.isfile(cbin) and os.access(cbin, os.X_OK)
     out["claude_binary_path"] = {"path": cbin, "from": csrc}
     out["registry"] = claude._registry_health()
-    files = sorted((f for f in state.PROJECTS_DIR.glob("*/*.jsonl") if claude._UUID.match(f.stem)),
-                   key=lambda p: p.stat().st_mtime, reverse=True)[:3] if state.PROJECTS_DIR.exists() else []
+    files = sorted((f for f in claude.PROJECTS_DIR.glob("*/*.jsonl") if claude._UUID.match(f.stem)),
+                   key=lambda p: p.stat().st_mtime, reverse=True)[:3] if claude.PROJECTS_DIR.exists() else []
     tchecks = []
     for f in files:
         recs, bad = claude._read_tail_counted(f, 1024 * 1024)
@@ -1704,7 +1704,7 @@ def self_check(ctx: Context | None = None) -> dict:
     worst = "broken" if any(c["status"] == "broken" for c in tchecks) else \
         "degraded" if any(c["status"] == "degraded" for c in tchecks) else "ok" if tchecks else "broken"
     out["transcripts"] = {"status": worst, "sampled": tchecks}
-    out["desktop_sessions_dir"] = state.DESKTOP_SESSIONS_DIR.exists()
+    out["desktop_sessions_dir"] = claude.DESKTOP_SESSIONS_DIR.exists()
     out["default_cwd"] = state._default_cwd_info()
     out["server_code"] = state._code_freshness()
     out["client"] = _client_report(ctx)

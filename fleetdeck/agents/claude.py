@@ -19,6 +19,12 @@ from pathlib import Path
 
 from .. import policy, state, terminals
 
+# Where Claude Code keeps its transcripts, Desktop session records and open-window registry. Claude-only settings, so
+# they live in this adapter (docs/adapters.md §3); importing `state` above has already copied the legacy env names.
+PROJECTS_DIR = Path(os.environ.get("FLEETDECK_PROJECTS_DIR", Path.home() / ".claude/projects"))
+DESKTOP_SESSIONS_DIR = Path.home() / ".config/Claude/claude-code-sessions"
+CLI_REGISTRY_DIR = Path(os.environ.get("FLEETDECK_REGISTRY_DIR", Path.home() / ".claude/sessions"))  # one <pid>.json per running interactive Claude Code
+
 _procs: dict[str, subprocess.Popen] = {}
 
 
@@ -305,16 +311,16 @@ def _resolve_session(raw: str) -> Path:
     sid = (raw or "").strip().strip("\"'`").strip().lower()
     if sid.startswith("local_"):
         mapped = None
-        for j in state.DESKTOP_SESSIONS_DIR.glob(f"*/*/{sid}.json"):
+        for j in DESKTOP_SESSIONS_DIR.glob(f"*/*/{sid}.json"):
             try:
                 mapped = json.loads(j.read_text()).get("cliSessionId")
             except (OSError, json.JSONDecodeError):
                 pass
         sid = (mapped or sid[len("local_"):]).lower()
     if _UUID.match(sid):
-        hits = list(state.PROJECTS_DIR.glob(f"*/{sid}.jsonl"))
+        hits = list(PROJECTS_DIR.glob(f"*/{sid}.jsonl"))
     elif re.fullmatch(r"[0-9a-f-]{8,35}", sid):
-        hits = [p for p in state.PROJECTS_DIR.glob(f"*/{sid}*.jsonl") if _UUID.match(p.stem)]
+        hits = [p for p in PROJECTS_DIR.glob(f"*/{sid}*.jsonl") if _UUID.match(p.stem)]
         if len(hits) > 1:
             raise ValueError(f"{len(hits)} sessions match the prefix '{sid}'. Give a longer one.")
     else:
@@ -484,7 +490,7 @@ _REQUIRED_REG = ("pid", "sessionId", "procStart")
 def _registry_health() -> dict:
     """Check the format of the window registry files (~/.claude/sessions/<pid>.json).
     broken = interactive claude is running but there is no usable registration → use the ListAgents fallback."""
-    files = list(state.CLI_REGISTRY_DIR.glob("*.json")) if state.CLI_REGISTRY_DIR.exists() else []
+    files = list(CLI_REGISTRY_DIR.glob("*.json")) if CLI_REGISTRY_DIR.exists() else []
     valid = missing = 0
     missing_fields: set[str] = set()
     for j in files:
@@ -536,7 +542,7 @@ def _open_via_listagents() -> tuple[dict[str, dict], list[dict]]:
             peers = []
     # recent session title → session_id (only when the title is unique)
     by_title: dict[str, list[str]] = {}
-    files = sorted((f for f in state.PROJECTS_DIR.glob("*/*.jsonl") if _UUID.match(f.stem)),
+    files = sorted((f for f in PROJECTS_DIR.glob("*/*.jsonl") if _UUID.match(f.stem)),
                    key=lambda p: p.stat().st_mtime, reverse=True)[:200]
     for f in files:
         t = next((r.get("aiTitle") for r in reversed(_read_tail(f, 64 * 1024))
@@ -574,7 +580,7 @@ def _open_sessions_registry() -> dict[str, dict]:
     """Claude Code windows open right now: sessionId → window info.
     Skips a registration whose process died or whose pid was reused, even if the file is still there."""
     out: dict[str, dict] = {}
-    for j in state.CLI_REGISTRY_DIR.glob("*.json"):
+    for j in CLI_REGISTRY_DIR.glob("*.json"):
         try:
             d = json.loads(j.read_text())
             pid = int(d["pid"])
@@ -944,7 +950,7 @@ def _peer_wire_line(body: str, msg_id: str) -> bytes:
 
 def _registry_entry(sid: str) -> dict | None:
     """Raw registry entry of an open window, with the same pid/procStart check as _open_sessions_registry."""
-    for j in state.CLI_REGISTRY_DIR.glob("*.json"):
+    for j in CLI_REGISTRY_DIR.glob("*.json"):
         try:
             d = json.loads(j.read_text())
             pid = int(d["pid"])
@@ -1339,7 +1345,7 @@ def _close_window(opt: dict, force: bool) -> dict:
     except (ValueError, OSError):
         f, size_before = None, None
     had_rc = bool(entry.get("bridgeSessionId"))
-    reg_file = state.CLI_REGISTRY_DIR / f"{pid}.json"
+    reg_file = CLI_REGISTRY_DIR / f"{pid}.json"
     os.kill(pid, signal.SIGTERM)
     state._log("close_window", sid=sid, pid=pid, signal="SIGTERM")
     took = _wait_gone(pid, proc_start, CLOSE_TIMEOUT)
@@ -1446,7 +1452,7 @@ def _recent_cwds(limit_files: int = 60) -> dict[str, dict]:
     """Working folders used by recent sessions → {last used time, name of the most recent session in that folder}."""
     out: dict[str, dict] = {}
     try:
-        files = sorted(state.PROJECTS_DIR.glob("*/*.jsonl"), key=lambda f: f.stat().st_mtime, reverse=True)[:limit_files]
+        files = sorted(PROJECTS_DIR.glob("*/*.jsonl"), key=lambda f: f.stat().st_mtime, reverse=True)[:limit_files]
     except OSError:
         return out
     for f in files:
@@ -1563,7 +1569,7 @@ def _startup_prompt_view(sid: str, op: dict | None, now: float | None = None) ->
     claude process is known to have ended."""
     if not op or sid in _open_sessions_registry():
         return None
-    if list(state.PROJECTS_DIR.glob(f"*/{sid}.jsonl")):
+    if list(PROJECTS_DIR.glob(f"*/{sid}.jsonl")):
         return None
     try:
         age = (now or time.time()) - datetime.fromisoformat(op["at"]).timestamp()

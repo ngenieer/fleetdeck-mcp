@@ -1,6 +1,7 @@
 """Settings and process state shared by every layer (docs/adapters.md §3).
 
-Everything read from the environment at import lives here, after the legacy CLAUDE_CLI_MCP_* names are copied to
+Every agent-independent setting read from the environment at import lives here (an agent adapter's own folders
+live in that adapter, e.g. agents/claude.py), after the legacy CLAUDE_CLI_MCP_* names are copied to
 FLEETDECK_* (which must happen before any setting is read). Other modules refer to these values as `state.NAME`, never
 by copying them, so a value exists in one place only. Also: logging, the record of windows opened by fleetdeck, the
 registry of running completion-notice watches, small text helpers, and the code fingerprint for self_check."""
@@ -72,14 +73,8 @@ def _log(event: str, **kw) -> None:
 _CONFIRM_MODE_AT_START = os.environ.get("FLEETDECK_CONFIRM", "auto")
 
 
-# Where Claude Code keeps its transcripts, Desktop session records and open-window registry (read by agents/claude.py)
-PROJECTS_DIR = Path(os.environ.get("FLEETDECK_PROJECTS_DIR", Path.home() / ".claude/projects"))
-
-
-DESKTOP_SESSIONS_DIR = Path.home() / ".config/Claude/claude-code-sessions"
-
-
-CLI_REGISTRY_DIR = Path(os.environ.get("FLEETDECK_REGISTRY_DIR", Path.home() / ".claude/sessions"))  # one <pid>.json per running interactive Claude Code
+# Claude Code's own folders (PROJECTS_DIR, DESKTOP_SESSIONS_DIR, CLI_REGISTRY_DIR) live in the Claude adapter,
+# agents/claude.py (docs/adapters.md §3); they are read there at import, after _apply_legacy_env above has run.
 
 
 # Model of the helper session that relays messages when the adapter's direct delivery path can't be used
