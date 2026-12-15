@@ -242,6 +242,46 @@ so a stray Enter doesn't approve; its own timeout is the time left until the req
 - A dialog left behind by a server that exited does nothing when pressed (its watcher is gone); it closes at its own
   timeout.
 
+## 7b. Channel interface and adding a channel
+
+Since 2026-12-15 (`refactor/approval-channels`) every channel is an object meeting
+`fleetdeck.approval_channels.base.ApprovalChannel`, and `ApprovalService` knows only the list of channels — no Bot
+API, no zenity. Behavior didn't change (all earlier tests pass unchanged).
+
+| Member | What it does |
+|---|---|
+| `name`, `via`, `where`, `label`, `title`, `asked_where`, `ask_priority` | names and texts: key in the record's `channels`/`reached` and self_check (`"phone"`), `decided_via` (`"telegram"`), "approved **on the phone**", summaries, "neither **the approval bot** nor …", "asked **on their phone**", order of asking (lower first: the dialog before the network message) |
+| `from_settings(env, given, tuning)` (classmethod) | build from its own settings (file, environment) or from `given[name]` (tests, explicit callers) → (channel or None, report without secrets) |
+| `describe(env, channel, report)` (classmethod) | its self_check section, also when not set up |
+| `status()` | `{"available", "reason", …runtime}`; no network call |
+| `attach(hub)` | receives the service (`decide`, `expire_due`, `channel_lost`, `pending`, `stopped`, `clock`, `root`) |
+| `ask(rec, nonce)` | show the request — same match code and text everywhere (`approvals.render`) — and start receiving the answer → `(reached, "sent"/"shown"/"failed (…)"/…)` |
+| answers | the channel's own poller or watcher calls **only** `hub.decide(request_id, "approve"/"deny", via)`; it never changes a request itself |
+| `withdraw(rid)` | take the question away before the approved action runs (the dialog closes) |
+| `finish(rec)` | after any decision or expiry, on every channel: show the outcome (phone message edited) or close what is open; idempotent |
+| `failing_since(t)` | answers can't arrive since t → an expiry counts as `channel_error` |
+| `stop()` | end threads, close what is open |
+
+The service: `create` asks every channel by `ask_priority` and records `channels` (what each did, `off` for
+registered channels not set up) and `reached`; no channel reached → expired `channel_error` naming each channel.
+`decide` is the only state change (one-way under the lock, so of racing answers exactly one counts), then `finish`
+on every channel. A channel that can no longer answer calls `hub.channel_lost`: the request expires only if no other
+channel reached it.
+
+**Adding a channel** (e.g. Slack):
+
+1. Write `fleetdeck/approval_channels/slack.py` with a class meeting the contract (settings in its own file or
+   environment variables; secrets never in reports, logs or errors — raise `ChannelError("http 401")`-style kinds).
+2. Add the class to `REGISTRY` in `fleetdeck/approval_channels/__init__.py`.
+3. Add a driver for it to `DRIVERS` in `tests/test_approval_channels.py` (build it with a fake API, answer as the
+   owner, check it was tidied up); the shared contract tests then run over it. The test file refuses a registered
+   channel without a driver.
+
+Nothing else changes: `ApprovalService`, the tools (`grant_action`, `close_cli_window(force)`, `deck_status`,
+`get_reply`) and `self_check.approval` read the channels from the registry. `tests/test_approval_channels.py` also
+registers a third, test-only channel (`tests/fakes/fake_channel.py`, "pager") and checks that it is asked, decides,
+is reported and races correctly with the other two — without any change to the service.
+
 ## 8. Fallback when there is no answer or no channel
 
 Out-of-band failing **never falls back to a client-side check**:
@@ -315,9 +355,13 @@ window is not told about a Deny (D8).
 
 ## 14. Implementation (first version)
 
-- `fleetdeck/approvals.py` (standard library only): configuration loading and file checks, `TelegramAPI`,
-  `DesktopChannel` (availability, lock state, dialog), the request store, limits, message rendering, `ApprovalService`
-  (create on both channels, `decide` — the one decision path —, wait, poller, dialog watcher, orphan expiry).
+- `fleetdeck/approvals.py` (standard library only): the channel-independent core — the request store, limits,
+  message text (`render`, `final_text`), `ApprovalService` (create on every channel, `decide` — the one decision
+  path —, wait, expiry, orphan expiry) and the process-wide `service()`.
+- `fleetdeck/approval_channels/` (§7b): `base.py` (the `ApprovalChannel` contract, `ChannelError`), `telegram.py`
+  (configuration loading and file checks, `TelegramAPI`, `TelegramChannel` with the poller), `desktop.py`
+  (`ZenityDialog`: availability, lock state, dialog; `DesktopChannel` with the dialog watcher), and `__init__.py`
+  with `REGISTRY` — the one place channels are registered.
 - `fleetdeck/tools.py`: `_grant_mode` (D4), `_grant_out_of_band`, `_close_force_out_of_band`, the approve handlers
   `_approve_grant` / `_approve_close` (re-check, then act), `_approval_view` for `deck_status` / `get_reply`,
   `self_check.approval`; startup expires orphaned pending requests.
@@ -421,11 +465,8 @@ either way), and two fleetdeck servers polling the same bot (expected: 409 for o
 | KakaoTalk | on hold | needs a business channel and an inbound server |
 | Email, Signal | on hold | no buttons |
 
-Adding a channel: **partly ready.** The request store, the limits and the single decision path
-(`ApprovalService.decide` in `fleetdeck/approvals.py`) don't depend on the channel, and the desktop channel already
-plugs in as an object (`DesktopChannel`: status / show / close). The phone side is still Telegram-specific inside
-`ApprovalService` (`_send_phone`, the poller, `handle_update`); a Slack or Discord channel first needs that extracted
-into the same kind of object (send, receive answers → `decide`, tidy up).
+Adding a channel: **ready** (2026-12-15). Telegram and the desktop dialog are channel objects behind one contract;
+a new channel is a new file in `fleetdeck/approval_channels/` plus one line in its `REGISTRY` — see §7b.
 
 ## 17. Setting up the approval bot
 

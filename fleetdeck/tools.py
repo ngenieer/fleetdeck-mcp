@@ -17,7 +17,7 @@ import anyio
 from mcp.server.fastmcp import Context, FastMCP
 from pydantic import Field, create_model
 
-from . import approvals, grants, policy, state, terminals
+from . import approval_channels, approvals, grants, policy, state, terminals
 from . import notify as notifications
 from .agents import claude
 
@@ -592,8 +592,7 @@ async def close_cli_window(ctx: Context, target: str | None = None, target_label
         return {"closed": False, "session_id": opt["sid"], "outcome": "force_refused",
                 "reason": ("force=true needs the owner's answer outside this conversation — the approval bot on their "
                            "phone or the desktop dialog — and neither is available here "
-                           f"(phone: {report.get('problem') or 'not configured'}; desktop: "
-                           f"{_DESKTOP.status()['reason'] or 'unavailable'}). The client's own approval can be skipped "
+                           f"({_channels_unavailable(report)}). The client's own approval can be skipped "
                            "unnoticed (auto mode)."),
                 "next_step": ("Close it without force once the window is idle, or ask the owner to close it themselves "
                               "(/exit or close the tab). Setting up the approval bot (docs/oob-approval.md) enables force.")}
@@ -781,12 +780,23 @@ async def grant_action(ctx: Context, target: str, target_label: str, remote: str
 
 # The desktop dialog channel: the server shows it on this computer's screen (environment filled in from the user
 # session, as for the window-choice dialog), so the model can't press it.
-_DESKTOP = approvals.DesktopChannel(lambda: policy._native_env())
+_DESKTOP = approval_channels.DesktopChannel(lambda: policy._native_env())
 
 
 def _approval_channels() -> dict:
-    """Which out-of-band channels exist right now: {"phone": bool, "desktop": bool}."""
-    return {"phone": approvals.load_config()[0] is not None, "desktop": bool(_DESKTOP.status()["available"])}
+    """Which out-of-band channels are available right now: {name: bool} for every registered channel."""
+    chans, _ = approval_channels.build(given={"desktop": _DESKTOP})
+    ready = {c.name for c in chans if c.status()["available"]}
+    return {n: n in ready for n in approval_channels.names()}
+
+
+def _channels_unavailable(report: dict) -> str:
+    """'phone: not configured; desktop: turned off (…)' from a service() report."""
+    parts = []
+    for name, rep in (report.get("channels") or {}).items():
+        why = rep.get("problem") or rep.get("reason") or ("not configured" if not rep.get("configured") else "unavailable")
+        parts.append(f"{name}: {why}")
+    return "; ".join(parts) or "no channel registered"
 
 
 def _grant_mode() -> str:
@@ -850,7 +860,7 @@ def _approve_close(rec: dict) -> dict:
 def _approval_brief(rec: dict) -> dict:
     out = {"request_id": rec["request_id"], "kind": rec["kind"], "status": rec["status"], "match_code": rec["match_code"]}
     if rec.get("channels"):
-        out["asked_on"] = rec["channels"]  # phone: sent/off/failed (…); desktop: shown/off/skipped (screen locked)/…
+        out["asked_on"] = rec["channels"]  # per channel: sent / shown / off / failed (…) / skipped (screen locked) / …
     if rec["status"] == approvals.PENDING:
         out["expires_at"] = _fmt_time(float(rec["expires_at"]))
         out["expires_in_s"] = max(0, int(float(rec["expires_at"]) - time.time()))
@@ -863,10 +873,8 @@ def _approval_brief(rec: dict) -> dict:
 
 
 def _pending_owner(rec: dict, what: str) -> dict:
-    ch = rec.get("channels") or {}
-    where = " and ".join(w for w, ok in (("on their phone", ch.get("phone") == "sent"),
-                                         ("in a dialog on this computer's screen", ch.get("desktop") == "shown")) if ok) \
-        or "out of band"
+    reached = set(rec.get("reached") or [])
+    where = " and ".join(c.asked_where for c in approval_channels.REGISTRY if c.name in reached) or "out of band"
     return {"outcome": "pending_owner", "approval": _approval_brief(rec),
             "next_step": (f"The owner was asked {where} to approve {what} (match code {rec['match_code']}, open until "
                           f"{_fmt_time(float(rec['expires_at']))}). Don't call again and don't tell the window it was approved; "
@@ -915,9 +923,8 @@ async def _grant_out_of_band(opt, entry, repo, remote, branch, url, name, repo_d
     sid = opt["sid"]
     if svc is None:
         return {"granted": False, "outcome": "approval_unavailable", "session_id": sid,
-                "reason": ("Out-of-band approval isn't available: no approval bot "
-                           f"({report.get('problem') or 'not configured'}) and no desktop dialog "
-                           f"({_DESKTOP.status()['reason'] or 'unavailable'}). No grant written."),
+                "reason": ("Out-of-band approval isn't available: no channel can ask the owner "
+                           f"({_channels_unavailable(report)}). No grant written."),
                 "next_step": GRANT_OFF_NEXT}
     window = {"session_id": sid, "pid": entry.get("pid"), "proc_start": entry.get("procStart"), "name": name}
     params = {"repo": os.path.realpath(repo), "remote": remote, "remote_url_sha256": grants.url_digest(url),
@@ -960,7 +967,7 @@ async def _close_force_out_of_band(svc, opt, entry, name) -> dict:
         return {"closed": False, "session_id": sid, **_pending_owner(rec, f"force-closing '{name}'")}
     res = rec.get("result") or {}
     if rec["status"] == approvals.USED and res.get("close"):
-        where = "on the desktop dialog" if rec.get("decided_via") == "desktop" else "on their phone"
+        where = approval_channels.where(rec.get("decided_via")) or "out of band"
         return {**res["close"], "confirmed": f"owner approved {where} (out of band)", "approval": _approval_brief(rec)}
     return {"closed": False, "session_id": sid, **_not_approved(rec),
             "next_step": "Not closed. Don't retry with force; ask the owner, or close it without force once it is idle."}
@@ -1419,35 +1426,21 @@ def _grants_report(client: dict) -> dict:
 def _oob_effective() -> str:
     ch = _approval_channels()
     if not any(ch.values()):
-        return "off (out-of-band, but neither the approval bot nor the desktop dialog is available — see self_check.approval)"
-    return "out-of-band (" + " and ".join(n for n, k in (("phone", "phone"), ("desktop dialog", "desktop")) if ch[k]) + ")"
+        return ("off (out-of-band, but neither " + " nor ".join(c.title for c in approval_channels.REGISTRY) +
+                " is available — see self_check.approval)")
+    return "out-of-band (" + " and ".join(c.label for c in approval_channels.REGISTRY if ch.get(c.name)) + ")"
 
 
 def _approval_report() -> dict:
-    """The out-of-band approval channels (docs/oob-approval.md): phone (configured or not, and why; poller) and desktop
-    dialog (available or not, lock detection). Never a token, chat id or the value of an environment variable."""
+    """The out-of-band approval channels (docs/oob-approval.md): one section per registered channel, written by the
+    channel itself (configured/available and why, runtime state). Never a token, chat id or a variable's value."""
     try:
-        svc, rep = _approval_service()
-        desk = _DESKTOP.status()
-        locked = _DESKTOP.locked() if desk["available"] else None
+        svc, _ = _approval_service()
+        sections = approval_channels.describe(given={"desktop": _DESKTOP}, svc=svc)
     except Exception as e:  # noqa: BLE001 — informational only
         return {"problem": f"check failed ({type(e).__name__})"}
-    path = str(approvals.default_config_path()).replace(str(Path.home()), "~", 1)
-    phone = {"configured": rep["configured"], "source": rep["source"], "config_file": path,
-             **({"problem": rep["problem"]} if rep.get("problem") else {}),
-             "env_vars": {state.ENV_PREFIX + k: ("set" if os.environ.get(state.ENV_PREFIX + k) else "not set")
-                          for k in state._APPROVAL_SECRET_ENV}}
-    if svc is not None and svc.phone:
-        st = svc.status()
-        phone.update({k: st[k] for k in ("poller", "last_poll_ok", "last_error", "last_error_at")})
-    session = {k: ("server environment" if os.environ.get(k) else "filled in from the user session")
-               for k in ("WAYLAND_DISPLAY", "DISPLAY", "DBUS_SESSION_BUS_ADDRESS") if policy._native_env().get(k)}
-    desktop = {"available": desk["available"], **({"reason": desk["reason"]} if desk["reason"] else {})}
-    if os.environ.get(approvals.ENV_DESKTOP, "").lower() != "off":
-        desktop.update({"program": approvals.DesktopChannel.PROGRAM, "lock_detection": desk["lock_detection"],
-                        "screen_locked_now": locked, "session_variables": session})
-    out = {"in_use": [n for n, ok in (("phone", phone["configured"]), ("desktop", desk["available"])) if ok],
-           "phone": phone, "desktop": desktop, "used_for": ["grant_action", "close_cli_window(force=true)"],
+    out = {"in_use": [c.name for c in svc.channels] if svc is not None else [], **sections,
+           "used_for": ["grant_action", "close_cli_window(force=true)"],
            "pending_timeout_s": approvals.PENDING_TTL, "tool_wait_s": state.APPROVAL_WAIT}
     if svc is not None:
         out["pending"] = svc.status()["pending"]
