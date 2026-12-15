@@ -265,13 +265,96 @@ def test_other_window_and_missing_session_are_asked():
     assert grants.decide(STATE, None, WORK, "git push origin main")["decision"] == "ask"
 
 
-def test_non_simple_push_is_asked_even_with_a_grant():
+@pytest.mark.parametrize("cmd", ["git -C . push origin main", "git push", "echo x; git push origin main",
+                                 "git push origin main && echo done", "cd . && cd . && git push origin main",
+                                 "cd /tmp || git push origin main", "git push origin main | cat"])
+def test_other_push_forms_are_denied_with_the_exact_form_while_a_grant_is_live(cmd):
     _grant()
+    d = grants.decide(STATE, SID, WORK, cmd)
+    assert d["decision"] == "deny", d
+    assert "exactly `git push origin main`" in d["reason"] and "nothing before or after" in d["reason"]
+    assert "not the owner refusing" in d["reason"]
+    assert len(grants.live_grants(STATE, SID)) == 1, "a denied form doesn't use up the grant"
+    assert grants.decide(STATE, SID, WORK, "git push origin main")["decision"] == "allow", "the exact retry works"
+
+
+def test_without_a_live_grant_other_forms_are_still_asked():
     assert grants.decide(STATE, SID, WORK, "git -C . push origin main")["decision"] == "ask"
-    assert grants.decide(STATE, SID, WORK, "git push")["decision"] == "ask"
+    assert grants.decide(STATE, SID, WORK, "cd . && git push origin main")["decision"] == "ask"
+    _grant(sid=SID2)
+    assert grants.decide(STATE, SID, WORK, "git push origin main | cat")["decision"] == "ask", "another window's grant"
+
+
+def test_alias_and_non_push_are_unchanged_with_a_grant():
+    _grant()
     assert grants.decide(STATE, SID, WORK, "git pf origin main")["decision"] == "ask", "alias"
     assert grants.decide(STATE, SID, WORK, "ls") is None
-    assert len(grants.live_grants(STATE, SID)) == 1
+    assert grants.decide(STATE, SID, WORK, "cd . && git push -f origin main")["decision"] == "deny"
+    assert "Never allowed" in grants.decide(STATE, SID, WORK, "echo; git push --mirror origin")["reason"]
+
+
+# `cd <dir> && git push <remote> <branch>`: allowed only into the granted repository's own folder
+@pytest.mark.parametrize("cmd, want", [
+    ("cd {work} && git push origin main", ("push", "{work}")),
+    ("cd '{work}' && git push -u origin main", ("push", "{work}")),
+    ("cd ~/w && git push origin main", ("push", "~/w")),
+    ("cd ../work && git push origin main", ("push", "../work")),
+    ("  cd {work}  &&  git push origin main ", ("push", "{work}")),
+    ("cd {work} && git push origin main && echo", "push_other"),
+    ("cd {work}; git push origin main", "push_other"),
+    ("cd {work} || git push origin main", "push_other"),
+    ("cd - && git push origin main", "push_other"),
+    ("cd ~other && git push origin main", "push_other"),
+    ("cd $HOME && git push origin main", "push_other"),
+    ("cd {work} && git push origin", "push_other"),
+    ("cd && git push origin main", "push_other"),
+    ("cd {work} && cd {work} && git push origin main", "push_other"),
+    ("cd {work} && git push --force origin main", "deny"),
+])
+def test_cd_push_reading(cmd, want):
+    kind, info = grants.classify(cmd.format(work=WORK))
+    if isinstance(want, tuple):
+        assert kind == want[0] and info == {"remote": "origin", "branch": "main", "cd": want[1].format(work=WORK)}
+    else:
+        assert kind == want
+
+
+def test_cd_target_normalizes(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / "real").mkdir()
+    (tmp_path / "link").symlink_to(tmp_path / "real")
+    real = os.path.realpath(tmp_path / "real")
+    assert grants.cd_target("~/link", None) == real
+    assert grants.cd_target("~", None) == os.path.realpath(tmp_path)
+    assert grants.cd_target("link", str(tmp_path)) == real
+    assert grants.cd_target("./real/../link", str(tmp_path)) == real
+    assert grants.cd_target("link", None) is None
+
+
+@pytest.mark.parametrize("make_dir, decision", [
+    (lambda: WORK, "allow"),
+    (lambda: _link(TMP / "worklink", WORK), "allow"),
+    (lambda: str(TMP / "work" / "sub"), "deny"),  # inside the repository, but not its folder exactly
+    (lambda: str(TMP / "elsewhere"), "deny"),
+    (lambda: str(TMP / "nosuchdir"), "deny"),
+])
+def test_cd_push_decision(make_dir, decision):
+    _grant()
+    d = grants.decide(STATE, SID, str(TMP), f"cd {make_dir()} && git push origin main")
+    assert d["decision"] == decision, d
+    if decision == "deny":
+        assert "doesn't go to the granted repository's folder" in d["reason"] and len(grants.live_grants(STATE, SID)) == 1
+
+
+def test_cd_push_relative_to_the_window_folder():
+    _grant()
+    assert grants.decide(STATE, SID, str(TMP / "work" / "sub"), "cd .. && git push origin main")["decision"] == "allow"
+
+
+def _link(link, target):
+    if not os.path.lexists(link):
+        os.symlink(target, link)
+    return str(link)
 
 
 # --- the hook program ------------------------------------------------------------------------------------------------

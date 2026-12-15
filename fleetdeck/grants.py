@@ -165,8 +165,40 @@ def parse_simple_push(cmd: str) -> tuple[dict | None, str | None]:
     return {"remote": remote, "branch": branch}, None
 
 
+# `cd <dir> && git push <remote> <branch>`: the one compound form a grant accepts (the folder is checked in decide).
+_CD_PUSH = re.compile(r"\s*cd\s+(?P<dir>[^;&|<>$`(){}\\!#*?\[\]\n\r]+?)\s*&&\s*(?P<push>git\s+push\b.*)", re.S)
+
+
+def parse_cd_push(cmd: str) -> dict | None:
+    """`cd <dir> && <simple push>` → {"remote", "branch", "cd": <dir as written>}, else None. One plain folder word
+    (quotes allowed; `~` only as `~` or `~/…`; no options such as `cd -`), then exactly one simple push."""
+    m = _CD_PUSH.fullmatch(cmd)
+    if not m:
+        return None
+    try:
+        words = shlex.split(m["dir"])
+    except ValueError:
+        return None
+    if len(words) != 1 or words[0].startswith("-") or ("~" in words[0] and not (words[0] == "~" or
+                                                                              (words[0].startswith("~/") and "~" not in words[0][1:]))):
+        return None
+    params, _ = parse_simple_push(m["push"])
+    return {**params, "cd": words[0]} if params else None
+
+
+def cd_target(word: str, cwd: str | None) -> str | None:
+    """The folder `cd <word>` goes to, normalized (~, relative to cwd, symbolic links resolved)."""
+    path = os.path.expanduser(word)
+    if not os.path.isabs(path):
+        if not cwd:
+            return None
+        path = os.path.join(cwd, path)
+    return os.path.realpath(path)
+
+
 def classify(cmd: str, aliases=lambda: set()) -> tuple[str, object]:
     """→ ("deny", reason) | ("push", params) | ("push_other", reason) | ("alias", reason) | ("none", None).
+    params may carry "cd" (the folder of a `cd <dir> && git push …`; decide checks it).
     `aliases` returns the git alias names configured where the command runs (called only when needed)."""
     why = force_reason(cmd)
     if why:
@@ -174,6 +206,9 @@ def classify(cmd: str, aliases=lambda: set()) -> tuple[str, object]:
     params, not_simple = parse_simple_push(cmd)
     if params:
         return "push", params
+    cd_push = parse_cd_push(cmd)
+    if cd_push:
+        return "push", cd_push
     if _push_segments(cmd):
         return "push_other", not_simple
     try:
@@ -400,6 +435,24 @@ def read_log(root, sid: str | None = None, since: float | None = None, limit: in
 # The hook
 # ---------------------------------------------------------------------------
 
+def _exact_form_reason(live: list[dict], why: str) -> str:
+    """The deny reason when this window holds a live grant but the push isn't in the form a grant allows. The model
+    sees it (docs/grant-action.md Check 3), so it can retry in the exact form — no prompt for the owner to misread."""
+    forms = []
+    for g in live:
+        p = g.get("params") or {}
+        if g.get("action") == GIT_PUSH and p.get("remote") and p.get("branch"):
+            forms.append((f"git push {p['remote']} {p['branch']}", g.get("repo") or ""))
+    if not forms:
+        return f"fleetdeck: {why}. Run the push as a plain `git push <remote> <branch>`, alone."
+    allowed = "; ".join(f"`{c}` in {shlex.quote(r)}" for c, r in forms)
+    c, r = forms[0]
+    return (f"fleetdeck: not run — {why}. This is not the owner refusing the push: this window holds a one-time grant "
+            f"for exactly {allowed}. Run exactly `{c}` as its own command, with nothing before or after it (no &&, ;, "
+            f"pipes, `git -C` or extra options; `-u` is fine) — the grant then lets it through without a prompt. "
+            f"Also accepted: `cd {shlex.quote(r)} && {c}`.")
+
+
 def decide(root, sid: str | None, cwd: str | None, cmd: str, now: float | None = None) -> dict | None:
     """The hook's decision for one Bash command (docs/grant-action.md §4.3). None = no decision (normal rules)."""
     kind, info = classify(cmd, aliases=lambda: git_aliases(cwd))
@@ -407,6 +460,16 @@ def decide(root, sid: str | None, cwd: str | None, cmd: str, now: float | None =
         return None
     if kind == "deny":
         return {"decision": "deny", "reason": f"fleetdeck: {info}. Never allowed through a grant."}
+    live = live_grants(root, sid, now) if sid else []
+    if kind == "push" and "cd" in info:  # only into the granted repository's own folder, exactly
+        word = info.pop("cd")
+        target = cd_target(word, cwd)
+        if target and target in {g.get("repo") for g in live} and git_toplevel(target) == target:
+            cwd = target
+        else:
+            kind, info = "push_other", f"`cd {word}` doesn't go to the granted repository's folder"
+    if kind == "push_other" and live:
+        return {"decision": "deny", "reason": _exact_form_reason(live, info)}
     if kind in ("push_other", "alias"):
         return {"decision": "ask", "reason": f"fleetdeck: {info}. A grant can't cover this form; approve it here if intended."}
     params = info
@@ -425,7 +488,6 @@ def decide(root, sid: str | None, cwd: str | None, cmd: str, now: float | None =
     if rec:
         return {"decision": "allow", "grant_id": rec["grant_id"], **base,
                 "reason": f"fleetdeck: one-time grant {rec['grant_id'][:8]} for git push {params['remote']} {params['branch']}"}
-    live = live_grants(root, sid, now) if sid else []
     if not live:
         why = "no live grant for this window"
     elif top is None:

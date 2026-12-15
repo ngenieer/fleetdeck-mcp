@@ -187,6 +187,11 @@ everything else as "not a simple push".
 3. **Match.** In the hook's own session folder, a live grant with `action == "git_push"`, the same remote, the same
    branch, `force == false`; the hook's `cwd` resolves (realpath) to the grant's `repo` or a folder inside it; and
    `git -C <repo> remote get-url --push <remote>` still equals `remote_url` (catches a re-pointed remote).
+3a. **`cd <dir> && <simple push>`** (added 2026-12-15 after the dialog test): accepted as the simple form when it is
+   exactly one `cd` with one folder word (quotes allowed; `~` only as `~` or `~/…`; no `cd -`), `&&`, and a push that
+   passes step 2 — and the folder, normalized (`~`, relative to the hook's `cwd`, symbolic links resolved), is
+   **exactly** the grant's `repo` (not a folder inside it) and that repository's top folder. The push is then matched
+   as in step 3 from that folder. Anything else — several `cd`, `;`, `||`, another folder — is "another form".
 4. **Unknown git subcommands.** `git <word>` where `<word>` isn't a git builtin (e.g. an alias like `git pf`) →
    **ask**, since an alias can expand to `push --force`. List of builtins: from `git --list-cmds=builtins` at hook
    start (cached per process) — or a fixed list if that call fails.
@@ -200,14 +205,20 @@ in the window). The `grant_action` result and the first-instruction guidance tel
 
 ### 4.3 Decision table
 
-| Command | Live matching grant | No matching grant |
+| Command | Live grant in this window | No live grant in this window |
 |---|---|---|
 | force / delete / mirror / prune (step 1), any form | **deny** | **deny** |
-| simple `git push <remote> <branch>` | **allow**, grant consumed | **ask** |
-| other `git push` forms (`git -C`, `-c`, omitted remote/branch, other options, compound commands, …) | **ask** | **ask** |
+| simple `git push <remote> <branch>`, or `cd <the granted repo> && git push <remote> <branch>` (step 3a) | **allow** if it matches the grant (consumed); else **ask** (other remote, branch, repository or URL) | **ask** |
+| other `git push` forms (`git -C`, `-c`, omitted remote/branch, other options, compound commands, `cd` elsewhere, …) | **deny**, the reason naming the exact command the grant allows and "run it alone" (grant kept) | **ask** |
 | `git <alias>` (not a builtin) | ask | ask |
 | any other command | no decision (normal rules) | no decision |
 | hook crashes or times out | **blocked** (`onFailure: block`, check 3) | blocked |
+
+Why deny and not ask for other forms while a grant is live (changed 2026-12-15, after the dialog test): the owner had
+already approved the push out of band; an `ask` then put a second prompt in the window for a form detail, the owner
+pressed No, and the window took that as the owner refusing the push — it then refused to retry even when told to.
+A deny reason is shown to the model (check 3), so the window can retry in the exact form by itself and the owner has
+nothing to judge. The grant is not used up by a denied form.
 
 `ask` leaves the decision to the owner in the window (or Remote Control), as today. Note: a hook `allow` doesn't
 override the user's own `deny`/`ask` rules (docs, summary) — a user `ask` rule for `git push` still prompts even
@@ -279,8 +290,14 @@ same. Each new action needs its own decision table and tests before it is enable
 
 Matches [delegation-and-permissions.md, Writing first instructions](delegation-and-permissions.md#writing-open_cli_window-first-instructions):
 for windows opened with a grant profile, the first instruction says "hard-to-undo actions (push, merge to main,
-settings changes) only after the owner's grant; push with the explicit form `git push <remote> <branch>`; further
-instructions come through fleetdeck". Don't write "don't push" — a later relayed request couldn't lift it.
+settings changes) only after the owner's grant; push with the explicit form `git push <remote> <branch>`, run as its
+own command; further instructions come through fleetdeck". Don't write "don't push" — a later relayed request
+couldn't lift it.
+
+The instruction sent after a grant (the `next_step` of `grant_action`) names the exact command and says to run it
+**alone** — no `cd … &&`, `;`, pipes or `git -C` — and that a hook deny of another form is not the owner refusing:
+retry in the exact form. Example: "The owner granted one push. Run `git push origin main` as its own command, with
+nothing before or after it. If the hook denies a different form, that is not a refusal — run exactly that command."
 
 ## 8.1 Implementation notes (first version)
 

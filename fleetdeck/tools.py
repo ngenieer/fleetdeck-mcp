@@ -661,6 +661,14 @@ def _grant_events(sid: str, since: float | None = None, limit: int = 5) -> list[
             for e in grants.read_log(_grant_root(), sid, since, limit)]
 
 
+def _grant_next_step(remote: str, branch: str) -> str:
+    """What to tell the window after a grant (docs/grant-action.md §8): the exact command, run on its own."""
+    return (f"Tell the window with send_to_session to run `git push {remote} {branch}` as its own Bash command — alone, "
+            "with nothing before or after it (no cd/&&/;/pipes, no `git -C`). While the grant is live, any other push "
+            "form is denied by the hook with the exact form to use: that is not the owner refusing, just retry exactly. "
+            "Then check deck_status or get_reply for the grant decision — judge by that, not by the window's own account.")
+
+
 @mcp.tool()
 async def grant_action(ctx: Context, target: str, target_label: str, remote: str, branch: str, action: str = "git_push") -> dict:
     """Grant ONE window ONE hard-to-undo action, once, within 10 minutes. First action: action="git_push" — the
@@ -763,9 +771,7 @@ async def grant_action(ctx: Context, target: str, target_label: str, remote: str
     return {"granted": True, "session_id": sid, "window": name, **view, "remote_url": grants.redact_url(url),
             "approved_via": via, "approval": summary,
             "command": f"git push {remote} {branch}",
-            "next_step": (f"Tell the window with send_to_session to run exactly: git push {remote} {branch} "
-                          "(this exact form; other forms are asked in the window). Then check deck_status or get_reply "
-                          "for the grant decision — judge by that, not by the window's own account."),
+            "next_step": _grant_next_step(remote, branch),
             **({"requirement": GRANT_REQUIREMENT, "warning": GRANT_WARNING} if via == "client-approval" else {})}
 
 
@@ -933,9 +939,7 @@ async def _grant_out_of_band(opt, entry, repo, remote, branch, url, name, repo_d
         return {"granted": True, **base, "grant_id": res["grant_id"], "expires_at": _fmt_time(float(res["grant_expires_at"])),
                 "expires_in_s": max(0, int(float(res["grant_expires_at"]) - time.time())),
                 "approval": _approval_brief(rec), "command": f"git push {remote} {branch}",
-                "next_step": (f"Tell the window with send_to_session to run exactly: git push {remote} {branch} "
-                              "(this exact form; other forms are asked in the window). Then check deck_status or get_reply "
-                              "for the grant decision — judge by that, not by the window's own account.")}
+                "next_step": _grant_next_step(remote, branch)}
     return {"granted": False, **base, **_not_approved(rec), "next_step": GRANT_OFF_NEXT}
 
 
