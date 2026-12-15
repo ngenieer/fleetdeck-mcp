@@ -41,7 +41,7 @@ ENV = dict(os.environ)  # restored by conftest while this file's tests run
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 for _m in [m for m in sys.modules if m in ("fleetdeck", "fleetdeck_mcp") or m.startswith("fleetdeck.")]:
     del sys.modules[_m]  # each test file gets fresh server modules (paths are read at import)
-from fleetdeck import policy, state, tools  # noqa: E402
+from fleetdeck import notify, policy, state, tools  # noqa: E402
 from fleetdeck.agents import claude  # noqa: E402
 
 OPEN: dict[str, dict] = {}
@@ -373,3 +373,85 @@ def test_task_tools_reach_patched_claude_functions(monkeypatch, name, call):
     monkeypatch.setattr(claude, name, boom)
     with pytest.raises(Boom):
         call()
+
+
+# ── completion watches (notify) and self_check ──────────────────────────────────────────────────────────────────────
+
+def _peer(body):
+    return {"type": "user", "isMeta": True, "timestamp": iso(), "message": {"content": body},
+            "origin": {"kind": "peer", "name": "x", "body": body}}
+
+
+def _events(sid, body, deadline_s=0.3, typed=None):
+    return list(notify._watch_window(sid, "send_to_session", "api", "ping", body, time.time() - 1, typed,
+                                     time.time() + deadline_s, poll=0.05))
+
+
+def test_watch_waiting_then_closed():
+    sid = str(uuid.uuid4())
+    (TMP / f"projects/p/{sid}.jsonl").write_text(json.dumps(_peer("ping")) + "\n")  # asked, no answer yet
+    window(sid, status="waiting")
+    gen = notify._watch_window(sid, "send_to_session", "api", "ping", "ping", time.time() - 1, None,
+                               time.time() + 5, poll=0.05)
+    first = next(gen)
+    assert first["state"] == "waiting_for_user" and list(first) == ["source", "id", "window", "instruction", "state",
+                                                                    "answer", "elapsed_s"]
+    OPEN.clear()  # the window closes
+    last = next(gen)
+    assert last["state"] == "window_closed"
+
+
+def test_watch_done_and_timeout():
+    sid = transcript(str(uuid.uuid4()), extra=[_peer("ping"), {"type": "assistant", "timestamp": iso(), "message": {
+        "content": [{"type": "text", "text": "pong"}]}}, {"type": "system", "subtype": "turn_duration",
+                                                          "timestamp": iso()}])
+    [ev] = _events(sid, "ping")
+    assert (ev["state"], ev["ended_by"], ev["answer"]) == ("done", "turn_end", "pong")
+    assert list(ev) == ["source", "id", "window", "instruction", "state", "ended_by", "answer", "elapsed_s"]
+    [ev] = _events(sid, "never sent")
+    assert ev["state"] == "timeout"
+
+
+def test_watch_startup_prompt_notice(monkeypatch):
+    sid = str(uuid.uuid4())  # opened by fleetdeck, never registered, no transcript
+    monkeypatch.setattr(notify, "STARTUP_NOTICE_AFTER_S", 0)
+    monkeypatch.setattr(claude, "_startup_prompt_view", lambda s, op, now=None: {"note": "answer the trust question",
+                                                                                 "question": "trust?"})
+    evs = _events(sid, None, typed="hi")
+    assert evs[0]["state"] == "waiting_for_startup_prompt" and evs[0]["question"] == "trust?" and evs[-1]["state"] == "timeout"
+
+
+@pytest.mark.parametrize("name", ["_reply_scan", "_resolve_session", "_open_sessions_registry"])
+def test_watch_reaches_patched_claude_functions(monkeypatch, name):
+    sid = transcript(str(uuid.uuid4()), extra=[_peer("ping")])
+    window(sid)
+    monkeypatch.setattr(claude, name, boom)
+    with pytest.raises(Boom):
+        _events(sid, "ping")
+
+
+def test_task_watch_reaches_patched_claude_functions(monkeypatch):
+    tid = tools.run_task("hi", cwd=str(TMP), wait_seconds=0, notify=False)["task_id"]
+    [ev] = list(notify._watch_task(tid, time.time() + 10, poll=0.05))
+    assert ev["state"] == "done" and ev["answer"] == "PONG" and ev["instruction"] == "hi"
+    monkeypatch.setattr(claude, "_status", boom)
+    with pytest.raises(Boom):
+        list(notify._watch_task(tid, time.time() + 1, poll=0.05))
+    monkeypatch.setattr(claude, "_task_dir", boom)
+    with pytest.raises(Boom):
+        list(notify._watch_task(tid, time.time() + 1, poll=0.05))
+
+
+SELF_CHECK_HEAD = ["cli_version", "known_good_version", "cli_version_changed", "claude_binary", "claude_binary_path",
+                   "registry", "transcripts", "desktop_sessions_dir", "default_cwd"]
+
+
+def test_self_check_keeps_its_keys_and_reaches_patched_functions(monkeypatch):
+    transcript(str(uuid.uuid4()))
+    r = tools.self_check()
+    assert list(r)[:len(SELF_CHECK_HEAD)] == SELF_CHECK_HEAD and r["transcripts"]["status"] == "ok"
+    for name in ("_registry_health", "_transcript_check", "_cli_version", "_claude_bin_source"):
+        with monkeypatch.context() as m:
+            m.setattr(claude, name, boom)
+            with pytest.raises(Boom):
+                tools.self_check()

@@ -2175,7 +2175,8 @@ class ClaudeAdapter:
                                internal=str(st.get("prompt", "")).startswith(_HELPER_PREFIXES), extra=st)
 
     def task_status(self, handle: base.TaskHandle) -> base.TaskStatus:
-        return self._task(_status(handle.task_id))
+        st = _status(handle.task_id)
+        return dataclasses.replace(self._task({"task_id": handle.task_id, **st}), extra=st)
 
     def wait_task(self, handle: base.TaskHandle, *, timeout: float) -> base.TaskStatus:
         """Step 4 (run_task / get_task): the task's status after waiting up to `timeout` seconds (≤50) for it to end.
@@ -2199,6 +2200,40 @@ class ClaudeAdapter:
         """Step 4: the agent's own record of an open window (for Claude Code its registry entry: pid, procStart,
         status, waitingFor, bridgeSessionId, …), or None. The close policy and the approval checks read it."""
         return _registry_entry(session_id)
+
+    @property
+    def background_wait_max_s(self) -> int:
+        """How long a completion watch keeps waiting once a turn ended with background work still running."""
+        return BACKGROUND_WAIT_MAX_S
+
+    def window(self, session_id: str) -> base.Session | None:
+        """Step 4 (completion watch): the open window's live state from the registry, or None when it isn't open."""
+        v = _open_sessions_registry().get(session_id)
+        if v is None:
+            return None
+        return base.Session(agent="claude", session_id=session_id, name=v.get("window_name"), cwd=v.get("window_cwd"),
+                            open=True, status=v.get("window_status") or "unknown",
+                            waiting_for=v.get("window_waiting_for"), host=v.get("host"), pid=v.get("pid"))
+
+    def reply_progress(self, session_id: str, anchor: base.ReplyAnchor,
+                       previous: base.ReplyProgress | None = None) -> base.ReplyProgress:
+        """Step 4 (completion watch): one look at the answer to `anchor`, without waiting. The transcript is re-read
+        only when it has grown since `previous`; when it can't be read, `previous` (if any) is returned unchanged."""
+        try:
+            f = _resolve_session(session_id)
+            size = f.stat().st_size
+        except (ValueError, OSError):
+            return previous or base.ReplyProgress(readable=False)  # a freshly opened window may have no transcript yet
+        if previous is not None and previous.readable and previous.token == size:
+            return previous
+        r = _reply_scan(f, anchor.body, anchor.since, anchor.typed)
+        return base.ReplyProgress(readable=True, found=bool(r.get("found")), done=bool(r.get("done")),
+                                  ended_by=r.get("ended_by"), text=r.get("reply"), background=r.get("background"),
+                                  token=size)
+
+    def task_meta(self, handle: base.TaskHandle) -> dict:
+        """Step 4 (completion watch): what a task was started with (prompt, cwd, started_ts, …)."""
+        return json.loads((_task_dir(handle.task_id) / "meta.json").read_text())
 
     def overview(self, *, closed: int = 0) -> list[base.Session]:
         """Step 4 (deck_status): every registered open window, then up to `closed` recently active sessions that are no
@@ -2229,7 +2264,31 @@ class ClaudeAdapter:
         d = str(dlv.get("status") or "")
         dlv_level = "ok" if d == "ok" else "degraded" if d.startswith(("suspect", "partial", "unavailable")) else None
         worst = max((x for x in (reg.get("status"), dlv_level) if x in order), key=order.index, default="unknown")
-        return base.Health(status=worst, parts={"registry": reg, "delivery": dlv, "cli_version": _cli_version()})
+        return base.Health(status=worst, parts={"registry": reg, "delivery": dlv, "cli_version": _cli_version()},
+                           extra=_self_check_view(reg))
+
+
+def _self_check_view(reg: dict) -> dict:
+    """self_check's Claude Code part: CLI version, binary, registry, a format check of the 3 newest transcripts and
+    the Desktop sessions folder (the keys self_check has always had, in its order)."""
+    out: dict = {"cli_version": _cli_version(), "known_good_version": KNOWN_GOOD_CLI_VERSION}
+    out["cli_version_changed"] = out["cli_version"] != KNOWN_GOOD_CLI_VERSION
+    cbin, csrc = _claude_bin_source()
+    out["claude_binary"] = os.path.isfile(cbin) and os.access(cbin, os.X_OK)
+    out["claude_binary_path"] = {"path": cbin, "from": csrc}
+    out["registry"] = reg
+    files = sorted((f for f in PROJECTS_DIR.glob("*/*.jsonl") if _UUID.match(f.stem)),
+                   key=lambda p: p.stat().st_mtime, reverse=True)[:3] if PROJECTS_DIR.exists() else []
+    tchecks = []
+    for f in files:
+        recs, bad = _read_tail_counted(f, 1024 * 1024)
+        c = _transcript_check(recs, bad)
+        tchecks.append({"session_id": f.stem, **c})
+    worst = "broken" if any(c["status"] == "broken" for c in tchecks) else \
+        "degraded" if any(c["status"] == "degraded" for c in tchecks) else "ok" if tchecks else "broken"
+    out["transcripts"] = {"status": worst, "sampled": tchecks}
+    out["desktop_sessions_dir"] = DESKTOP_SESSIONS_DIR.exists()
+    return out
 
 
 ADAPTER = ClaudeAdapter()

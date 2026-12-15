@@ -14,7 +14,8 @@ import urllib.request
 from pathlib import Path
 
 from . import policy, state
-from .agents import claude
+from .agents import base as adapter_base  # `base` is a common local name here
+from .agents import registry
 
 # ---------------------------------------------------------------------------
 # Completion notifications: when work handed over through this server finishes, push a short notice.
@@ -198,12 +199,13 @@ def _notify(ev: dict, cfg: dict | None = None) -> dict:
 
 def _watch_task(task_id: str, deadline: float, poll: float = _NOTIFY_POLL):
     """Yield the end event of a run_task task: done / failed / cancelled, or timeout."""
-    meta = json.loads((claude._task_dir(task_id) / "meta.json").read_text())
+    agent = registry.get()
+    meta = agent.task_meta(adapter_base.TaskHandle(task_id))
     base = {"source": "run_task", "id": task_id, "instruction": meta.get("prompt"),
             "window": f"run_task in {Path(meta.get('cwd') or '?').name}"}
     t0 = meta.get("started_ts") or time.time()
     while True:
-        st = claude._status(task_id)
+        st = agent.task_status(adapter_base.TaskHandle(task_id)).extra
         if st["status"] != "running":
             state = st["status"] if st["status"] in ("done", "failed", "cancelled") else "failed"
             yield {**base, "state": state, "answer": st.get("result") or st.get("error"),
@@ -224,13 +226,16 @@ def _watch_window(sid: str, source: str, window: str, instruction: str, body: st
     if where:
         base["where"] = where  # where the window can be found (e.g. which terminal tab), shown in the notice
 
+    agent = registry.for_session(sid)
+    anchor = adapter_base.ReplyAnchor(body=body, typed=typed, since=since_ts)
+
     def reply_done() -> bool:  # asked by close_cli_window between this watch's polls (state._window_watch_pending)
-        return bool(claude._reply_scan(claude._resolve_session(sid), body, since_ts, typed).get("done"))
+        return agent.reply_progress(sid, anchor).done
 
     with state._watch_lock:
         state._watch_checks.setdefault(sid, []).append(reply_done)
     try:
-        yield from _watch_window_loop(sid, base, body, since_ts, typed, deadline, poll)
+        yield from _watch_window_loop(agent, sid, base, anchor, deadline, poll)
     finally:
         with state._watch_lock:
             checks = state._watch_checks.get(sid, [])
@@ -240,41 +245,35 @@ def _watch_window(sid: str, source: str, window: str, instruction: str, body: st
                 state._watch_checks.pop(sid, None)
 
 
-def _watch_window_loop(sid, base, body, since_ts, typed, deadline, poll):
+def _watch_window_loop(agent, sid, base, anchor, deadline, poll):
     seen_open = was_waiting = startup_noted = bg_extended = False
-    last_size, r = -1, {"found": False}
+    p = None  # the last look at the answer (adapter_base.ReplyProgress); the transcript is re-read only when it grew
     while True:
-        try:
-            f = claude._resolve_session(sid)
-            size = f.stat().st_size
-            if size != last_size:
-                last_size, r = size, claude._reply_scan(f, body, since_ts, typed)
-        except (ValueError, OSError):
-            pass  # a freshly opened window may have no transcript yet
-        elapsed = time.time() - since_ts
-        if r.get("background") and not bg_extended:
+        p = agent.reply_progress(sid, anchor, p)
+        elapsed = time.time() - anchor.since
+        if p.background and not bg_extended:
             # the turn ended with background work still running: the real answer comes when it finishes (ROADMAP §5)
-            bg_extended, deadline = True, max(deadline, time.time() + claude.BACKGROUND_WAIT_MAX_S)
-        if r.get("done"):
+            bg_extended, deadline = True, max(deadline, time.time() + agent.background_wait_max_s)
+        if p.done:
             # turn_end → done; prompt_refused → its own state; Esc or a newly typed instruction → interrupted
-            ended = r.get("ended_by")
+            ended = p.ended_by
             st = {"turn_end": "done", "prompt_refused": "prompt_refused"}.get(ended, "interrupted")
-            yield {**base, "state": st, "ended_by": ended, "answer": r.get("reply"), "elapsed_s": elapsed}
+            yield {**base, "state": st, "ended_by": ended, "answer": p.text, "elapsed_s": elapsed}
             return
-        v = claude._open_sessions_registry().get(sid)
-        seen_open = seen_open or v is not None
-        if not seen_open and not startup_noted and last_size < 0 and elapsed >= STARTUP_NOTICE_AFTER_S:
+        w = agent.window(sid)
+        seen_open = seen_open or w is not None
+        if not seen_open and not startup_noted and not p.readable and elapsed >= STARTUP_NOTICE_AFTER_S:
             startup_noted = True
-            sp = claude._startup_prompt_view(sid, state._opened_load().get(sid))
+            sp = agent.startup_prompt(sid, state._opened_load().get(sid))
             if sp:
                 yield {**base, "state": "waiting_for_startup_prompt", "elapsed_s": elapsed, "note": sp["note"],
                        **({"question": sp["question"]} if sp.get("question") else {})}
-        waiting = bool(v) and v.get("window_status") == "waiting"
-        if waiting and r.get("found") and not was_waiting:
-            yield {**base, "state": "waiting_for_user", "answer": r.get("reply"), "elapsed_s": elapsed}
+        waiting = w is not None and w.status == "waiting"
+        if waiting and p.found and not was_waiting:
+            yield {**base, "state": "waiting_for_user", "answer": p.text, "elapsed_s": elapsed}
         was_waiting = waiting
-        if seen_open and v is None:
-            yield {**base, "state": "window_closed", "answer": r.get("reply"), "elapsed_s": elapsed}
+        if seen_open and w is None:
+            yield {**base, "state": "window_closed", "answer": p.text, "elapsed_s": elapsed}
             return
         if time.time() >= deadline:
             yield {**base, "state": "timeout", "elapsed_s": elapsed}

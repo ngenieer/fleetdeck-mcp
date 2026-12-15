@@ -1721,23 +1721,8 @@ def self_check(ctx: Context | None = None) -> dict:
     If tool results look wrong after a Claude Code update, call this first.
     Also reports, under "client", what the calling MCP client declared (name, protocol version, capabilities such as
     elicitation)."""
-    out: dict = {"cli_version": claude._cli_version(), "known_good_version": claude.KNOWN_GOOD_CLI_VERSION}
-    out["cli_version_changed"] = out["cli_version"] != claude.KNOWN_GOOD_CLI_VERSION
-    cbin, csrc = claude._claude_bin_source()
-    out["claude_binary"] = os.path.isfile(cbin) and os.access(cbin, os.X_OK)
-    out["claude_binary_path"] = {"path": cbin, "from": csrc}
-    out["registry"] = claude._registry_health()
-    files = sorted((f for f in claude.PROJECTS_DIR.glob("*/*.jsonl") if claude._UUID.match(f.stem)),
-                   key=lambda p: p.stat().st_mtime, reverse=True)[:3] if claude.PROJECTS_DIR.exists() else []
-    tchecks = []
-    for f in files:
-        recs, bad = claude._read_tail_counted(f, 1024 * 1024)
-        c = claude._transcript_check(recs, bad)
-        tchecks.append({"session_id": f.stem, **c})
-    worst = "broken" if any(c["status"] == "broken" for c in tchecks) else \
-        "degraded" if any(c["status"] == "degraded" for c in tchecks) else "ok" if tchecks else "broken"
-    out["transcripts"] = {"status": worst, "sampled": tchecks}
-    out["desktop_sessions_dir"] = claude.DESKTOP_SESSIONS_DIR.exists()
+    out: dict = dict(registry.get().health().extra)  # the agent's part: CLI, binary, registry, transcript formats
+    worst = out["transcripts"]["status"]
     out["default_cwd"] = state._default_cwd_info()
     out["server_code"] = state._code_freshness()
     out["client"] = _client_report(ctx)

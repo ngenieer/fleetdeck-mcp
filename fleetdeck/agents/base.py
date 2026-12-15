@@ -117,6 +117,19 @@ class Reply:
 
 
 @dataclass(frozen=True)
+class ReplyProgress:
+    """One look at how far a window has got answering (step 4, for the completion watch). Pass it back as `previous`
+    on the next look: an adapter may then skip re-reading what hasn't changed (`token`)."""
+    readable: bool                   # the session's transcript could be read (False: not written yet)
+    found: bool = False              # the message / instruction being answered is in it
+    done: bool = False               # the answer to it has ended
+    ended_by: str | None = None      # turn_end | prompt_refused | interrupted | user_typed_next
+    text: str | None = None          # the answer so far
+    background: dict | None = None   # {"tasks", "since"}: the turn ended while background work it started still runs
+    token: object = None
+
+
+@dataclass(frozen=True)
 class LaunchRequest:
     prompt: str
     cwd: str                         # resolved and policy-checked
@@ -180,6 +193,7 @@ class TaskStatus:
 class Health:
     status: Literal["ok", "degraded", "broken", "unknown"]
     parts: dict = field(default_factory=dict)  # adapter-specific detail for self_check
+    extra: dict = field(default_factory=dict)  # adapter-specific; self_check spreads it into its result (step 4)
 
 
 # ── capabilities (§2.2) ─────────────────────────────────────────────────────────────────────────────────────────────
