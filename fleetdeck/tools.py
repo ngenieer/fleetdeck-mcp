@@ -313,7 +313,8 @@ def _window_options() -> list[dict]:
             tail_txt = (f" · last instruction “{state._norm(lt['text'])[:40]}”" if lt["kind"] == "typed"
                         else f" · received message “{state._norm(lt['text'])[:40]}”")
         o["recent_display"] = (("" if lt["kind"] == "typed" else "[received] ") + state._norm(lt["text"])[:50]) if lt else ""
-        busy = {"busy": " · working", "waiting": " · awaiting confirmation"}.get(o.get("window_status") or "", "")
+        busy = {"busy": " · working", "waiting": " · awaiting confirmation",
+                "shell": " · background work running"}.get(o.get("window_status") or "", "")
         o["label"] = stable + tail_txt + busy
     # dropdown entries must be distinct: number duplicates (instead of showing IDs)
     counts: dict[str, int] = {}
@@ -568,7 +569,10 @@ def _other_senders(sid: str, who: dict) -> list[dict]:
 @mcp.tool()
 def get_reply(cli_session_id: str, wait_seconds: int = 45) -> dict:
     """Get what a window wrote in answer to the last message sent to it with send_to_session.
-    If the window is still working, waits up to wait_seconds (≤55). reply_status: done / still_working / message_not_found.
+    If the window is still working, waits up to wait_seconds (≤55). reply_status: done / still_working / message_not_found /
+    waiting_for_background (the window ended its turn while background work it started — e.g. a command run in the
+    background — is still running; it answers again when that finishes, and a completion notice waits for that answer,
+    up to 60 minutes; background_tasks = how many).
     For a window opened with open_cli_window that hasn't been sent a message yet, returns the answer to its first instruction.
     Also carries approval (a phone approval request for that window: pending or recently decided) when there is one.
     - cli_session_id: target_session_id from send_to_session's result, or session_id from open_cli_window (8+ leading characters).
@@ -1200,7 +1204,8 @@ async def _grant_out_of_band(opt, entry, repo, remote, branch, url, name, repo_d
 
 async def _close_force_out_of_band(svc, opt, entry, name) -> dict:
     sid = opt["sid"]
-    status = {"busy": "working", "waiting": "waiting for the user", "idle": "idle"}.get(entry.get("status"), str(entry.get("status")))
+    status = {"busy": "working", "waiting": "waiting for the user", "idle": "idle",
+              "shell": "background work running"}.get(entry.get("status"), str(entry.get("status")))
     window = {"session_id": sid, "pid": entry.get("pid"), "proc_start": entry.get("procStart"), "name": name}
     lines = [f"Window: {name} · {status}", f"Folder: {(opt.get('window_cwd') or '?').replace(str(Path.home()), '~')}",
              "The conversation is saved; claude --resume continues it."]
@@ -1221,8 +1226,8 @@ async def _close_force_out_of_band(svc, opt, entry, name) -> dict:
             "next_step": "Not closed. Don't retry with force; ask the owner, or close it without force once it is idle."}
 
 
-_DECK_ORDER = {"waiting_for_approval": 0, "waiting_for_startup_prompt": 1, "waiting_for_user": 1, "working": 2, "idle": 3,
-               "unknown": 4, "closed": 5}
+_DECK_ORDER = {"waiting_for_approval": 0, "waiting_for_startup_prompt": 1, "waiting_for_user": 1, "working": 2,
+               "waiting_for_background": 3, "idle": 4, "unknown": 5, "closed": 6}
 
 
 def _deck_state(v: dict | None) -> str:
@@ -1233,6 +1238,8 @@ def _deck_state(v: dict | None) -> str:
         return "working"
     if st == "idle":
         return "idle"
+    if st == "shell":  # the turn ended while background work it started still runs (observed 2.1.347, 12-16)
+        return "waiting_for_background"
     if st == "waiting":
         return "waiting_for_approval" if "permission" in str(v.get("window_waiting_for") or "").lower() else "waiting_for_user"
     return "unknown"
@@ -1289,7 +1296,8 @@ def deck_status(cwd_contains: str | None = None, include_recent_closed: int = 0)
     Windows needing attention come first: waiting_for_approval (stopped on a permission prompt) > waiting_for_user and
     waiting_for_startup_prompt (a window fleetdeck opened in the last 30 min that hasn't registered: it may be stopped on
     Claude Code's folder trust or MCP server question — startup_prompt.note says what to tell the user) >
-    working (longest-running first) > idle > closed.
+    working (longest-running first) > waiting_for_background (the turn ended while background work the window started
+    is still running; it answers again when that finishes) > idle > closed.
     Per window: window_name, host (terminal app), cwd, state, last_instruction (first line) and who sent it
     (instruction_from: user / fleetdeck / other_session, with from_session; open_cli_window's first instruction counts as
     fleetdeck; for fleetdeck messages instruction_sender =

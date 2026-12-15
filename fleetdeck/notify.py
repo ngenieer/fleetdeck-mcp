@@ -241,7 +241,7 @@ def _watch_window(sid: str, source: str, window: str, instruction: str, body: st
 
 
 def _watch_window_loop(sid, base, body, since_ts, typed, deadline, poll):
-    seen_open = was_waiting = startup_noted = False
+    seen_open = was_waiting = startup_noted = bg_extended = False
     last_size, r = -1, {"found": False}
     while True:
         try:
@@ -252,6 +252,9 @@ def _watch_window_loop(sid, base, body, since_ts, typed, deadline, poll):
         except (ValueError, OSError):
             pass  # a freshly opened window may have no transcript yet
         elapsed = time.time() - since_ts
+        if r.get("background") and not bg_extended:
+            # the turn ended with background work still running: the real answer comes when it finishes (ROADMAP §5)
+            bg_extended, deadline = True, max(deadline, time.time() + claude.BACKGROUND_WAIT_MAX_S)
         if r.get("done"):
             # turn_end → done; prompt_refused → its own state; Esc or a newly typed instruction → interrupted
             ended = r.get("ended_by")
