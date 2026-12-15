@@ -65,7 +65,12 @@ _STATE_VERB = {
     "waiting_for_user": "needs your confirmation", "interrupted": "was interrupted",
     "prompt_refused": "stopped (prompt refused)",
     "window_closed": "window closed", "timeout": "still running",
+    "waiting_for_startup_prompt": "may be waiting on a startup question",
 }
+# A window fleetdeck opened that hasn't registered this long after opening gets one waiting_for_startup_prompt notice:
+# it may be stopped on Claude Code's folder trust / MCP question, which only the user can answer. Once only, since it
+# is a guess (the terminal's screen usually can't be read); the watch then goes on as usual.
+STARTUP_NOTICE_AFTER_S = 45
 
 
 def _short(text: str | None, n: int) -> str:
@@ -106,13 +111,15 @@ def _format_event(ev: dict, include_text: bool) -> tuple[str, str]:
         lines.append(f"Stopped watching after {_dur(ev.get('elapsed_s', 0))} (FLEETDECK_NOTIFY_TIMEOUT).")
     elif st == "waiting_for_user":
         lines.append(f"Waiting in that window after {_dur(ev.get('elapsed_s', 0))}. Approve or deny it there.")
+    elif st == "waiting_for_startup_prompt":
+        lines.append(f"Not started {_dur(ev.get('elapsed_s', 0))} after opening. " + (ev.get("note") or ""))
     else:
         lines.append(f"Took {_dur(ev.get('elapsed_s', 0))}.")
     return title, "\n".join(lines)
 
 
 def _urgent(state: str) -> bool:
-    return state in ("failed", "waiting_for_user", "window_closed")
+    return state in ("failed", "waiting_for_user", "window_closed", "waiting_for_startup_prompt")
 
 
 # Request builders: pure functions (no I/O), so they can be tested without a network.
@@ -216,7 +223,7 @@ def _watch_window(sid: str, source: str, window: str, instruction: str, body: st
     base = {"source": source, "id": sid, "window": window, "instruction": instruction}
     if where:
         base["where"] = where  # where the window can be found (e.g. which terminal tab), shown in the notice
-    seen_open = was_waiting = False
+    seen_open = was_waiting = startup_noted = False
     last_size, r = -1, {"found": False}
     while True:
         try:
@@ -235,6 +242,12 @@ def _watch_window(sid: str, source: str, window: str, instruction: str, body: st
             return
         v = claude._open_sessions_registry().get(sid)
         seen_open = seen_open or v is not None
+        if not seen_open and not startup_noted and last_size < 0 and elapsed >= STARTUP_NOTICE_AFTER_S:
+            startup_noted = True
+            sp = claude._startup_prompt_view(sid, state._opened_load().get(sid))
+            if sp:
+                yield {**base, "state": "waiting_for_startup_prompt", "elapsed_s": elapsed, "note": sp["note"],
+                       **({"question": sp["question"]} if sp.get("question") else {})}
         waiting = bool(v) and v.get("window_status") == "waiting"
         if waiting and r.get("found") and not was_waiting:
             yield {**base, "state": "waiting_for_user", "answer": r.get("reply"), "elapsed_s": elapsed}

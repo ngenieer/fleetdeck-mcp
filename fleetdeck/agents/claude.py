@@ -1339,6 +1339,125 @@ def _remote_control_wanted(arg: bool | None) -> bool:
     return os.environ.get("FLEETDECK_REMOTE_CONTROL", "").strip() == "1"
 
 
+# ── MCP servers in windows opened by open_cli_window ──────────────────────────
+# Default "strict": the window starts with --strict-mcp-config, so it loads only the servers of its settings profile
+# ("mcp_servers", via --mcp-config) and none from .mcp.json files at or above its folder. Without this a window can stop
+# before registering on Claude Code's startup questions — "enable the MCP servers in .mcp.json?" and, once a folder's
+# .claude/settings.local.json pre-approves servers, the folder trust question (seen 12-15, docs/delegation-and-permissions.md).
+# FLEETDECK_WINDOW_MCP=inherit restores the old behavior (the window follows the user's .mcp.json and its questions).
+WINDOW_MCP_MODES = ("strict", "inherit")
+MCP_CONFIG_DIR = state.STATE_DIR.parent / "mcp-configs"
+_MCP_CONFIG_KEEP_S = 24 * 3600
+
+
+def _window_mcp_mode() -> str:
+    v = os.environ.get(state.ENV_PREFIX + "WINDOW_MCP", "strict").strip().lower()
+    return v if v in WINDOW_MCP_MODES else "strict"
+
+
+def _write_mcp_config(sid: str, servers: dict) -> Path:
+    """Write {"mcpServers": servers} to a 0600 file in a 0700 folder for the window's --mcp-config (kept out of argv,
+    where env values and tokens would show in ps and terminal titles). Files older than a day are removed."""
+    MCP_CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(MCP_CONFIG_DIR, 0o700)
+    now = time.time()
+    for old in MCP_CONFIG_DIR.glob("*.json"):
+        try:
+            if now - old.stat().st_mtime > _MCP_CONFIG_KEEP_S:
+                old.unlink()
+        except OSError:
+            pass
+    path = MCP_CONFIG_DIR / f"{sid}.json"
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        json.dump({"mcpServers": servers}, fh)
+    os.chmod(path, 0o600)
+    return path
+
+
+def _window_mcp_args(sid: str, servers: dict) -> tuple[list[str], Path | None]:
+    """The MCP part of a window's claude argv, and the config file written for it (None when none was)."""
+    args: list[str] = ["--strict-mcp-config"] if _window_mcp_mode() == "strict" else []
+    path = None
+    if servers:
+        path = _write_mcp_config(sid, servers)
+        args += ["--mcp-config", str(path)]
+    return args, path
+
+
+# ── Startup questions: a window that never registers ──────────────────────────
+# Claude Code asks some questions before the session registers (folder trust; MCP servers found in .mcp.json). While
+# one is on screen the window is not in the registry and has no transcript, so fleetdeck sees nothing. Where the
+# screen can be read (tmux), the question is named; otherwise it is reported as a possibility.
+STARTUP_PROMPT_WINDOW_S = 30 * 60  # an opened window still unregistered after this long is no longer reported
+_STARTUP_PATTERNS = (
+    ("folder_trust", re.compile(r"trust (the files in )?this folder|Do you trust|Quick safety check|Is this a project you", re.I)),
+    ("mcp_servers", re.compile(r"MCP servers? (found|in this project)|\.mcp\.json|enable (all )?(the )?(local )?MCP|connector", re.I)),
+)
+STARTUP_PROMPT_HELP = ("The window may be waiting on a Claude Code startup question — the folder trust question or the "
+                       "question about MCP servers found in .mcp.json. Answer it in that window (or through Remote Control); "
+                       "fleetdeck can't answer it. If the window was closed, ignore this.")
+
+
+def _screen_text(op: dict | None) -> str | None:
+    """The visible text of an opened window, where the terminal lets fleetdeck read it (tmux only). None otherwise."""
+    target = (op or {}).get("tmux_target")
+    if (op or {}).get("terminal") != "tmux" or not target or not shutil.which("tmux"):
+        return None
+    try:
+        r = subprocess.run(["tmux", "capture-pane", "-p", "-t", target], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return r.stdout if r.returncode == 0 else None
+
+
+def _classify_startup_screen(text: str) -> str | None:
+    for kind, rx in _STARTUP_PATTERNS:
+        if rx.search(text):
+            return kind
+    return None
+
+
+def _window_proc_alive(sid: str) -> bool | None:
+    """Whether a claude process started with --session-id <sid> is running (pgrep); None when that can't be told."""
+    if not shutil.which("pgrep"):
+        return None
+    try:
+        r = subprocess.run(["pgrep", "-u", str(os.getuid()), "-f", f"--session-id {sid}"], capture_output=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return {0: True, 1: False}.get(r.returncode)
+
+
+def _startup_prompt_view(sid: str, op: dict | None, now: float | None = None) -> dict | None:
+    """For a window fleetdeck opened that hasn't registered and has no transcript: what may be holding it.
+    None when the window registered, wrote a transcript, wasn't opened by fleetdeck, was opened too long ago, or its
+    claude process is known to have ended."""
+    if not op or sid in _open_sessions_registry():
+        return None
+    if list(state.PROJECTS_DIR.glob(f"*/{sid}.jsonl")):
+        return None
+    try:
+        age = (now or time.time()) - datetime.fromisoformat(op["at"]).timestamp()
+    except (KeyError, TypeError, ValueError):
+        return None
+    if age > STARTUP_PROMPT_WINDOW_S or _window_proc_alive(sid) is False:
+        return None  # too old to say, or its claude is gone (e.g. "No, exit" on the trust question)
+    out = {"state": "waiting_for_startup_prompt", "certainty": "possible", "since_open_s": int(max(0, age)),
+           "note": STARTUP_PROMPT_HELP}
+    screen = _screen_text(op)
+    if screen is not None:
+        kind = _classify_startup_screen(screen)
+        if kind:
+            out.update(certainty="seen", question=kind,
+                       note=("The window is showing Claude Code's folder trust question" if kind == "folder_trust"
+                             else "The window is showing Claude Code's question about MCP servers")
+                       + ". Answer it in that window (or through Remote Control); fleetdeck can't answer it.")
+            if kind == "folder_trust" and re.search(r"pre-approves MCP", screen, re.I):
+                out["mcp_preapproved_folder"] = True  # the folder's .claude/settings.local.json pre-approves MCP servers
+    return out
+
+
 def _rc_registered(sid: str, wait: float = 8.0) -> bool:
     """Best effort: whether the window registered a Remote Control session. Observed 12-11 (2.1.345): the registry entry
     of a session started with --remote-control gains a "bridgeSessionId"; other sessions don't have it. Undocumented."""

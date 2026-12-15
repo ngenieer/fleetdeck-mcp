@@ -523,14 +523,64 @@ def get_reply(cli_session_id: str, wait_seconds: int = 45) -> dict:
     If the window is still working, waits up to wait_seconds (≤55). reply_status: done / still_working / message_not_found.
     For a window opened with open_cli_window that hasn't been sent a message yet, returns the answer to its first instruction.
     Also carries approval (a phone approval request for that window: pending or recently decided) when there is one.
-    - cli_session_id: target_session_id from send_to_session's result, or session_id from open_cli_window (8+ leading characters)."""
-    sid = claude._session_id(cli_session_id)
-    out = _get_reply(sid, wait_seconds)
+    - cli_session_id: target_session_id from send_to_session's result, or session_id from open_cli_window (8+ leading characters).
+    A window fleetdeck just opened that hasn't registered yet gives reply_status="waiting_for_startup_prompt" with startup_prompt
+    (it may be stopped on a Claude Code startup question only the user can answer) instead of a "No transcript" error."""
+    try:
+        sid = claude._session_id(cli_session_id)
+    except ValueError:
+        sp = _startup_prompt_for(cli_session_id)
+        if sp is None:
+            raise
+        return sp
+    try:
+        out = _get_reply(sid, wait_seconds)
+    except ValueError:
+        sp = _startup_prompt_for(sid)
+        if sp is None:
+            raise
+        return sp
     recent = _grant_events(sid, since=time.time() - grants.GRANT_TTL - 60, limit=5)
     if recent:
         out["grant_decisions"] = recent  # G11: what the grant hook decided (judge by this, not by the window's account)
     out.update(_approval_view(sid))  # a pending or recently decided phone approval for this window
     return out
+
+
+def _startup_prompt_for(raw: str) -> dict | None:
+    """get_reply's answer for a window fleetdeck opened that has neither registered nor written a transcript
+    (session_id or an 8+ character prefix of one), or None."""
+    s = (raw or "").strip().strip("\"'`").strip().lower()
+    if len(s) < 8:
+        return None
+    opened = state._opened_load()
+    hits = [k for k in opened if k == s or k.startswith(s)]
+    if len(hits) != 1:
+        return None
+    sp = claude._startup_prompt_view(hits[0], opened[hits[0]])
+    if sp is None:
+        return None
+    return {"cli_session_id": hits[0], "reply_status": sp.pop("state"), "startup_prompt": sp}
+
+
+def _startup_rows(reg: dict, now: float) -> list[dict]:
+    """deck_status rows for windows fleetdeck opened in the last STARTUP_PROMPT_WINDOW_S that aren't registered yet."""
+    rows = []
+    home = str(Path.home())
+    for sid, op in state._opened_load().items():
+        if sid in reg:
+            continue
+        sp = claude._startup_prompt_view(sid, op, now)
+        if sp is None:
+            continue
+        sp.pop("state")
+        rows.append({"session_id": sid, "window_name": op.get("name"), "host": op.get("terminal"),
+                     "cwd": op["cwd"].replace(home, "~", 1) if op.get("cwd") else None,
+                     "state": "waiting_for_startup_prompt", "waiting_for": sp.get("question") or "startup question (possible)",
+                     "last_instruction": state._deck_line(op.get("prompt"), 120), "instruction_from": "fleetdeck",
+                     "from_session": None, "since_instruction_s": sp["since_open_s"], "reply_first_line": None,
+                     "remote_control": False, "fleetdeck_watch": False, "startup_prompt": sp})
+    return rows
 
 
 def _get_reply(sid: str, wait_seconds: int) -> dict:
@@ -973,7 +1023,8 @@ async def _close_force_out_of_band(svc, opt, entry, name) -> dict:
             "next_step": "Not closed. Don't retry with force; ask the owner, or close it without force once it is idle."}
 
 
-_DECK_ORDER = {"waiting_for_approval": 0, "waiting_for_user": 1, "working": 2, "idle": 3, "unknown": 4, "closed": 5}
+_DECK_ORDER = {"waiting_for_approval": 0, "waiting_for_startup_prompt": 1, "waiting_for_user": 1, "working": 2, "idle": 3,
+               "unknown": 4, "closed": 5}
 
 
 def _deck_state(v: dict | None) -> str:
@@ -1036,7 +1087,9 @@ def _deck_grant(sid: str) -> dict:
 @mcp.tool()
 def deck_status(cwd_contains: str | None = None, include_recent_closed: int = 0) -> dict:
     """One overview of every open Claude Code window, plus run_task tasks still running. Read-only and fast; nothing is sent.
-    Windows needing attention come first: waiting_for_approval (stopped on a permission prompt) > waiting_for_user >
+    Windows needing attention come first: waiting_for_approval (stopped on a permission prompt) > waiting_for_user and
+    waiting_for_startup_prompt (a window fleetdeck opened in the last 30 min that hasn't registered: it may be stopped on
+    Claude Code's folder trust or MCP server question — startup_prompt.note says what to tell the user) >
     working (longest-running first) > idle > closed.
     Per window: window_name, host (terminal app), cwd, state, last_instruction (first line) and who sent it
     (instruction_from: user / fleetdeck / other_session, with from_session), since_instruction_s, reply_first_line
@@ -1058,6 +1111,7 @@ def deck_status(cwd_contains: str | None = None, include_recent_closed: int = 0)
         except ValueError:
             pass  # a brand-new window may not have a transcript yet
     rows = [_deck_row(sid, v, files.get(sid), now, watched) for sid, v in reg.items()]
+    rows += _startup_rows(reg, now)  # opened by fleetdeck, not registered: maybe stopped on a startup question
     n_closed = max(0, min(int(include_recent_closed or 0), 20))
     if n_closed:
         cands = sorted(state.PROJECTS_DIR.glob("*/*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
@@ -1084,7 +1138,7 @@ def deck_status(cwd_contains: str | None = None, include_recent_closed: int = 0)
         counts[r["state"]] = counts.get(r["state"], 0) + 1
     return {"windows": rows, "counts": counts, "running_tasks": tasks,
             "needs_attention": [r["window_name"] or r["session_id"][:8] for r in rows
-                                if r["state"] in ("waiting_for_approval", "waiting_for_user")],
+                                if r["state"] in ("waiting_for_approval", "waiting_for_startup_prompt", "waiting_for_user")],
             "elapsed_ms": int((time.time() - t0) * 1000)}
 
 
@@ -1212,6 +1266,12 @@ def open_cli_window(
     - settings_profile: (optional) name of a Claude Code settings profile the user set up for this server (e.g. hooks,
       extra permission rules), passed to the window with --settings. Only names of existing profiles are accepted —
       self_check's config.settings_profiles lists them; settings can't be passed directly. Omit for the usual settings.
+    - MCP servers: the window loads none by default (--strict-mcp-config: no .mcp.json servers, no startup questions about
+      them). A settings profile's mcp_servers are given to the window. The result's mcp says which. The server can set
+      FLEETDECK_WINDOW_MCP=inherit to let windows follow the user's .mcp.json files as before.
+    - If the window doesn't register in time, state="waiting_for_startup_prompt" with startup_prompt means it may be
+      stopped on a Claude Code startup question (folder trust, MCP servers). Pass startup_prompt.note on to the user:
+      only they can answer it, in that window or through Remote Control.
     - Result: session_id and target_label (pass as-is to send_to_session), opened (whether the window registration was confirmed), reply,
       remote_control (whether it was requested). When it opened as a tab, tab_note says where it is (an existing window's new
       tab, earlier sessions in the other tabs, how to switch tabs, an estimated tab number only when the
@@ -1229,6 +1289,7 @@ def open_cli_window(
         raise ValueError("invalid model name")
     wd = policy._check_cwd(cwd)
     profile = policy._load_settings_profile(settings_profile) if settings_profile else None
+    mcp_servers = policy._profile_mcp_servers(settings_profile) if settings_profile else {}
     nm = state._norm(name or "")[:_NAME_MAX] if name else ""
     nm = _unique_name(nm) if nm else _suggest_name(prompt)
     if placement not in ("tab", "window"):
@@ -1251,6 +1312,8 @@ def open_cli_window(
     if profile is not None:
         settings_arg = json.dumps(profile, separators=(",", ":"))  # inline JSON, one argument, no file written
         cl += ["--settings", settings_arg]
+    mcp_args, mcp_file = claude._window_mcp_args(sid, mcp_servers)  # default: --strict-mcp-config (no .mcp.json questions)
+    cl += mcp_args
     cl += ["--", prompt]
     cl = terminals._shell_wrap(cl)
     session_env = terminals._session_env()
@@ -1284,8 +1347,9 @@ def open_cli_window(
     # no prompt in the log: the first instruction is replaced in the logged argv
     state._log("open_window", sid=sid, at=time.strftime("%Y-%m-%dT%H:%M:%S%z"), cwd=str(wd), name=nm, mode=permission_mode,
                adapter=adapter, as_tab=as_tab, terminal_was_running=was_running, launch=launch, layout=layout,
-               settings_profile=settings_profile,
-               argv=["<prompt>" if a == prompt else f"<settings:{settings_profile}>" if a == settings_arg else a
+               settings_profile=settings_profile, window_mcp=claude._window_mcp_mode(), mcp_servers=sorted(mcp_servers),
+               argv=["<prompt>" if a == prompt else f"<settings:{settings_profile}>" if a == settings_arg
+                     else f"<mcp-config:{','.join(sorted(mcp_servers))}>" if mcp_file and a == str(mcp_file) else a
                      for a in run_argv])
     tab_note = terminals._tab_note(adapter, layout) if as_tab else None
     launched = time.time()
@@ -1294,7 +1358,8 @@ def open_cli_window(
                                                                 where=terminals._tab_note(adapter, layout, short=True)
                                                                 if as_tab else None), notify)
     try:
-        state._opened_save(sid, prompt, terminal=adapter, tmux_target=tmux_target, settings_profile=settings_profile)
+        state._opened_save(sid, prompt, terminal=adapter, tmux_target=tmux_target, settings_profile=settings_profile,
+                           name=nm, cwd=str(wd))
     except OSError as e:
         state._log("opened_save_error", error=str(e))
     deadline = time.time() + max(0, min(wait_seconds, 50))
@@ -1311,6 +1376,7 @@ def open_cli_window(
            "remote_control": rc}
     if settings_profile:
         out["settings_profile"] = settings_profile
+    out["mcp"] = {"mode": claude._window_mcp_mode(), "servers": sorted(mcp_servers)}
     if rc:
         out["remote_control_note"] = (f'Find it as "{nm}" in the Claude app\'s Code tab or at claude.ai/code. '
                                       "The window shows \"/rc active\" once connected.")
@@ -1332,6 +1398,11 @@ def open_cli_window(
     else:
         out.update({"opened": "unknown",
                     "note": "The window registration isn't visible yet. Check with the user that the window appeared, and shortly look for this session_id with list_cli_sessions(open_only=true)."})
+        sp = claude._startup_prompt_view(sid, state._opened_load().get(sid)) if wait_seconds > 0 else None
+        if sp:
+            out["state"] = sp.pop("state")
+            out["startup_prompt"] = sp
+            out["note"] = sp["note"] + " Check deck_status or get_reply(session_id) once it has been answered."
     return out
 
 
@@ -1349,6 +1420,7 @@ def _config_report() -> dict:
     cbin, csrc = claude._claude_bin_source()
     return {
         "remote_control_default": state._setting(claude._remote_control_wanted(None), "REMOTE_CONTROL"),
+        "window_mcp": state._setting(claude._window_mcp_mode(), "WINDOW_MCP"),
         "delivery": state._setting(claude._delivery_mode(), "DELIVERY"),
         "confirm": state._setting(state.CONFIRM_MODE, "CONFIRM"),
         "allowed_roots": state._setting([str(r) for r in policy._allowed_roots()], "ALLOWED_ROOTS"),

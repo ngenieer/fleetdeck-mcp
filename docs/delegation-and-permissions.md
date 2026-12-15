@@ -145,13 +145,14 @@ Refusal rules, checked on every load (a refused profile opens nothing):
 | Name: `[a-z0-9][a-z0-9_-]{0,39}` | no paths, no `..` |
 | Folder and file owned by the user, not writable by group/others | only the user can define what a window may do |
 | At most 64 KiB, valid JSON object | |
-| Top-level keys: only `hooks`, `permissions` (allowlist) | `env`, `apiKeyHelper`, `skipDangerousModePermissionPrompt`, MCP/plugin settings, status line, … could widen a window or run code outside the hook model |
+| Top-level keys: only `hooks`, `permissions`, and fleetdeck's own `fleetdeck` and `mcp_servers` (allowlist) | `env`, `apiKeyHelper`, `skipDangerousModePermissionPrompt`, MCP/plugin settings, status line, … could widen a window or run code outside the hook model |
 | `permissions` keys: only `allow`, `ask`, `deny`, `defaultMode` | `additionalDirectories` widens file access |
 | `permissions.defaultMode` in `acceptEdits`, `auto`, `manual`, `dontAsk`, `plan` | `bypassPermissions` (or any unknown mode) skips permission checks |
 | `permissions.allow` passes the same checks as `run_task`'s `allowed_tools` (README: Security policy), with the same lift variables | refuses `Bash`, `Bash(*)`, wildcard tool names, shells with `-c`, wrappers with wildcards, `Write(~/**)`, … |
 | `allow`/`ask`/`deny` are lists of strings; `hooks` is an object | |
 | Every `PreToolUse` hook handler has `"onFailure": "block"`, unless the profile is marked as a test profile | a PreToolUse hook can return `allow`; when it fails or times out Claude Code lets the call through (fail-open, check 2). With `block`, a broken hook stops the call instead (check 3) |
 | Optional `"fleetdeck": {"test_profile": true}` — the only key allowed under `fleetdeck`, a boolean | marks a profile made to test hook behavior; removed before the settings reach Claude Code |
+| Optional `mcp_servers` (fleetdeck's key, never sent with `--settings`): an object of at most 20 servers in `.mcp.json`'s `mcpServers` shape — stdio `command`/`args`/`env`, or `type` `http`/`sse` with `url`/`headers`; no other keys. With `env` or `headers` the file must also not be readable by group/others (`chmod 600`) | see "MCP servers in fleetdeck windows" below; errors name servers and keys, never values |
 
 Why a marker in the file, not a name rule (e.g. names starting with `hooktest`): the exception is visible where the
 profile is defined, a name can't silently opt out, and renaming a test profile doesn't change what it may do.
@@ -160,6 +161,86 @@ events aren't checked: their failure doesn't let a tool call skip permission che
 
 Limit: a hook can return `allow`, and hook scripts aren't analyzed. That is why profiles (and the scripts they name)
 must be the user's own files; the server never creates one.
+
+## MCP servers in fleetdeck windows (12-15)
+
+**Rule: a window opened by `open_cli_window` loads no MCP servers unless its settings profile lists them.** The window
+starts with `--strict-mcp-config`; a profile's `mcp_servers` are added with `--mcp-config <file>`. `run_task` and the
+helper `claude -p` runs were already strict and are unchanged.
+
+### Why (investigation of 12-15)
+
+Three windows were opened in `~/Projects/fleetdeck-hooktest` with the same `grant` profile and the same arguments:
+
+| Time | Window | What happened |
+|---|---|---|
+| 08:53 | dialog-test | opened without a question |
+| 10:33 | phone-test | stopped on "enable the local MCP servers (connectors)?"; the user answered |
+| 10:50 | startup-test | stopped on the folder trust question with "⚠ This folder pre-approves MCP servers. Trusting this folder loads .claude/settings.local.json and .mcp.json here or above (MCP servers)."; the user chose No, exit |
+
+What was on disk:
+
+- `~/Projects/.mcp.json` (since 2026-08-22) defines `miriboa-ops` and `chrome-devtools`. Claude Code looks for
+  `.mcp.json` in the folder **and above**, so every window under `~/Projects` sees it. None in the folder itself or `~`.
+- `~/Projects/fleetdeck-hooktest/.claude/settings.local.json` was **created at 10:34:06**, right after the 10:33 answer,
+  holding only `enabledMcpjsonServers: ["miriboa-ops", "chrome-devtools"]` — the answer to the MCP question, written by
+  Claude Code.
+- `~/.claude.json` → the folder's own entry has `hasTrustDialogAccepted: false`; `~/Projects` has `true`. The folder
+  had been opening on the inherited trust of `~/Projects`.
+
+Reading: once the folder's own `settings.local.json` pre-approved MCP servers, Claude Code asked for trust of the folder
+itself (it never had any), with the "pre-approves MCP servers" warning. Not explained: why the 08:53 window got no MCP
+question although `~/Projects/.mcp.json` already existed and the arguments were the same (possibly a Claude Code update
+in between — not confirmed). Either way, both questions appear **before the session registers**, so fleetdeck saw no
+registry entry and no transcript and the window just sat there.
+
+### What fleetdeck does
+
+- `--strict-mcp-config` on every window: per `claude --help` (2.1.347) it uses "only MCP servers from --mcp-config,
+  ignoring all other MCP configurations". `FLEETDECK_WINDOW_MCP=inherit` turns this off (windows follow `.mcp.json`
+  and its questions, as before 12-15); any other value means `strict`. `self_check` → `config.window_mcp`.
+- A profile's `mcp_servers` are written to `~/.local/state/fleetdeck/mcp-configs/<session_id>.json` (file 0600, folder
+  0700) as `{"mcpServers": …}` and passed as `--mcp-config <path>`. Not inline: `env` and `headers` usually hold
+  tokens, and argv shows in `ps` and terminal titles. Files older than a day are removed at the next window open.
+  The log records server names (`mcp_servers`, `<mcp-config:names>` in argv), never the definitions.
+- Server *names* only (e.g. "the user's `miriboa-ops`") are not supported: resolving them would mean reading the user's
+  `.mcp.json` / `~/.claude.json`. Copy the definition into the profile instead.
+- fleetdeck never changes the user's `.mcp.json`, `.claude/settings.local.json` or `~/.claude.json`.
+- The result's `mcp` is `{"mode": "strict"|"inherit", "servers": [names]}`.
+
+### A window that doesn't register: `waiting_for_startup_prompt`
+
+Folder trust (e.g. a folder outside any trusted parent) can't be skipped for an interactive window without changing the
+user's settings (`claude --help` only skips it for `-p` / non-TTY output), so fleetdeck reports it instead:
+
+- `open_cli_window`: if the window hasn't registered within `wait_seconds`, the result has
+  `state: "waiting_for_startup_prompt"` and `startup_prompt` (`certainty`, `since_open_s`, `note`). The note: it may be
+  the folder trust question or the MCP server question; answer it in that window or through Remote Control.
+- `get_reply` returns `reply_status: "waiting_for_startup_prompt"` instead of the "No transcript" error, and
+  `deck_status` lists the window with that state (sorted with `waiting_for_user`, in `needs_attention`).
+- Reported only for windows fleetdeck opened in the last 30 minutes, with no registry entry and no transcript, whose
+  `claude --session-id <id>` process is still running (`pgrep`; if that can't be checked, it stays a possibility).
+  "No, exit" ends the process, so a refused window drops out.
+- `certainty: "possible"` by default. With tmux the screen is read (`tmux capture-pane`) and the question named:
+  `certainty: "seen"`, `question: "folder_trust"|"mcp_servers"`, plus `mcp_preapproved_folder: true` when the trust
+  question carries the pre-approval warning. Other terminals' screens can't be read.
+- Notification: yes, once. If notifications are on, the window's completion watch sends one
+  `waiting_for_startup_prompt` notice (urgent) 45 s after opening when the window still isn't registered, then keeps
+  watching as usual. Reason: the window waits for the user and nothing else will tell them; once only, because it is a
+  guess for most terminals.
+
+### Checking it for real (not run by the tests: they open no window)
+
+1. Keep `~/Projects/.mcp.json` and the folder's `.claude/settings.local.json` as they are.
+2. `open_cli_window(cwd="~/Projects/fleetdeck-hooktest", settings_profile="grant", …)` with the default
+   (`FLEETDECK_WINDOW_MCP` unset). Expect: no MCP question, `opened: true`, `mcp.mode: "strict"`, and `/mcp` in the
+   window lists no servers.
+3. Whether the folder trust question with "pre-approves MCP servers" also disappears is **not confirmed**:
+   `--strict-mcp-config` ignores the MCP configuration, but the trust check reads `settings.local.json` itself. If it
+   still appears, the result should show `waiting_for_startup_prompt`; record that here.
+4. A profile with `mcp_servers: {"miriboa-ops": …}`: the window's `/mcp` lists only that server, and
+   `~/.local/state/fleetdeck/mcp-configs/<session_id>.json` is mode 0600.
+5. `FLEETDECK_WINDOW_MCP=inherit`: the old behavior comes back (the MCP question, if `.mcp.json` servers are unanswered).
 
 ## Client-side confirmation can be skipped
 
