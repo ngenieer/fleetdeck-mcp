@@ -1,9 +1,11 @@
 """One-time grants for hard-to-undo actions (docs/grant-action.md), and the `fleetdeck-grant-hook` program.
 
 The server writes a grant when the owner approves `grant_action`; the hook — a Claude Code PreToolUse hook in windows
-opened with a grant profile — allows a matching command once and deletes the grant. First (and only) action:
-`git push`, compared on repository, remote (name and URL) and branch; force pushes, branch deletion, --mirror and
---prune are always denied.
+opened with a grant profile — allows a matching command once and deletes the grant. Actions:
+- `git push`, compared on repository, remote (name and URL) and branch; force pushes, branch deletion, --mirror and
+  --prune are always denied.
+- `git merge <source>` into the branch the window is on, compared on repository, current branch (`into`) and the
+  source's tip commit pinned at the request (docs/grant-action.md §12).
 
 Standard library only, and nothing from the rest of the package: the hook starts for every Bash call in such a
 window, so it must start fast and must not depend on the server's settings (the window's environment has no
@@ -25,7 +27,8 @@ from pathlib import Path
 
 GRANT_TTL = 600  # seconds (owner decision G10)
 GIT_PUSH = "git_push"
-ACTIONS = (GIT_PUSH,)
+GIT_MERGE = "git_merge"
+ACTIONS = (GIT_PUSH, GIT_MERGE)
 HOOK_PROGRAM = "fleetdeck-grant-hook"
 _LOG_MAX = 1024 * 1024
 _SID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
@@ -97,6 +100,11 @@ def _norm_word(w: str) -> str:
 def _push_segments(cmd: str) -> list[list[str]]:
     """For every `git … push …` in the command (also inside compound commands, `sh -c "…"`, quotes or escapes),
     the words after `push`. A rough reading on purpose: it is used to deny and to ask, never to allow."""
+    return _git_segments(cmd, "push")
+
+
+def _git_segments(cmd: str, sub: str) -> list[list[str]]:
+    """The words after `<sub>` for every `git … <sub> …` in the command (rough, as _push_segments)."""
     out = []
     for seg in _SEGMENT_SPLIT.split(cmd):
         words = [_norm_word(w) for w in seg.split()]
@@ -106,7 +114,7 @@ def _push_segments(cmd: str) -> list[list[str]]:
             j = i + 1
             while j < len(words) and words[j].startswith("-"):
                 j += 2 if words[j] in _GLOBAL_WITH_ARG else 1
-            if j < len(words) and words[j] == "push":
+            if j < len(words) and words[j] == sub:
                 out.append(words[j + 1:])
     return out
 
@@ -165,8 +173,65 @@ def parse_simple_push(cmd: str) -> tuple[dict | None, str | None]:
     return {"remote": remote, "branch": branch}, None
 
 
-# `cd <dir> && git push <remote> <branch>`: the one compound form a grant accepts (the folder is checked in decide).
+_MERGE_OPTS = {"--no-ff", "--ff-only", "--no-edit"}
+# Not a merge of new work: finishing or abandoning one in progress follows the window's normal rules.
+_MERGE_CONTROL = {"--abort", "--continue", "--quit"}
+
+
+def parse_simple_merge(cmd: str) -> tuple[dict | None, str | None]:
+    """The form a merge grant can allow: `git merge [--no-ff | --ff-only] [--no-edit] <source>`, nothing else (no -m,
+    --squash, -s/-X, --allow-unrelated-histories, several sources). → ({"source"}, None), or (None, why not)."""
+    if any(c in _UNSAFE_CHARS for c in cmd):
+        return None, "the command uses shell syntax (operators, substitutions, globs, escapes or several commands)"
+    try:
+        words = shlex.split(cmd)
+    except ValueError:
+        return None, "the command can't be parsed"
+    if len(words) < 2 or words[0] != "git" or words[1] != "merge":
+        return None, "only a plain `git merge <source>` can use a grant (no `git -C`, `-c` or other options before merge)"
+    pos: list[str] = []
+    opts: set[str] = set()
+    for w in words[2:]:
+        if w.startswith("-"):
+            if pos or w not in _MERGE_OPTS:
+                return None, f"option {w} isn't accepted with a merge grant"
+            opts.add(w)
+        else:
+            pos.append(w)
+    if {"--no-ff", "--ff-only"} <= opts:
+        return None, "--no-ff and --ff-only together"
+    if len(pos) != 1:
+        return None, "exactly one source branch: git merge <source>"
+    if not valid_branch(pos[0]):
+        return None, "source branch name not accepted"
+    return {"source": pos[0]}, None
+
+
+# `cd <dir> && git push <remote> <branch>` / `cd <dir> && git merge <source>`: the one compound form a grant accepts
+# (the folder is checked in decide).
 _CD_PUSH = re.compile(r"\s*cd\s+(?P<dir>[^;&|<>$`(){}\\!#*?\[\]\n\r]+?)\s*&&\s*(?P<push>git\s+push\b.*)", re.S)
+_CD_MERGE = re.compile(r"\s*cd\s+(?P<dir>[^;&|<>$`(){}\\!#*?\[\]\n\r]+?)\s*&&\s*(?P<push>git\s+merge\b.*)", re.S)
+
+
+def _cd_word(m) -> str | None:
+    try:
+        words = shlex.split(m["dir"])
+    except ValueError:
+        return None
+    if len(words) != 1 or words[0].startswith("-") or ("~" in words[0] and not (words[0] == "~" or
+                                                                              (words[0].startswith("~/") and "~" not in words[0][1:]))):
+        return None
+    return words[0]
+
+
+def parse_cd_merge(cmd: str) -> dict | None:
+    """`cd <dir> && <simple merge>` → {"source", "cd"}, else None (same folder rules as parse_cd_push)."""
+    m = _CD_MERGE.fullmatch(cmd)
+    word = _cd_word(m) if m else None
+    if not word:
+        return None
+    params, _ = parse_simple_merge(m["push"])
+    return {**params, "cd": word} if params else None
 
 
 def parse_cd_push(cmd: str) -> dict | None:
@@ -197,8 +262,9 @@ def cd_target(word: str, cwd: str | None) -> str | None:
 
 
 def classify(cmd: str, aliases=lambda: set()) -> tuple[str, object]:
-    """→ ("deny", reason) | ("push", params) | ("push_other", reason) | ("alias", reason) | ("none", None).
-    params may carry "cd" (the folder of a `cd <dir> && git push …`; decide checks it).
+    """→ ("deny", reason) | ("push", params) | ("push_other", reason) | ("merge", params) | ("merge_other", reason)
+    | ("alias", reason) | ("none", None).
+    params may carry "cd" (the folder of a `cd <dir> && git push|merge …`; decide checks it).
     `aliases` returns the git alias names configured where the command runs (called only when needed)."""
     why = force_reason(cmd)
     if why:
@@ -211,6 +277,15 @@ def classify(cmd: str, aliases=lambda: set()) -> tuple[str, object]:
         return "push", cd_push
     if _push_segments(cmd):
         return "push_other", not_simple
+    merges = [r for r in _git_segments(cmd, "merge") if not (set(r) & _MERGE_CONTROL)]
+    if merges:
+        params, not_simple = parse_simple_merge(cmd)
+        if params:
+            return "merge", params
+        cd_merge = parse_cd_merge(cmd)
+        if cd_merge:
+            return "merge", cd_merge
+        return "merge_other", not_simple
     try:
         words = shlex.split(cmd)
     except ValueError:
@@ -247,6 +322,27 @@ def remote_push_url(repo: str | Path, remote: str) -> str | None:
     return _git(["remote", "get-url", "--push", remote], repo) or None
 
 
+def current_branch(repo: str | Path | None) -> str | None:
+    """The branch checked out in `repo` (None when detached or not a repository)."""
+    return _git(["symbolic-ref", "--quiet", "--short", "HEAD"], repo) if repo else None
+
+
+def branch_tip(repo: str | Path | None, branch: str) -> str | None:
+    """The commit `git merge <branch>` would take: the local branch's tip, and only when the bare name resolves to
+    that same commit (a tag or another ref of the same name, which git prefers, makes it None)."""
+    if not repo or not valid_branch(branch):
+        return None
+    local = _git(["rev-parse", "--verify", "--quiet", f"refs/heads/{branch}^{{commit}}"], repo)
+    dwim = _git(["rev-parse", "--verify", "--quiet", f"{branch}^{{commit}}"], repo)
+    return local if local and local == dwim else None
+
+
+def commits_between(repo: str | Path, into: str, source: str) -> int | None:
+    """How many commits of `source` aren't in `into` yet."""
+    out = _git(["rev-list", "--count", f"refs/heads/{into}..refs/heads/{source}"], repo)
+    return int(out) if out and out.isdigit() else None
+
+
 def git_aliases(cwd: str | Path | None) -> set[str]:
     out = _git(["config", "--get-regexp", r"^alias\."], cwd) if cwd and Path(cwd).is_dir() else None
     return {line.split()[0][len("alias."):] for line in (out or "").splitlines() if line.startswith("alias.")}
@@ -281,12 +377,36 @@ def _load(p: Path) -> dict | None:
 
 def new_record(*, session_id: str, window_pid: int | None, window_proc_start: str | None, repo: str, remote: str,
                remote_url: str, branch: str, approved_via: str, now: float | None = None) -> dict:
+    return _record(GIT_PUSH, {"remote": remote, "remote_url_sha256": url_digest(remote_url), "branch": branch,
+                              "force": False},
+                   session_id=session_id, window_pid=window_pid, window_proc_start=window_proc_start, repo=repo,
+                   approved_via=approved_via, now=now)
+
+
+def new_merge_record(*, session_id: str, window_pid: int | None, window_proc_start: str | None, repo: str,
+                     source: str, into: str, source_sha: str, commits: int | None, approved_via: str,
+                     now: float | None = None) -> dict:
+    return _record(GIT_MERGE, {"source": source, "into": into, "source_sha": source_sha, "commits": commits},
+                   session_id=session_id, window_pid=window_pid, window_proc_start=window_proc_start, repo=repo,
+                   approved_via=approved_via, now=now)
+
+
+def _record(action: str, params: dict, *, session_id, window_pid, window_proc_start, repo, approved_via, now) -> dict:
     now = time.time() if now is None else now
     return {"v": 1, "grant_id": uuid.uuid4().hex, "session_id": session_id,
             "window_pid": window_pid, "window_proc_start": window_proc_start, "repo": os.path.realpath(repo),
-            "action": GIT_PUSH,
-            "params": {"remote": remote, "remote_url_sha256": url_digest(remote_url), "branch": branch, "force": False},
+            "action": action, "params": params,
             "created_at": now, "expires_at": now + GRANT_TTL, "approved_via": approved_via}
+
+
+def grant_command(r: dict) -> str | None:
+    """The exact command a grant record allows, as the window should run it."""
+    p = r.get("params") or {}
+    if r.get("action") == GIT_PUSH and p.get("remote") and p.get("branch"):
+        return f"git push {p['remote']} {p['branch']}"
+    if r.get("action") == GIT_MERGE and p.get("source"):
+        return f"git merge --no-ff --no-edit {p['source']}"
+    return None
 
 
 def write_grant(root, record: dict) -> Path:
@@ -436,20 +556,23 @@ def read_log(root, sid: str | None = None, since: float | None = None, limit: in
 # ---------------------------------------------------------------------------
 
 def _exact_form_reason(live: list[dict], why: str) -> str:
-    """The deny reason when this window holds a live grant but the push isn't in the form a grant allows. The model
-    sees it (docs/grant-action.md Check 3), so it can retry in the exact form — no prompt for the owner to misread."""
-    forms = []
-    for g in live:
-        p = g.get("params") or {}
-        if g.get("action") == GIT_PUSH and p.get("remote") and p.get("branch"):
-            forms.append((f"git push {p['remote']} {p['branch']}", g.get("repo") or ""))
+    """The deny reason when this window holds a live grant but the push or merge isn't in the form a grant allows.
+    The model sees it (docs/grant-action.md Check 3), so it can retry in the exact form — no prompt for the owner to
+    misread."""
+    forms = [(c, g.get("repo") or "", g) for g in live if (c := grant_command(g))]
+    merge = bool(forms) and forms[0][2].get("action") == GIT_MERGE
+    what = "merge" if merge or (not forms and "merge" in why) else "push"
     if not forms:
-        return f"fleetdeck: {why}. Run the push as a plain `git push <remote> <branch>`, alone."
-    allowed = "; ".join(f"`{c}` in {shlex.quote(r)}" for c, r in forms)
-    c, r = forms[0]
-    return (f"fleetdeck: not run — {why}. This is not the owner refusing the push: this window holds a one-time grant "
+        plain = "`git merge <source>`" if what == "merge" else "`git push <remote> <branch>`"
+        return f"fleetdeck: {why}. Run the {what} as a plain {plain}, alone."
+    allowed = "; ".join(f"`{c}` in {shlex.quote(r)}" for c, r, _ in forms)
+    c, r, g = forms[0]
+    extra = ("`-u` is fine" if not merge else
+             f"`--ff-only` instead of `--no-ff`, or no `--no-edit`, are fine; the window must be on branch "
+             f"`{(g.get('params') or {}).get('into')}`")
+    return (f"fleetdeck: not run — {why}. This is not the owner refusing the {what}: this window holds a one-time grant "
             f"for exactly {allowed}. Run exactly `{c}` as its own command, with nothing before or after it (no &&, ;, "
-            f"pipes, `git -C` or extra options; `-u` is fine) — the grant then lets it through without a prompt. "
+            f"pipes, `git -C` or extra options; {extra}) — the grant then lets it through without a prompt. "
             f"Also accepted: `cd {shlex.quote(r)} && {c}`.")
 
 
@@ -460,14 +583,17 @@ def decide(root, sid: str | None, cwd: str | None, cmd: str, now: float | None =
         return None
     if kind == "deny":
         return {"decision": "deny", "reason": f"fleetdeck: {info}. Never allowed through a grant."}
-    live = live_grants(root, sid, now) if sid else []
-    if kind == "push" and "cd" in info:  # only into the granted repository's own folder, exactly
+    action = GIT_MERGE if kind.startswith("merge") else GIT_PUSH
+    live = [g for g in (live_grants(root, sid, now) if sid else []) if g.get("action") == action]
+    if kind in ("push", "merge") and "cd" in info:  # only into the granted repository's own folder, exactly
         word = info.pop("cd")
         target = cd_target(word, cwd)
         if target and target in {g.get("repo") for g in live} and git_toplevel(target) == target:
             cwd = target
         else:
-            kind, info = "push_other", f"`cd {word}` doesn't go to the granted repository's folder"
+            kind, info = f"{kind}_other", f"`cd {word}` doesn't go to the granted repository's folder"
+    if kind.startswith("merge"):
+        return _decide_merge(root, sid, cwd, kind, info, live, now)
     if kind == "push_other" and live:
         return {"decision": "deny", "reason": _exact_form_reason(live, info)}
     if kind in ("push_other", "alias"):
@@ -499,6 +625,54 @@ def decide(root, sid: str | None, cwd: str | None, cmd: str, now: float | None =
     return {"decision": "ask", **base, "reason": f"fleetdeck: {why}. Approve here, or have the owner grant it with grant_action."}
 
 
+def _decide_merge(root, sid, cwd, kind: str, info, live: list[dict], now) -> dict | None:
+    """docs/grant-action.md §12.3: the same principle as for a push — without a live merge grant every merge is asked
+    (an allow rule mustn't merge into main unseen); with one, other forms are denied with the exact form."""
+    if not live:
+        why = info if kind == "merge_other" else "no live merge grant for this window"
+        return {"decision": "ask", "action": GIT_MERGE, **({"source": info["source"]} if kind == "merge" else {}),
+                "reason": f"fleetdeck: {why}. Approve here if intended, or have the owner grant it with grant_action."}
+    if kind == "merge_other":
+        return {"decision": "deny", "action": GIT_MERGE, "reason": _exact_form_reason(live, info)}
+    source = info["source"]
+    top = git_toplevel(cwd)
+    head = current_branch(top)
+    tip = branch_tip(top, source)
+
+    def matches(r: dict) -> bool:
+        p = r.get("params") or {}
+        return (r.get("action") == GIT_MERGE and r.get("session_id") == sid and p.get("source") == source
+                and top is not None and r.get("repo") == top and head is not None and p.get("into") == head
+                and tip is not None and p.get("source_sha") == tip)
+
+    rec = claim(root, sid, matches, now) if sid else None
+    base = {"action": GIT_MERGE, "source": source, "into": head}
+    if rec:
+        return {"decision": "allow", "grant_id": rec["grant_id"], **base,
+                "reason": f"fleetdeck: one-time grant {rec['grant_id'][:8]} for git merge {source} into {head} "
+                          f"(at {tip[:8]})"}
+    same = [g for g in live if (g.get("params") or {}).get("source") == source and g.get("repo") == top]
+    if same and tip is not None and (same[0].get("params") or {}).get("source_sha") == tip:
+        into = (same[0].get("params") or {}).get("into")
+        # right merge, wrong branch checked out: nothing new for the owner to judge — say how to retry
+        return {"decision": "deny", **base, "reason": (
+            f"fleetdeck: not run — the window is on {head or 'no branch (detached HEAD)'}, but the one-time grant is "
+            f"for merging {source} into {into}. This is not the owner refusing the merge. Switch to {into} first "
+            f"(`git switch {into}`; approve it in the window if asked), then run exactly "
+            f"`{grant_command(same[0])}` as its own command.")}
+    if top is None:
+        why = "not inside a git repository"
+    elif same and tip is None:
+        why = f"{source} doesn't resolve to one local branch (missing, or a tag of the same name)"
+    elif same:
+        why = (f"{source} moved since the owner approved it (now {tip[:8]}, approved "
+               f"{str((same[0].get('params') or {}).get('source_sha'))[:8]})")
+    else:
+        why = "the live merge grant is for another source branch or repository"
+    return {"decision": "ask", **base, "reason": f"fleetdeck: {why}. Approve here, or have the owner grant it again "
+                                                 "with grant_action."}
+
+
 def hook_main(argv: list[str] | None = None, stdin=None, stdout=None) -> int:
     ap = argparse.ArgumentParser(prog=HOOK_PROGRAM, description="fleetdeck grant hook (Claude Code PreToolUse)")
     ap.add_argument("--state", help="fleetdeck's state folder, when the server uses FLEETDECK_STATE")
@@ -515,7 +689,9 @@ def hook_main(argv: list[str] | None = None, stdin=None, stdout=None) -> int:
         if d is None:
             return 0
         log_event(root, {"session_id": sid, "decision": d["decision"], "grant_id": d.get("grant_id"),
-                         "remote": d.get("remote"), "branch": d.get("branch"), "reason": d["reason"]})
+                         "action": d.get("action", GIT_PUSH), "remote": d.get("remote"), "branch": d.get("branch"),
+                         **({"source": d.get("source"), "into": d.get("into")} if d.get("action") == GIT_MERGE else {}),
+                         "reason": d["reason"]})
         out.write(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": d["decision"],
                                                      "permissionDecisionReason": d["reason"]}}) + "\n")
         return 0
