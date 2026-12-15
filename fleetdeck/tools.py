@@ -209,6 +209,8 @@ def read_cli_session(
     - include_tool_output: also include tool output (command results, etc.). Off by default — output may
       contain secrets such as tokens or .env values, so turn it on only when needed.
     Subagent internals are left out.
+    Messages sent through send_to_session show as role=peer, from="fleetdeck"; when the sending conversation gave a
+    sender name (or its MCP client is known) the item also has sender = {sender, client} — a label, not verified.
     """
     f = claude._resolve_session(cli_session_id)
     last_n = max(1, min(last_n, 200))
@@ -360,6 +362,12 @@ _SEND_DOC_DIALOG = """Send a message to a Claude Code window that is open right 
       4 s) sends it instead. Result: stage = delivered | queued (waits behind that window's current work) | held
       (waits for the user's approval there; not resent) | not_seen; via names the path, fallback_reason why.
       The sender shows as "fleetdeck".
+    - sender: (optional) a short name for this conversation (max 40 characters, one line), so the receiving window, its
+      transcript, read_cli_session, get_reply and deck_status (instruction_sender) can tell which conversation sent it.
+      The MCP client's name is added automatically. Pick one name and keep using it in this conversation. It is a label
+      to tell senders apart, not verified and not a security boundary — any caller can write any name.
+      If a different sender messaged the same window within the last 10 minutes, the result has sender_warning
+      (the message is still sent).
     - notify: when the server has notifications configured, it pushes a notice when that window finishes answering
       (or stops for a confirmation). Default true; false = no notice for this message. The result then has a "notify" key.
     """
@@ -394,6 +402,12 @@ _SEND_DOC_PICKER = """Send a message to a Claude Code window that is open right 
       4 s) sends it instead. Result: stage = delivered | queued (waits behind that window's current work) | held
       (waits for the user's approval there; not resent) | not_seen; via names the path, fallback_reason why.
       The sender shows as "fleetdeck".
+    - sender: (optional) a short name for this conversation (max 40 characters, one line), so the receiving window, its
+      transcript, read_cli_session, get_reply and deck_status (instruction_sender) can tell which conversation sent it.
+      The MCP client's name is added automatically. Pick one name and keep using it in this conversation. It is a label
+      to tell senders apart, not verified and not a security boundary — any caller can write any name.
+      If a different sender messaged the same window within the last 10 minutes, the result has sender_warning
+      (the message is still sent).
     - notify: when the server has notifications configured, it pushes a notice when that window finishes answering
       (or stops for a confirmation). Default true; false = no notice for this message. The result then has a "notify" key.
     """
@@ -409,6 +423,7 @@ async def send_to_session(
     wait_seconds: int = 45,
     wait_reply_seconds: int = 40,
     notify: bool = True,
+    sender: str | None = None,
 ) -> dict:
 
     if not message or not message.strip():
@@ -419,6 +434,8 @@ async def send_to_session(
         raise ValueError("message can't contain <cross-session-message> tags (they clash with the message envelope)")
     if re.search(r"</?\s*(body|target)\s*>", message, re.I):
         raise ValueError("message can't contain <body> or <target> tags (they clash with the relay template)")
+    if re.search(r"\(\s*fleetdeck (sender|delivery note)\s*:", message, re.I):
+        raise ValueError("message can't contain '(fleetdeck sender: …)' or '(fleetdeck delivery note: …)' — the server adds those itself")
 
     opts = await anyio.to_thread.run_sync(_window_options)
     if not opts:
@@ -494,7 +511,9 @@ async def send_to_session(
             "So the message is not sent. Tell the user to type it into that window directly."
         )
 
-    full = message + claude.REPLY_NOTE
+    who = {"sender": claude._clean_label(sender), "client": claude._clean_label(_client_report(ctx).get("name"))}
+    full = message + claude._sender_line(who["sender"], who["client"]) + claude.REPLY_NOTE
+    others = await anyio.to_thread.run_sync(lambda: _other_senders(chosen["sid"], who)) if chosen.get("sid") else []
     sent_at = time.time()
     out = await anyio.to_thread.run_sync(lambda: delivery.deliver(chosen, full, wait_seconds))
     if out.get("delivered"):
@@ -517,6 +536,31 @@ async def send_to_session(
     out["chosen_by_user"] = chosen["label"]
     out["suggested"] = suggested["label"] if suggested else None
     out["changed_from_suggestion"] = bool(suggested) and chosen is not suggested
+    if who["sender"] or who["client"]:
+        out["sender"] = who
+    if others:
+        out["sender_warning"] = (
+            "Another conversation also messaged this window in the last "
+            f"{SENDER_OVERLAP_S // 60} minutes: " + "; ".join(
+                f"{o['sender'] or '(unnamed)'} via {o['client'] or '?'}" for o in others)
+            + ". Both instructions are in the window's queue; check with the user that they don't conflict. "
+            "(Sender names are labels, not verified.)")
+    return out
+
+
+SENDER_OVERLAP_S = 600  # different senders messaging one window within this many seconds → sender_warning
+
+
+def _other_senders(sid: str, who: dict) -> list[dict]:
+    """Distinct senders other than `who` that messaged window `sid` recently. Two labels differ when a field both
+    have (sender name, client name) differs; a missing field never counts as a difference."""
+    seen, out = set(), []
+    for o in claude._recent_senders(sid, SENDER_OVERLAP_S):
+        differs = any(o[k] and who[k] and o[k] != who[k] for k in ("sender", "client"))
+        key = (o["sender"], o["client"])
+        if differs and key not in seen:
+            seen.add(key)
+            out.append({"sender": o["sender"], "client": o["client"]})
     return out
 
 
@@ -527,6 +571,7 @@ def get_reply(cli_session_id: str, wait_seconds: int = 45) -> dict:
     For a window opened with open_cli_window that hasn't been sent a message yet, returns the answer to its first instruction.
     Also carries approval (a phone approval request for that window: pending or recently decided) when there is one.
     - cli_session_id: target_session_id from send_to_session's result, or session_id from open_cli_window (8+ leading characters).
+    sender (when present): {sender, client} of the conversation that sent the message being answered — a label, not verified.
     A window fleetdeck just opened that hasn't registered yet gives reply_status="waiting_for_startup_prompt" with startup_prompt
     (it may be stopped on a Claude Code startup question only the user can answer) instead of a "No transcript" error."""
     try:
@@ -581,7 +626,7 @@ def _startup_rows(reg: dict, now: float) -> list[dict]:
                      "cwd": op["cwd"].replace(home, "~", 1) if op.get("cwd") else None,
                      "state": "waiting_for_startup_prompt", "waiting_for": sp.get("question") or "startup question (possible)",
                      "last_instruction": state._deck_line(op.get("prompt"), 120), "instruction_from": "fleetdeck",
-                     "from_session": None, "since_instruction_s": sp["since_open_s"], "reply_first_line": None,
+                     "from_session": None, "instruction_sender": None, "since_instruction_s": sp["since_open_s"], "reply_first_line": None,
                      "remote_control": False, "fleetdeck_watch": False, "startup_prompt": sp})
     return rows
 
@@ -1208,6 +1253,7 @@ def _deck_row(sid: str, v: dict | None, f: Path | None, now: float, watched: set
         "last_instruction": scan.get("last_instruction"),
         "instruction_from": scan.get("instruction_from"),  # user / fleetdeck / other_session
         "from_session": scan.get("from_session"),
+        "instruction_sender": scan.get("instruction_sender"),  # {sender, client} of a fleetdeck message (a label, not verified)
         "since_instruction_s": int(now - at) if at else None,
         "reply_first_line": scan.get("reply_first_line"),
         "remote_control": bool(entry and entry.get("bridgeSessionId")),
@@ -1239,7 +1285,8 @@ def deck_status(cwd_contains: str | None = None, include_recent_closed: int = 0)
     Claude Code's folder trust or MCP server question — startup_prompt.note says what to tell the user) >
     working (longest-running first) > idle > closed.
     Per window: window_name, host (terminal app), cwd, state, last_instruction (first line) and who sent it
-    (instruction_from: user / fleetdeck / other_session, with from_session), since_instruction_s, reply_first_line
+    (instruction_from: user / fleetdeck / other_session, with from_session; for fleetdeck messages instruction_sender =
+    the sending conversation's label {sender, client}, not verified), since_instruction_s, reply_first_line
     (first line of the latest answer, ≤120 chars; no tool output), remote_control, fleetdeck_watch (a completion notice is pending); when present: turn_ended, grant, approval (a phone
     approval request for that window — pending, or decided in the last 10 minutes; only the server sees the answer).
     - cwd_contains: only windows whose folder contains this text.
