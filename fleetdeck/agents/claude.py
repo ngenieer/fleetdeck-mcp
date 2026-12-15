@@ -131,6 +131,10 @@ def _start(prompt: str, cwd: str | None, permission_mode: str | None,
             start_new_session=True,  # the task keeps running if the server dies; cancel kills the whole group
         )
     _procs[task_id] = p
+    # Reap it when it exits even if nobody polls its status, so it doesn't stay a zombie of the server. The entry stays
+    # in _procs (returncode set), so _is_running keeps trusting the Popen object rather than a pid that could be
+    # reused; the result itself is in stdout.json, written by the task, so reaping loses nothing.
+    terminals._reap_in_background(p)
     (d / "meta.json").write_text(json.dumps({
         "pid": p.pid, "cwd": cwd, "prompt": prompt,
         "started_at": datetime.now().isoformat(timespec="seconds"),
