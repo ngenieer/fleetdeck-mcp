@@ -1,6 +1,7 @@
 """Settings and process state shared by every layer (docs/adapters.md §3).
 
-Everything read from the environment at import lives here, after the legacy CLAUDE_CLI_MCP_* names are copied to
+Every agent-independent setting read from the environment at import lives here (an agent adapter's own folders
+live in that adapter, e.g. agents/claude.py), after the legacy CLAUDE_CLI_MCP_* names are copied to
 FLEETDECK_* (which must happen before any setting is read). Other modules refer to these values as `state.NAME`, never
 by copying them, so a value exists in one place only. Also: logging, the record of windows opened by fleetdeck, the
 registry of running completion-notice watches, small text helpers, and the code fingerprint for self_check."""
@@ -72,14 +73,8 @@ def _log(event: str, **kw) -> None:
 _CONFIRM_MODE_AT_START = os.environ.get("FLEETDECK_CONFIRM", "auto")
 
 
-# Where Claude Code keeps its transcripts, Desktop session records and open-window registry (read by agents/claude.py)
-PROJECTS_DIR = Path(os.environ.get("FLEETDECK_PROJECTS_DIR", Path.home() / ".claude/projects"))
-
-
-DESKTOP_SESSIONS_DIR = Path.home() / ".config/Claude/claude-code-sessions"
-
-
-CLI_REGISTRY_DIR = Path(os.environ.get("FLEETDECK_REGISTRY_DIR", Path.home() / ".claude/sessions"))  # one <pid>.json per running interactive Claude Code
+# Claude Code's own folders (PROJECTS_DIR, DESKTOP_SESSIONS_DIR, CLI_REGISTRY_DIR) live in the Claude adapter,
+# agents/claude.py (docs/adapters.md §3); they are read there at import, after _apply_legacy_env above has run.
 
 
 # Model of the helper session that relays messages when the adapter's direct delivery path can't be used
@@ -157,6 +152,29 @@ def _deck_line(text: str | None, n: int = 120) -> str | None:
 
 _watch_lock = threading.Lock()
 _watches: dict[str, dict] = {}  # watch key → {"source", "started"}
+# window session id → one check per running window watch (notify._watch_window): returns True once the watched reply
+# is done. The watch polls only every few seconds and then sends its notice, so it stays registered after the answer
+# ends; close_cli_window asks these checks instead of trusting the registration alone.
+_watch_checks: dict[str, list] = {}
+
+
+def _window_watch_pending(sid: str) -> bool:
+    """Whether a completion watch on window `sid` is still waiting for its answer. A watch that hasn't taken its first
+    look yet (no check registered) counts as pending; a check that fails counts as pending too."""
+    with _watch_lock:
+        n_watches = sum(1 for k in _watches if k.startswith(("open:", "msg:")) and k.split(":")[1] == sid)
+        checks = list(_watch_checks.get(sid, ()))
+    if not n_watches:
+        return False
+    if len(checks) < n_watches:
+        return True
+    for done in checks:
+        try:
+            if not done():
+                return True
+        except Exception:  # noqa: BLE001 — can't tell: stay on the safe side
+            return True
+    return False
 
 
 def _code_fingerprint() -> dict:
@@ -195,7 +213,8 @@ def _code_freshness() -> dict:
            "loaded_file_sha256": _LOADED_CODE["file_sha256"], "current_file_sha256": now["file_sha256"],
            "up_to_date": _LOADED_CODE["file_sha256"] == now["file_sha256"]}
     if not out["up_to_date"]:
-        out["note"] = ("server.py changed on disk since this server started; it is still running the old code. "
+        out["note"] = ("The server's code (the fleetdeck package or fleetdeck_mcp.py) changed on disk since this server "
+                       "started; it is still running the old code. "
                        "Restart the MCP client (e.g. quit and reopen Claude Desktop) to load the new code.")
     return out
 

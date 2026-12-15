@@ -106,7 +106,7 @@ def test_server_code_stale(monkeypatch):
     monkeypatch.setitem(state._LOADED_CODE, "file_sha256", "000000000000")
     monkeypatch.setitem(state._LOADED_CODE, "commit", "abc1234")
     sc = tools.self_check()["server_code"]
-    assert sc["up_to_date"] is False and "Restart the MCP client" in sc["note"] and sc["loaded_commit"] == "abc1234"
+    assert sc["up_to_date"] is False and "Restart the MCP client" in sc["note"] and "fleetdeck package" in sc["note"] and sc["loaded_commit"] == "abc1234"
 
 
 def test_legacy_env_names():

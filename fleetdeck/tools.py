@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import signal
 import subprocess
 import sys
 import time
@@ -19,7 +18,7 @@ from pydantic import Field, create_model
 
 from . import approval_channels, approvals, grants, policy, state, terminals
 from . import notify as notifications
-from .agents import claude, delivery
+from .agents import claude, delivery, registry
 
 
 class _LoggedFastMCP(FastMCP):
@@ -146,18 +145,7 @@ def list_tasks(limit: int = 10) -> list[dict]:
 @mcp.tool()
 def cancel_task(task_id: str) -> dict:
     """Stop a running task (SIGTERM to its process group)."""
-    d = claude._task_dir(task_id)
-    if not (d / "meta.json").exists():
-        return {"task_id": task_id, "status": "unknown"}
-    meta = json.loads((d / "meta.json").read_text())
-    if not claude._is_running(task_id, meta):
-        return claude._status(task_id)
-    (d / "cancelled").touch()
-    try:
-        os.killpg(meta["pid"], signal.SIGTERM)
-    except ProcessLookupError:
-        pass
-    return claude._wait(task_id, 5)
+    return claude._cancel(task_id)
 
 
 @mcp.tool()
@@ -178,11 +166,11 @@ def list_cli_sessions(
     Pass the session_id as cli_session_id to read_cli_session or cli_session_tools, or continue it with run_task(resume_session_id=...).
     Avoid continuing a session with open=true, though: its transcript would mix with the open window's.
     """
-    if not state.PROJECTS_DIR.exists():
+    if not claude.PROJECTS_DIR.exists():
         return []
     opened = claude._open_sessions()
-    labels = {o["sid"]: o["label"] for o in claude._window_options() if o["sid"]}
-    files = [f for f in state.PROJECTS_DIR.glob("*/*.jsonl") if claude._UUID.match(f.stem)]
+    labels = {o["sid"]: o["label"] for o in _window_options() if o["sid"]}
+    files = [f for f in claude.PROJECTS_DIR.glob("*/*.jsonl") if claude._UUID.match(f.stem)]
     if open_only:
         files = [f for f in files if f.stem in opened]
     files.sort(key=lambda p: (p.stem in opened, p.stat().st_mtime), reverse=True)
@@ -234,40 +222,7 @@ def read_cli_session(
             "Stopped reading to avoid returning wrong content: " + "; ".join(check["issues"])
         )
 
-    items: list[dict] = []
-    for r in recs:
-        if r.get("isSidechain"):
-            continue
-        ts = claude._local_ts(r.get("timestamp"))
-        t = r.get("type")
-        org = claude._peer_origin(r) or {}
-        if org:  # message sent by another session (SendMessage / inbox socket), incl. ones injected mid-turn
-            items.append({"t": ts, "role": "peer", "from": org.get("name"),
-                          "text": str(org.get("body") or "")[:cap]})
-        elif (u := claude._user_text(r)) is not None:
-            items.append({"t": ts, "role": "user", "text": u[:cap]})
-        elif t == "assistant":
-            content = (r.get("message") or {}).get("content") if isinstance(r.get("message"), dict) else None
-            if isinstance(content, str):  # survive a format change to plain text
-                content = [{"type": "text", "text": content}]
-            for b in content if isinstance(content, list) else []:
-                if not isinstance(b, dict):
-                    continue
-                if b.get("type") == "text" and str(b.get("text", "")).strip():
-                    items.append({"t": ts, "role": "claude", "text": b["text"][:cap]})
-                elif b.get("type") == "tool_use":
-                    inp = b.get("input") or {}
-                    desc = inp.get("description") or inp.get("command") or inp.get("file_path") \
-                        or inp.get("pattern") or inp.get("prompt") or ""
-                    items.append({"t": ts, "role": "tool", "text": f"{b.get('name')}: {str(desc)[:300]}"})
-        elif t == "user" and include_tool_output:
-            content = (r.get("message") or {}).get("content") if isinstance(r.get("message"), dict) else None
-            for b in content if isinstance(content, list) else []:
-                if isinstance(b, dict) and b.get("type") == "tool_result":
-                    c = b.get("content")
-                    if isinstance(c, list):
-                        c = "\n".join(x.get("text", "") for x in c if isinstance(x, dict))
-                    items.append({"t": ts, "role": "tool_output", "text": str(c)[:cap]})
+    items = claude._transcript_items(recs, include_tool_output, cap)
 
     last = items[-1]["role"] if items else None
     s = claude._summary(f)
@@ -324,6 +279,52 @@ def cli_session_tools(cli_session_id: str, include_tool_names: bool = False) -> 
         ],
         "pending_mcp_servers": ts["pending"],
     }
+
+
+def _window_options() -> list[dict]:
+    """Open windows that can receive a message, plus a description people can recognize (from the agent adapter's
+    open sessions, docs/adapters.md §3 — moved here from the Claude code once `Session` existed).
+    People can't recognize a window by its session ID (it isn't shown in the window). So the description is
+    window name · app · working folder · (the last instruction typed directly in that window); the ID is kept for the machine only.
+    stable_label = the part that doesn't change (name, app, folder) — checks compare only this.
+    label = stable_label + last instruction — the value shown to people."""
+    opts = []
+    for s in registry.get().discover(open_only=True, limit=_ALL_WINDOWS):
+        o = {"sid": s.session_id, "pid": s.pid, "host": s.host, "window_name": s.name,
+             "window_status": s.status if s.status != "unknown" else None, "window_waiting_for": s.waiting_for,
+             "window_cwd": s.cwd, **{k: v for k, v in s.extra.items() if k != "latest_input"}}
+        opts.append((o, s))
+    home = str(Path.home())
+    for o, s in opts:
+        cwd = (o.get("window_cwd") or "?").replace(home, "~")
+        # The session ID is not put in the human-facing description (it isn't shown in the window, so it's no clue).
+        # The server identifies the window by ID (sid); people recognize it by name, app, folder and last instruction.
+        stable = f"{(o.get('window_name') or '(no name)').strip()} — {o.get('host') or '?'} · {cwd}"
+        o["stable_label"] = stable
+        o["last_prompt"] = s.last_prompt
+        o["last_received"] = s.last_received
+        lt = s.extra.get("latest_input")
+        # show the more recent of what a person typed and what came from another session (so a window just messaged is recognizable)
+        tail_txt = ""
+        if lt:
+            tail_txt = (f" · last instruction “{state._norm(lt['text'])[:40]}”" if lt["kind"] == "typed"
+                        else f" · received message “{state._norm(lt['text'])[:40]}”")
+        o["recent_display"] = (("" if lt["kind"] == "typed" else "[received] ") + state._norm(lt["text"])[:50]) if lt else ""
+        busy = {"busy": " · working", "waiting": " · awaiting confirmation"}.get(o.get("window_status") or "", "")
+        o["label"] = stable + tail_txt + busy
+    # dropdown entries must be distinct: number duplicates (instead of showing IDs)
+    counts: dict[str, int] = {}
+    for o, _ in opts:
+        counts[o["label"]] = counts.get(o["label"], 0) + 1
+    seen_n: dict[str, int] = {}
+    for o, _ in opts:
+        if counts[o["label"]] > 1:
+            seen_n[o["label"]] = seen_n.get(o["label"], 0) + 1
+            o["label"] = f"{o['label']} (#{seen_n[o['label']]})"
+    return [o for o, _ in opts]
+
+
+_ALL_WINDOWS = 10_000  # discover() limit when every open window is wanted
 
 
 def _label_matches(given: str | None, opt: dict) -> bool:
@@ -419,7 +420,7 @@ async def send_to_session(
     if re.search(r"</?\s*(body|target)\s*>", message, re.I):
         raise ValueError("message can't contain <body> or <target> tags (they clash with the relay template)")
 
-    opts = await anyio.to_thread.run_sync(claude._window_options)
+    opts = await anyio.to_thread.run_sync(_window_options)
     if not opts:
         raise ValueError("No Claude Code window is open.")
 
@@ -620,7 +621,7 @@ async def close_cli_window(ctx: Context, target: str | None = None, target_label
     if not target or not target_label:
         raise ValueError("Both target (session_id) and target_label are required — values from deck_status or "
                          "list_cli_sessions(open_only=true), picked by the user.")
-    opts = await anyio.to_thread.run_sync(claude._window_options)
+    opts = await anyio.to_thread.run_sync(_window_options)
     try:
         sid = claude._session_id(target)
     except ValueError:
@@ -796,7 +797,7 @@ async def grant_action(ctx: Context, target: str, target_label: str, remote: str
     if not target or not target_label:
         raise ValueError("Both target (session_id) and target_label are required — values from deck_status or "
                          "list_cli_sessions(open_only=true).")
-    opts = await anyio.to_thread.run_sync(claude._window_options)
+    opts = await anyio.to_thread.run_sync(_window_options)
     try:
         sid = claude._session_id(target)
     except ValueError:
@@ -1027,7 +1028,7 @@ def _approve_close(rec: dict) -> dict:
     """Runs on Approve (poller thread): re-check the window, then close it with force."""
     w = rec["window"]
     sid = w["session_id"]
-    opt = next((o for o in claude._window_options() if o.get("sid") == sid), None)
+    opt = next((o for o in _window_options() if o.get("sid") == sid), None)
     entry = claude._registry_entry(sid)
     if opt is None or not _same_process(entry, w):
         return {"ok": False, "reason": "the window closed or changed since the request"}
@@ -1260,7 +1261,7 @@ def deck_status(cwd_contains: str | None = None, include_recent_closed: int = 0)
     rows += _startup_rows(reg, now)  # opened by fleetdeck, not registered: maybe stopped on a startup question
     n_closed = max(0, min(int(include_recent_closed or 0), 20))
     if n_closed:
-        cands = sorted(state.PROJECTS_DIR.glob("*/*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
+        cands = sorted(claude.PROJECTS_DIR.glob("*/*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
         for f in cands:
             if len([r for r in rows if r["state"] == "closed"]) >= n_closed:
                 break
@@ -1512,7 +1513,7 @@ def open_cli_window(
     opt = None
     while time.time() < deadline:
         if sid in claude._open_sessions_registry():
-            opt = next((o for o in claude._window_options() if o["sid"] == sid), None)
+            opt = next((o for o in _window_options() if o["sid"] == sid), None)
             break
         time.sleep(1)
     out = {"session_id": sid, "window_name": nm, "cwd": str(wd), "terminal": term[0],
@@ -1694,8 +1695,8 @@ def self_check(ctx: Context | None = None) -> dict:
     out["claude_binary"] = os.path.isfile(cbin) and os.access(cbin, os.X_OK)
     out["claude_binary_path"] = {"path": cbin, "from": csrc}
     out["registry"] = claude._registry_health()
-    files = sorted((f for f in state.PROJECTS_DIR.glob("*/*.jsonl") if claude._UUID.match(f.stem)),
-                   key=lambda p: p.stat().st_mtime, reverse=True)[:3] if state.PROJECTS_DIR.exists() else []
+    files = sorted((f for f in claude.PROJECTS_DIR.glob("*/*.jsonl") if claude._UUID.match(f.stem)),
+                   key=lambda p: p.stat().st_mtime, reverse=True)[:3] if claude.PROJECTS_DIR.exists() else []
     tchecks = []
     for f in files:
         recs, bad = claude._read_tail_counted(f, 1024 * 1024)
@@ -1704,7 +1705,7 @@ def self_check(ctx: Context | None = None) -> dict:
     worst = "broken" if any(c["status"] == "broken" for c in tchecks) else \
         "degraded" if any(c["status"] == "degraded" for c in tchecks) else "ok" if tchecks else "broken"
     out["transcripts"] = {"status": worst, "sampled": tchecks}
-    out["desktop_sessions_dir"] = state.DESKTOP_SESSIONS_DIR.exists()
+    out["desktop_sessions_dir"] = claude.DESKTOP_SESSIONS_DIR.exists()
     out["default_cwd"] = state._default_cwd_info()
     out["server_code"] = state._code_freshness()
     out["client"] = _client_report(ctx)

@@ -1,9 +1,11 @@
 # Agent adapters — design
 
-Status: **step 1 done** (ba1d3a2, merged to main) — the package split with no behavior change. Owner decisions of
+Status: **step 1 done** (ba1d3a2, merged to main) — the package split with no behavior change. **Step 2 done**
+(2026-12-15, branch `feat/adapter-phase2`, not merged yet) — the interface around the Claude code; what it covers and
+what it leaves for later is in §7. Owner decisions of
 2026-12-11 are recorded in §0; what comes next is tracked in [ROADMAP.md](../ROADMAP.md). Written 2026-12-11 against Claude Code 2.1.345, Codex CLI 0.141.0,
 Gemini CLI 0.41.2. Line numbers in §3 refer to `fleetdeck_mcp.py` at commit `d9de6ec` (3,099 lines, single module,
-14 MCP tools) — the last single-module version.
+14 MCP tools at the time; 15 today with `grant_action`) — the last single-module version.
 
 Goal: keep fleetdeck's tools and behavior exactly as they are for Claude Code, but split the code so that a second
 coding agent (Codex CLI, Gemini CLI, …) can be added as a plug-in without touching the MCP tools or the safety policy.
@@ -32,10 +34,10 @@ Related proposal: delegated instructions and one-time grants for windows fleetde
 ```
 ┌───────────────────────────────────────────────────────────────────────────┐
 │ MCP tool layer        run_task, get_task, list_tasks, cancel_task,         │
-│ (14 tools)            list_cli_sessions, read_cli_session, cli_session_tools│
+│ (15 tools)            list_cli_sessions, read_cli_session, cli_session_tools│
 │                       send_to_session, get_reply, suggest_window_setup,    │
 │                       open_cli_window, close_cli_window, deck_status,      │
-│                       self_check                                           │
+│                       grant_action, self_check                             │
 │  - argument validation, result keys (stable contract), tool docs           │
 │  - picks the agent adapter (by session → agent, or an `agent=` argument)    │
 ├───────────────────────────────────────────────────────────────────────────┤
@@ -164,11 +166,13 @@ mapping), human confirmation `_native_env`/`_native_dialog_available`/`_native_c
 `CONFIRM_MODE` (1287), `OPENED_FILE`/`_opened_*` (1869–1888), `_code_freshness` (2941). Notifications:
 2659–2914.
 
-Stays in the **tool layer**: the 14 `@mcp.tool` functions, their docstrings and result-key assembly,
+Stays in the **tool layer**: the 15 `@mcp.tool` functions (14 when this table was written, plus `grant_action`), their docstrings and result-key assembly,
 `_label_matches` (1401), `_deck_line`/`_deck_state`/`_deck_row` (2130–2221), `_unique_name`/`_suggest_name`
 (2290–2302), `_config_report` (2971), `_startup_check`/`main` (3081–3095). `_window_options` (1356) builds labels
 from Claude's open-window list; it moves to the tool layer once `Session` exists (step 2) and stays with the Claude
-code until then.
+code until then. **Moved (step 2, 2026-12-15)**: `tools._window_options` builds the labels from the adapter's
+`discover(open_only=True)` sessions; the Claude settings `PROJECTS_DIR`, `CLI_REGISTRY_DIR`, `DESKTOP_SESSIONS_DIR`
+now live in `agents/claude.py`.
 
 Already separate: terminal adapters (2380–2528) — becomes `fleetdeck/terminals.py` unchanged.
 
@@ -356,12 +360,33 @@ Each step keeps all tool names, arguments and result keys, and the full test sui
      function exists in exactly one place and replacing it (tests, monkeypatch) affects every caller.
    - Tests patch the module that defines a name; each patch is shown to take effect (a deliberately broken stub
      makes the test fail).
-   - A snapshot test of all 14 tools against a fake home and a fake `claude` is recorded **before** the move and must
-     match byte for byte after it.
+   - A snapshot test of every tool (14 then; 15 now — `grant_action` was added later and is in the snapshot) against
+     a fake home and a fake `claude` is recorded **before** the move and must match byte for byte after it.
 2. **Introduce the interface around Claude.** Add `fleetdeck/agents/base.py` (Protocol, dataclasses, errors,
    `Capabilities`). Make `agents/claude.py` implement it by wrapping today's functions; tools call
    `registry.get("claude")`. Snapshot test: every tool's result for a fixed fake environment is byte-identical
    before/after.
+   **Done (2026-12-15, branch `feat/adapter-phase2`)**, snapshot byte-identical. What was built and where it differs
+   from the plan above:
+   - `fleetdeck/agents/base.py` (Protocol, §2.1 shapes, `PermissionLevel`, `Capabilities`, §2.3 errors — all
+     subclasses of `AdapterError(ValueError)`, so tool texts stay the same), `fleetdeck/agents/registry.py`
+     (`get(name)`, refuses an unknown interface version), `ClaudeAdapter` / `claude.ADAPTER` wrapping today's
+     functions; tests in `tests/test_adapter_interface.py`.
+   - The tools call `registry.get()` only for their window list (`_window_options`, now in the tool layer and built
+     from `discover()` sessions). Everywhere else they still call `claude.*` functions directly, because those
+     results carry Claude-specific keys that the common shapes don't have (e.g. `helper_task_id`,
+     `target_status_before`, `state_hint`); turning every result into a common shape and back would change results.
+     That routing is left to step 4 (results get an `agent` key there anyway). `delivery.py` likewise still calls
+     `claude.deliver()` with the window dict.
+   - `launch` raises `AgentUnsupported`: `open_cli_window` still builds the claude argv and picks the terminal
+     itself; moving that into the adapter is separate work. `run` takes Claude's mode string; a `PermissionLevel` is
+     refused until step 3. `PermissionLevel.read_only` has no Claude mode chosen for it, so it isn't in
+     `capabilities().permission_levels`.
+   - Moved into the adapter: transcript parsing for `read_cli_session` (`_transcript_items`) and the body of
+     `cancel_task` (`_cancel`), so `read()` / `cancel()` share them with the tools.
+   - Claude-only folders (`PROJECTS_DIR`, `CLI_REGISTRY_DIR`, `DESKTOP_SESSIONS_DIR`) moved from `state.py` to
+     `agents/claude.py` (§3). This relaxes step 1's rule "settings read at import live in one module": adapter-owned
+     settings now live in their adapter; agent-independent ones stay in `state.py`.
 3. **Abstract permissions.** Policy layer hands adapters a `PermissionLevel`; Claude maps it to today's modes.
    `allowed_tools` stays Claude-only (D5); other adapters reject it with `AgentUnsupported`.
 4. **Session → agent routing.** Session ids get an agent namespace in results (`agent` key added; ids unchanged for

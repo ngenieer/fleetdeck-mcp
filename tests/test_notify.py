@@ -320,6 +320,52 @@ def test_refused_prompt_frees_close_and_is_reported():
           and "turn_ended" not in claude._wait_reply(SID, BODY, TS0, 1))
 
 
+# --- close_cli_window right after a reply ends (12-15: refused once as "completion watch running") ---------------
+def _wait_until(cond, timeout=3.0):
+    end = time.time() + timeout
+    while not cond() and time.time() < end:
+        time.sleep(0.01)
+    return cond()
+
+
+def test_close_is_not_refused_once_the_watched_reply_is_done():
+    """The watch polls every 5 s and then sends its notice, so it stays registered for a while after the answer ends.
+    close_cli_window must go by the reply itself, not by the watch still being registered."""
+    set_env(NOTIFY="webhook", WEBHOOK_URL="https://hooks4.local/x")
+    registry.clear()
+    registry[SID] = {"window_status": "busy"}
+    write(PEER)
+    key = f"msg:{SID}:2"
+    status = notify._start_watch(key, "send_to_session", lambda dl: notify._watch_window(
+        SID, "send_to_session", "my window", "please run the tests", BODY, TS0, None, dl, poll=5.0), True)
+    try:
+        check("the watch starts", status.startswith("watching"))
+        check("the watch has taken its first look", _wait_until(lambda: SID in state._watch_checks))
+        check("working (busy) → refused", policy._close_refusal({"sid": SID}, {"status": "busy"}, False, {SID: {}}))
+        check("registry idle but the reply isn't finished → still refused as watched",
+              "watching" in (policy._close_refusal({"sid": SID}, {"status": "idle"}, False, {SID: {}}) or ""))
+        append(ANSWER, TURN_END)
+        registry[SID] = {"window_status": "idle"}
+        check("the watch is still registered (it sleeps between polls)", key in state._watches)
+        check("reply done → close not refused, without waiting for the watch's next poll",
+              policy._close_refusal({"sid": SID}, {"status": "idle"}, False, {SID: {}}) is None)
+    finally:
+        with state._watch_lock:
+            state._watches.pop(key, None)
+
+
+def test_a_watch_that_has_not_looked_yet_still_counts():
+    sid = "66666666-6666-6666-6666-666666666666"
+    with state._watch_lock:
+        state._watches[f"open:{sid}"] = {"source": "open_cli_window", "started": time.time()}
+    try:
+        check("no check registered yet → still refused (conservative)",
+              "watching" in (policy._close_refusal({"sid": sid}, {"status": "idle"}, False, {sid: {}}) or ""))
+    finally:
+        with state._watch_lock:
+            state._watches.pop(f"open:{sid}", None)
+
+
 # --- watching a run_task task --------------------------------------------------------------------------
 def test_watching_a_run_task_task():
     def make_task(tid, status_seq):
