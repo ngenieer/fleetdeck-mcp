@@ -152,6 +152,29 @@ def _deck_line(text: str | None, n: int = 120) -> str | None:
 
 _watch_lock = threading.Lock()
 _watches: dict[str, dict] = {}  # watch key → {"source", "started"}
+# window session id → one check per running window watch (notify._watch_window): returns True once the watched reply
+# is done. The watch polls only every few seconds and then sends its notice, so it stays registered after the answer
+# ends; close_cli_window asks these checks instead of trusting the registration alone.
+_watch_checks: dict[str, list] = {}
+
+
+def _window_watch_pending(sid: str) -> bool:
+    """Whether a completion watch on window `sid` is still waiting for its answer. A watch that hasn't taken its first
+    look yet (no check registered) counts as pending; a check that fails counts as pending too."""
+    with _watch_lock:
+        n_watches = sum(1 for k in _watches if k.startswith(("open:", "msg:")) and k.split(":")[1] == sid)
+        checks = list(_watch_checks.get(sid, ()))
+    if not n_watches:
+        return False
+    if len(checks) < n_watches:
+        return True
+    for done in checks:
+        try:
+            if not done():
+                return True
+        except Exception:  # noqa: BLE001 — can't tell: stay on the safe side
+            return True
+    return False
 
 
 def _code_fingerprint() -> dict:

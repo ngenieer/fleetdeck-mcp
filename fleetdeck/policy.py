@@ -573,9 +573,7 @@ def _close_refusal(opt: dict, entry: dict | None, force: bool, opened: dict) -> 
         return f"The window is waiting for the user ({waiting_for or 'input'}). Pass force=true to close it anyway."
     if status != "idle":
         return f"The window's state is {status!r}, not idle. Pass force=true to close it anyway."
-    with state._watch_lock:
-        watched = any(k.split(":")[1] == sid for k in state._watches if k.startswith(("open:", "msg:")))
-    if watched:
+    if state._window_watch_pending(sid):  # a watch whose reply is already done doesn't block (12-15)
         return ("fleetdeck is still watching this window for a completion notice (an answer may be pending). "
                 "Wait for it, or pass force=true.")
     return None

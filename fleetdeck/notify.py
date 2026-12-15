@@ -223,6 +223,24 @@ def _watch_window(sid: str, source: str, window: str, instruction: str, body: st
     base = {"source": source, "id": sid, "window": window, "instruction": instruction}
     if where:
         base["where"] = where  # where the window can be found (e.g. which terminal tab), shown in the notice
+
+    def reply_done() -> bool:  # asked by close_cli_window between this watch's polls (state._window_watch_pending)
+        return bool(claude._reply_scan(claude._resolve_session(sid), body, since_ts, typed).get("done"))
+
+    with state._watch_lock:
+        state._watch_checks.setdefault(sid, []).append(reply_done)
+    try:
+        yield from _watch_window_loop(sid, base, body, since_ts, typed, deadline, poll)
+    finally:
+        with state._watch_lock:
+            checks = state._watch_checks.get(sid, [])
+            if reply_done in checks:
+                checks.remove(reply_done)
+            if not checks:
+                state._watch_checks.pop(sid, None)
+
+
+def _watch_window_loop(sid, base, body, since_ts, typed, deadline, poll):
     seen_open = was_waiting = startup_noted = False
     last_size, r = -1, {"found": False}
     while True:
