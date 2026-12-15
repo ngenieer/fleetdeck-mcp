@@ -50,8 +50,16 @@ Design history and field observations are in [NOTES.md](NOTES.md); the plan for 
 | `send_to_session(message, target?, expect_cwd?, wait_seconds=45, wait_reply_seconds=40, sender?)` | Send a message to an **open window**. **A person picks the receiving window** (see [Choosing the receiving window](#choosing-the-receiving-window)). Returns the receiving window's answer as `reply`. `sender` labels which conversation sent it ([Which conversation sent a message](#which-conversation-sent-a-message)). |
 | `get_reply(cli_session_id, wait_seconds=45)` | The answer a window wrote to the last message sent with `send_to_session` (or to its first instruction, for windows opened with `open_cli_window`). Waits for the end of the turn. |
 | `suggest_window_setup(prompt)` | Before opening a window: working-folder candidates (folders named in the prompt → recent session folders → git repos under `~/Projects`, labeled with recent session names) and a suggested window name, for the client to confirm with the user. |
-| `open_cli_window(prompt, cwd, name?, permission_mode?, model?, placement="tab", remote_control?, settings_profile?)` | Open a **new terminal tab or window** (Ptyxis, GNOME Terminal, Konsole, kitty, WezTerm, Alacritty, foot, xterm, or a tmux window on headless machines — see [Opening new windows](#opening-new-windows)) running interactive `claude` with the first instruction. Returns `session_id` and `target_label` for `send_to_session`, plus the first `reply`. `settings_profile` picks a settings profile you set up (see [Security policy](#security-policy)). |
+| `open_cli_window(prompt, cwd, name?, permission_mode?, model?, placement="tab", remote_control?, settings_profile?, sender?)` | Open a **new terminal tab or window** (Ptyxis, GNOME Terminal, Konsole, kitty, WezTerm, Alacritty, foot, xterm, or a tmux window on headless machines — see [Opening new windows](#opening-new-windows)) running interactive `claude` with the first instruction. Returns `session_id` and `target_label` for `send_to_session`, plus the first `reply`. `settings_profile` picks a settings profile you set up (see [Security policy](#security-policy)). The first instruction carries a fleetdeck sender line ([Which conversation sent a message](#which-conversation-sent-a-message)). |
 | `self_check()` | Checks whether the Claude Code internal formats this server relies on still match: ok / degraded / broken, and what that affects. Also shows what the calling MCP client declared (`client`: name, protocol version, capabilities such as elicitation). |
+
+> **Grants and the first instruction.** A window's first instruction is where a delegating conversation usually puts
+> its limits ("don't merge or push"). If the plan is to lift a limit later with `grant_action`, **write that into the
+> first instruction**: say the ban holds *until fleetdeck relays the owner's approval*, and what that message will
+> look like (for example, a confirmation code and the exact command to run). Otherwise the window has no reason to
+> treat a later fleetdeck message as the owner lifting the ban — on 12-16 a window kept refusing a granted push because
+> its first instruction just said "don't push", and it took that as the user's own word. The sender line fleetdeck
+> now adds to the first instruction tells the window where it came from; the wording of the ban is still up to you.
 
 ## How it behaves
 
@@ -143,6 +151,13 @@ can't tell them apart by itself. Instead:
   A message may not contain that note itself.
 - If a different sender messaged the same window within the last 10 minutes, the result has `sender_warning`. The
   message is still sent.
+- `open_cli_window(sender="…")` does the same for the first instruction. Claude Code records a first instruction
+  given on the command line as if the user had typed it, so fleetdeck always appends the sender line (with `-` for an
+  unknown part) and a note saying it came through fleetdeck's `open_cli_window` from another conversation and wasn't
+  typed in the window. `read_cli_session` marks that user item with `from: "fleetdeck"`, `via: "open_cli_window"` and
+  `sender`; `get_reply` returns `sender`; `deck_status` shows `instruction_from: "fleetdeck"` with
+  `instruction_sender`. Windows opened before this count as `fleetdeck` too when their first instruction is exactly
+  the one fleetdeck saved when opening them (no sender then). The prompt may not contain the note itself.
 
 > **Not a security boundary.** The name is whatever the calling conversation writes, and the client name is what the
 > client declares; nothing verifies either. It helps people and models tell senders apart — it doesn't decide what is

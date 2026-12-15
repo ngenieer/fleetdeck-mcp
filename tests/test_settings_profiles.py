@@ -239,7 +239,8 @@ def test_profile_is_passed_inline_as_one_argument(launch):
     argv = launch["popen"][-1]
     i = argv.index("--settings")
     assert json.loads(argv[i + 1]) == data, "the profile is one argv element holding the JSON"
-    assert argv.index("--") > i + 1 and argv[argv.index("--") + 1] == PROMPT, "settings come before the prompt"
+    assert argv.index("--") > i + 1 and argv[argv.index("--") + 1].startswith(PROMPT + "\n\n(fleetdeck sender:"), \
+        "settings come before the prompt"
     assert r["settings_profile"] == "hooktest"
     log = next(kw for e, kw in launch["log"] if e == "open_window")
     assert log["settings_profile"] == "hooktest" and "<settings:hooktest>" in log["argv"]

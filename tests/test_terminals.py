@@ -167,7 +167,7 @@ def test_remote_control():
         argv = launched[-1]
         dd = argv.index("--", argv.index("--session-id"))
         check("remote_control=True → --remote-control=<window name> before the prompt separator",
-              "--remote-control=rc win" in argv[:dd] and argv[dd + 1:] == ["hi -- --remote-control=evil"])
+              "--remote-control=rc win" in argv[:dd] and len(argv[dd + 1:]) == 1 and argv[dd + 1].startswith("hi -- --remote-control=evil\n\n(fleetdeck sender:"))
         check("result: remote_control true, note, terminal_adapter", r["remote_control"] is True and "remote_control_note" in r
               and r["terminal_adapter"] == "ptyxis")
         r = tools.open_cli_window("hi", cwd=str(TMP), name="plain win", wait_seconds=0, wait_reply_seconds=0, notify=False)
