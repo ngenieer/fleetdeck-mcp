@@ -919,8 +919,11 @@ _CSM_TAG = re.compile(r"</?\s*cross-session-message\b", re.I)
 
 
 def _delivery_mode() -> str:
+    """FLEETDECK_DELIVERY: auto (direct path, helper as fallback) | direct (never the helper) | helper (always it).
+    "socket" is the earlier name of "direct" and stays accepted; anything else means auto."""
     m = os.environ.get("FLEETDECK_DELIVERY", "auto").strip().lower()
-    return m if m in ("auto", "socket", "helper") else "auto"
+    m = "direct" if m == "socket" else m
+    return m if m in ("auto", "direct", "helper") else "auto"
 
 
 def _peer_wire_line(body: str, msg_id: str) -> bytes:
@@ -1127,9 +1130,9 @@ def _deliver_socket(sid: str, path: str, message: str) -> dict:
             "held": False, "retry_safe": True, "msg_id": msg_id}
 
 
-SOCKET_AFFECTS = ("send_to_session — the only tool that writes to a window's inbox socket. When the socket can't be "
-                  "used it sends through the helper session instead (slower, a model call); with "
-                  "FLEETDECK_DELIVERY=socket it refuses. Every other tool (run_task, list_cli_sessions, read_cli_session, "
+SOCKET_AFFECTS = ("send_to_session — the only tool that delivers to an open window. When the direct path (inbox "
+                  "socket) can't be used it sends through the helper session instead (slower, a model call); with "
+                  "FLEETDECK_DELIVERY=direct it refuses. Every other tool (run_task, list_cli_sessions, read_cli_session, "
                   "get_reply, deck_status, open_cli_window, close_cli_window, grant_action) doesn't use the socket.")
 
 
@@ -1165,6 +1168,25 @@ def _socket_delivery_check() -> dict:
     }
 
 
+def deliver(opt: dict, message: str, wait_seconds: int) -> dict:
+    """The adapter's delivery entry point (fleetdeck/agents/delivery.py)."""
+    return _deliver(opt, message, wait_seconds)
+
+
+def delivery_health() -> dict:
+    """The adapter's delivery health (self_check → delivery): mode, overall status, a one-line summary of the path
+    send_to_session will take, the tools it affects, and the inbox-socket details under "socket"."""
+    sock = _socket_delivery_check()
+    mode, status = sock.pop("mode"), sock.pop("status")
+    affects = sock.pop("affects")
+    summary = ("helper session only (FLEETDECK_DELIVERY=helper)" if mode == "helper" else
+               "helper session (the direct path looks broken: delivery.socket.format)" if status.startswith("suspect") else
+               "direct (inbox socket) only — refused when it can't be used" if mode == "direct" else
+               "direct (inbox socket), helper session as fallback")
+    return {"mode": mode, "status": status, "summary": summary, "transports": ["socket", "helper"],
+            "affects": affects, "socket": sock}
+
+
 def _deliver(opt: dict, message: str, wait_seconds: int) -> dict:
     """Deliver a message: directly to the inbox socket when possible (FLEETDECK_DELIVERY=auto|socket|helper),
     otherwise — or when the socket delivery isn't confirmed — through the helper session (SendMessage)."""
@@ -1176,12 +1198,12 @@ def _deliver(opt: dict, message: str, wait_seconds: int) -> dict:
         path, why = _socket_target(sid)
         if path:
             sock = _deliver_socket(sid, path, message)
-            if sock["ok"] or not sock["retry_safe"] or mode == "socket":
+            if sock["ok"] or not sock["retry_safe"] or mode == "direct":
                 via = "socket"
             else:
                 fallback_reason = sock["reason"]
-        elif mode == "socket":
-            raise ValueError(f"Direct socket delivery isn't possible for this window: {why}. "
+        elif mode == "direct":
+            raise ValueError(f"Direct delivery (inbox socket) isn't possible for this window: {why}. "
                              "Unset FLEETDECK_DELIVERY (or set it to auto) to fall back to the helper session.")
         else:
             fallback_reason = why
@@ -1191,13 +1213,14 @@ def _deliver(opt: dict, message: str, wait_seconds: int) -> dict:
     if via == "socket":
         hit = sock.get("hit")
         out = _deliver_result(opt, sid, name, hit, None, None)
-        out.update({"via": "socket", "fallback_reason": None, "msg_id": sock["msg_id"]})
+        out.update({"via": "socket", "fallback_reason": None, "msg_id": sock["msg_id"],
+                    "stage": hit["stage"] if hit else "held" if sock["held"] else "not_seen"})
         if hit:
             out["confirm_ms"] = sock["confirm_ms"]
             if hit["stage"] == "queued":
                 out["note"] = "Queued in the receiving window; it will be handed to Claude when its current work finishes."
         else:
-            out["socket_problem"] = sock["reason"]
+            out["delivery_problem"] = sock["reason"]
             out["note"] = ("Written to the receiving window's inbox but not confirmed. Not resent, to avoid a duplicate"
                            + (" — the user must approve the held message in that window." if sock["held"] else "."))
             out["held_for_approval"] = sock["held"]
@@ -1218,15 +1241,17 @@ def _deliver(opt: dict, message: str, wait_seconds: int) -> dict:
     except ValueError:  # still no transcript for that window
         hit = None
     out = _deliver_result(opt, sid, name, hit, task_id, st)
-    out.update({"via": "socket→helper" if sock else "helper", "fallback_reason": fallback_reason})
+    out.update({"via": "socket→helper" if sock else "helper", "fallback_reason": fallback_reason,
+                "stage": "delivered" if out.get("delivered") else "not_seen"})
     if sock:
         out["msg_id"] = sock["msg_id"]
         wrote = not str(sock.get("reason", "")).startswith("socket write failed")
         _socket_record("unconfirmed" if wrote else "write_failed", version, bool(out.get("delivered")))
         if wrote and out.get("delivered"):
-            out["socket_note"] = ("The socket write went through but the window never recorded it, while the helper's copy "
-                                  "arrived. If this keeps happening, Claude Code may have changed its inbox format "
-                                  f"(window version {version or 'unknown'}); see self_check → socket_delivery.format.")
+            out["delivery_note"] = ("The direct (inbox socket) write went through but the window never recorded it, while "
+                                    "the helper's copy arrived. If this keeps happening, Claude Code may have changed its "
+                                    f"inbox format (window version {version or 'unknown'}); see self_check → "
+                                    "delivery.socket.format.")
         if not out.get("delivered") and st and st.get("status") == "done":
             # Observed 12-11 (2.1.345): a receiver with crossSessionInbound=refuse drops both the socket message and the
             # helper's SendMessage without a trace, and SendMessage still reports success. Nothing tells us why.

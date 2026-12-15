@@ -19,7 +19,7 @@ from pydantic import Field, create_model
 
 from . import approval_channels, approvals, grants, policy, state, terminals
 from . import notify as notifications
-from .agents import claude
+from .agents import claude, delivery
 
 
 class _LoggedFastMCP(FastMCP):
@@ -354,10 +354,11 @@ _SEND_DOC_DIALOG = """Send a message to a Claude Code window that is open right 
       window can't answer with SendMessage (the helper session ends after delivery), so the server reads the answer from that
       window's transcript and returns it as reply.
       If reply_status=still_working, fetch it later with get_reply(cli_session_id=target_session_id).
-    - Delivery: written straight to the receiving window's inbox socket (about 0.2 s, no model involved), confirmed
-      against its transcript; if that isn't possible or isn't confirmed within 5 s, a short helper session
-      (claude -p, haiku by default, messaging tools only, about 4 s) sends it instead. The result's via says which
-      ("socket" | "helper" | "socket→helper") and fallback_reason why. The sender shows as "fleetdeck".
+    - Delivery: sent straight into the receiving window (well under a second, no model involved) and confirmed against
+      its transcript; if that isn't possible or isn't confirmed within 5 s, a short helper session (claude -p, about
+      4 s) sends it instead. Result: stage = delivered | queued (waits behind that window's current work) | held
+      (waits for the user's approval there; not resent) | not_seen; via names the path, fallback_reason why.
+      The sender shows as "fleetdeck".
     - notify: when the server has notifications configured, it pushes a notice when that window finishes answering
       (or stops for a confirmation). Default true; false = no notice for this message. The result then has a "notify" key.
     """
@@ -387,10 +388,11 @@ _SEND_DOC_PICKER = """Send a message to a Claude Code window that is open right 
       window can't answer with SendMessage (the helper session ends after delivery), so the server reads the answer from that
       window's transcript and returns it as reply.
       If reply_status=still_working, fetch it later with get_reply(cli_session_id=target_session_id).
-    - Delivery: written straight to the receiving window's inbox socket (about 0.2 s, no model involved), confirmed
-      against its transcript; if that isn't possible or isn't confirmed within 5 s, a short helper session
-      (claude -p, haiku by default, messaging tools only, about 4 s) sends it instead. The result's via says which
-      ("socket" | "helper" | "socket→helper") and fallback_reason why. The sender shows as "fleetdeck".
+    - Delivery: sent straight into the receiving window (well under a second, no model involved) and confirmed against
+      its transcript; if that isn't possible or isn't confirmed within 5 s, a short helper session (claude -p, about
+      4 s) sends it instead. Result: stage = delivered | queued (waits behind that window's current work) | held
+      (waits for the user's approval there; not resent) | not_seen; via names the path, fallback_reason why.
+      The sender shows as "fleetdeck".
     - notify: when the server has notifications configured, it pushes a notice when that window finishes answering
       (or stops for a confirmation). Default true; false = no notice for this message. The result then has a "notify" key.
     """
@@ -493,7 +495,7 @@ async def send_to_session(
 
     full = message + claude.REPLY_NOTE
     sent_at = time.time()
-    out = await anyio.to_thread.run_sync(lambda: claude._deliver(chosen, full, wait_seconds))
+    out = await anyio.to_thread.run_sync(lambda: delivery.deliver(chosen, full, wait_seconds))
     if out.get("delivered"):
         sid, wname = chosen["sid"], (chosen.get("window_name") or "?").strip()
         watch = notifications._start_watch(f"msg:{sid}:{int(sent_at)}", "send_to_session",
@@ -504,7 +506,7 @@ async def send_to_session(
     if out.get("delivered") and wait_reply_seconds > 0:
         out.update(await anyio.to_thread.run_sync(
             lambda: claude._wait_reply(chosen["sid"], full, sent_at, min(wait_reply_seconds, 120))))
-        if out.get("reply_status") == "message_not_found" and out.get("via") == "socket":
+        if out.get("reply_status") == "message_not_found" and out.get("stage") == "queued":
             # queued behind the receiver's current work: it reaches the transcript as a message only when dequeued
             out["reply_status"] = "still_working"
             out["reply_note"] = ("The message is queued in that window behind its current work. "
@@ -1565,7 +1567,7 @@ def _config_report() -> dict:
     return {
         "remote_control_default": state._setting(claude._remote_control_wanted(None), "REMOTE_CONTROL"),
         "window_mcp": state._setting(claude._window_mcp_mode(), "WINDOW_MCP"),
-        "delivery": state._setting(claude._delivery_mode(), "DELIVERY"),
+        "delivery": state._setting(delivery.mode(), "DELIVERY"),
         "confirm": state._setting(state.CONFIRM_MODE, "CONFIRM"),
         "allowed_roots": state._setting([str(r) for r in policy._allowed_roots()], "ALLOWED_ROOTS"),
         "default_cwd": state._setting(state._default_cwd(), "CWD"),
@@ -1719,9 +1721,10 @@ def self_check(ctx: Context | None = None) -> dict:
                      "them to FLEETDECK_* in the MCP client config. 'ignored' ones are overridden by their FLEETDECK_* names."),
         }
     try:
-        out["socket_delivery"] = claude._socket_delivery_check()
+        out["delivery"] = delivery.health()
     except Exception as e:  # noqa: BLE001 — informational only
-        out["socket_delivery"] = {"status": f"check failed ({type(e).__name__})"}
+        out["delivery"] = {"status": f"check failed ({type(e).__name__})"}
+    out["socket_delivery"] = "moved to delivery (inbox-socket details: delivery.socket); this pointer will be removed"
     try:
         state.STATE_DIR.mkdir(parents=True, exist_ok=True)
         (state.STATE_DIR / ".w").write_text("x")
@@ -1736,10 +1739,7 @@ def self_check(ctx: Context | None = None) -> dict:
     out["effects"] = {
         "read_cli_session": {"ok": "normal", "degraded": "format_warning in results", "broken": "refused with an error"}[worst],
         "open_windows": "registry files" if out["registry"]["status"] != "broken" else "ListAgents fallback (about $0.005 per lookup, 30s cache)",
-        "send_to_session": ("helper session only" if out["socket_delivery"].get("mode") == "helper"
-                            else "helper session (the inbox socket looks broken: socket_delivery.format)"
-                            if str(out["socket_delivery"].get("status", "")).startswith("suspect")
-                            else "inbox socket, helper session as fallback"),
+        "send_to_session": out["delivery"].get("summary") or f"unknown ({out['delivery'].get('status')})",
     }
     return out
 

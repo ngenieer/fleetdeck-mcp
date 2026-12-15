@@ -82,7 +82,8 @@ DESKTOP_SESSIONS_DIR = Path.home() / ".config/Claude/claude-code-sessions"
 CLI_REGISTRY_DIR = Path(os.environ.get("FLEETDECK_REGISTRY_DIR", Path.home() / ".claude/sessions"))  # one <pid>.json per running interactive Claude Code
 
 
-# Model of the helper session that relays messages when the inbox socket can't be used (agents/claude.py)
+# Model of the helper session that relays messages when the adapter's direct delivery path can't be used
+# (agents/claude.py; FLEETDECK_DELIVERY)
 SEND_MODEL = os.environ.get("FLEETDECK_SEND_MODEL", "haiku")
 
 

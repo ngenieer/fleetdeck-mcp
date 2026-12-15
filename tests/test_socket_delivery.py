@@ -200,9 +200,10 @@ def test_delivery_paths():
                                "delivered", "helper_task_id", "helper_status", "helper_result", "delivered_at", "exact_match")))
     check("the socket written to is the registry's path", sock_calls[0][0] == str(SOCK))
 
+    check("stage delivered", r["stage"] == "delivered")
     r = run("queue")
     check("busy receiver: the enqueue record counts as delivered (no fallback)",
-          r["via"] == "socket" and r["delivered"] and not helper_calls and "Queued" in r["note"])
+          r["via"] == "socket" and r["delivered"] and not helper_calls and "Queued" in r["note"] and r["stage"] == "queued")
 
     r = run("drop")
     check("not confirmed → helper resends once: via socket→helper with the reason",
@@ -220,7 +221,7 @@ def test_delivery_paths():
     r = run("drop", perm="bypassPermissions")
     check("bypassPermissions receiver, not confirmed → held, not resent",
           r["via"] == "socket" and not r["delivered"] and r["held_for_approval"] and not helper_calls
-          and "bypassPermissions" in r["socket_problem"])
+          and "bypassPermissions" in r["delivery_problem"] and r["stage"] == "held")
 
     r = run("drop", status="waiting")
     check("receiver waiting for a confirmation → held, not resent",
@@ -235,8 +236,10 @@ def test_delivery_paths():
           and r["fallback_reason"] is None)
 
     r = run("drop", env="socket")
-    check("FLEETDECK_DELIVERY=socket, not confirmed → no helper",
-          r["via"] == "socket" and not r["delivered"] and not helper_calls)
+    check("FLEETDECK_DELIVERY=socket (old name of direct), not confirmed → no helper",
+          r["via"] == "socket" and not r["delivered"] and not helper_calls and r["stage"] == "not_seen")
+    r = run("drop", env="direct")
+    check("FLEETDECK_DELIVERY=direct, not confirmed → no helper", r["via"] == "socket" and not helper_calls)
     try:
         run("deliver", env="socket", peerProtocol=2)
         check("FLEETDECK_DELIVERY=socket with no usable socket → refused with the reason", False)
@@ -285,14 +288,20 @@ def test_self_check():
     os.environ.pop("FLEETDECK_DELIVERY", None)
     registry()
     claude._open_sessions_registry = lambda: {SID: {"window_name": "test window"}}
-    sc = tools.self_check()["socket_delivery"]
-    check("self_check reports socket delivery per open window",
-          sc["status"] == "ok" and sc["socket_usable"] == 1 and sc["windows"][0]["peer_protocol"] == 1
-          and sc["windows"][0]["version"] == "2.1.345")
+    full = tools.self_check()
+    d = full["delivery"]
+    sc = d["socket"]
+    check("self_check reports delivery, with the inbox-socket details per open window under delivery.socket",
+          d["status"] == "ok" and d["mode"] == "auto" and sc["socket_usable"] == 1 and sc["windows"][0]["peer_protocol"] == 1
+          and sc["windows"][0]["version"] == "2.1.345" and "send_to_session" in d["affects"])
+    check("effects take the adapter's neutral summary", full["effects"]["send_to_session"] == d["summary"]
+          and "fallback" in d["summary"])
+    check("the old section name points to the new one", "moved to delivery" in full["socket_delivery"])
     registry(peerProtocol=2)
-    sc = tools.self_check()["socket_delivery"]
-    check("self_check flags windows that will use the helper", sc["socket_usable"] == 0 and "unavailable" in sc["status"]
-          and "peerProtocol" in sc["windows"][0]["problem"])
+    d = tools.self_check()["delivery"]
+    check("self_check flags windows that will use the helper", d["socket"]["socket_usable"] == 0 and "unavailable" in d["status"]
+          and "peerProtocol" in d["socket"]["windows"][0]["problem"])
+    registry()
 
     listener.close()
 
@@ -340,7 +349,7 @@ def test_a_changed_format_shows_as_suspect_and_send_still_works():
     for _ in range(3):  # the receiver drops the line silently — what a format change looks like — the helper's copy arrives
         r = run("drop")
         check("each send still delivered, through the helper", r["delivered"] and r["via"] == "socket→helper")
-    check("the result hints at a format change", "inbox format" in r["socket_note"] and "2.1.345" in r["socket_note"])
+    check("the result hints at a format change", "inbox format" in r["delivery_note"] and "2.1.345" in r["delivery_note"])
     sc = claude._socket_delivery_check()
     check("self_check: format suspect after 3 unconfirmed sends the helper delivered",
           sc["format"].startswith("suspect") and sc["status"].startswith("suspect") and sc["recent"]["unconfirmed"] == 3)
@@ -414,6 +423,23 @@ def test_only_send_to_session_and_self_check_reach_the_socket():
     check(f"socket reached only from send_to_session and self_check, got {sorted(hit)}",
           hit == {"send_to_session", "self_check"})
     check("the tool layer has no socket code of its own", not (prims & refs.get("send_to_session", set())))
+
+
+
+def test_the_tool_layer_uses_only_the_delivery_seam():
+    """docs/adapters.md §3.2: tools.py reaches delivery through fleetdeck/agents/delivery.py only."""
+    src = Path(tools.__file__).read_text()
+    for leak in ("claude._deliver", "_socket_delivery_check", "_socket_target", '"via") == "socket"', "socket_problem",
+                 "socket_note", "claude._delivery_mode"):
+        check(f"tools.py doesn't use {leak}", leak not in src)
+    check("send_to_session goes through delivery.deliver", "delivery.deliver(" in src)
+    os.environ["FLEETDECK_DELIVERY"] = "direct"
+    try:
+        check("direct mode summary", "only" in claude.delivery_health()["summary"] and claude._delivery_mode() == "direct")
+        os.environ["FLEETDECK_DELIVERY"] = "socket"
+        check("the old value socket still means direct", claude._delivery_mode() == "direct")
+    finally:
+        os.environ.pop("FLEETDECK_DELIVERY", None)
 
 
 if __name__ == "__main__":

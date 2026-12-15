@@ -189,7 +189,7 @@ before the package split and are stale; the names are still right.)
 knows the wire format), `_socket_target` (registry `peerProtocol` / `messagingSocketPath`), `_socket_send`,
 `_socket_listening` (`/proc/net/unix`), `_deliver_socket`, `_socket_confirm`, the outcome history
 (`_socket_history`, `_socket_record`, `_format_verdict`), `_socket_delivery_check`, and the choice of path in
-`_deliver`. A test (`test_only_send_to_session_and_self_check_reach_the_socket`) checks over the whole package that
+`_deliver`; the adapter exposes them only through `deliver()` / `delivery_health()`. A test (`test_only_send_to_session_and_self_check_reach_the_socket`) checks over the whole package that
 only `send_to_session` and `self_check` can reach the socket code, and a runtime test checks that `list_cli_sessions`,
 `read_cli_session` and `deck_status` work with a broken socket.
 
@@ -198,31 +198,42 @@ its own confirmation (the transcript check `_socket_confirm` / `_find_peer_deliv
 reused), and a health section. Nothing in `run_task`, `open_cli_window`, `read_cli_session`, `deck_status`, grants or
 approvals depends on the socket.
 
-**Where the socket leaks out of the adapter** (all small; none blocks a swap, but each would need a touch):
+**Where the socket leaked out of the adapter, and what was done** (cleaned up 2026-12-15, branch
+`refactor/delivery-interface`):
 
-| # | Where | What |
-|---|---|---|
-| 1 | `tools.send_to_session` | calls `claude._deliver` directly (there is no adapter interface yet — §7 step 2) |
-| 2 | `tools.send_to_session` | `out.get("via") == "socket"` decides that a missing message means "queued behind the current work" — a transport check in the tool layer; should be a transport-neutral `stage == "queued"` from `Delivery` (§2.1) |
-| 3 | `tools.self_check` | the section is named `socket_delivery`, and `effects.send_to_session` reads its `status` and says "inbox socket, helper session as fallback" |
-| 4 | tool descriptions of `send_to_session` / `send_to_session_by_name` | say "written straight to the receiving window's inbox socket" and list `via` values `socket` / `helper` / `socket→helper` (snapshot-tested) |
-| 5 | result keys | `socket_problem`, `socket_note` (and `msg_id`, `held_for_approval`) name the transport; §2.1's `Delivery` has `via` + `notes` instead |
-| 6 | setting | `FLEETDECK_DELIVERY=auto\|socket\|helper` names the mechanisms; an official path needs a new value (e.g. `official`) and a decision on what `auto` prefers |
-| 7 | `fleetdeck/state.py` | `SEND_MODEL` comment ("when the inbox socket can't be used") — wording only |
+| # | Where | Was | Now |
+|---|---|---|---|
+| 1 | `tools.send_to_session` | called `claude._deliver` directly | calls `fleetdeck/agents/delivery.py` → `deliver()`, the transport-neutral seam; the adapter's entry points are `claude.deliver()` / `claude.delivery_health()` |
+| 2 | `tools.send_to_session` | `via == "socket"` meant "queued behind the current work" | the adapter returns `stage` (`delivered` \| `queued` \| `held` \| `not_seen`, §2.1); the tool checks `stage == "queued"` |
+| 3 | `tools.self_check` | section `socket_delivery`; `effects.send_to_session` built its own socket wording | section `delivery` = `{mode, status, summary, transports, affects, socket: {…windows, format…}}`; `effects.send_to_session` is the adapter's `summary` |
+| 4 | tool descriptions of `send_to_session` | described the inbox socket and listed `via` values | describe delivery neutrally (direct path, helper fallback, `stage`, `via` names the path) |
+| 5 | result keys | `socket_problem`, `socket_note` | `delivery_problem`, `delivery_note` |
+| 6 | setting | `FLEETDECK_DELIVERY=auto\|socket\|helper` | `auto\|direct\|helper`; `socket` still accepted as the old name of `direct` |
+| 7 | `fleetdeck/state.py` | `SEND_MODEL` comment named the socket | names "the adapter's direct delivery path" |
 
-**Proposal (not done — a structural change, best with §7 step 2):** add the `Delivery` shape and a `deliver()` /
-`delivery_health()` pair on the Claude adapter; have `send_to_session` read `delivery.stage` instead of `via`;
-rename the self_check section to `delivery` (keeping `socket_delivery` as an alias for one release); move
-`socket_problem`/`socket_note` into `notes`. Then an official transport is a new class behind `deliver()`, chosen by
-`FLEETDECK_DELIVERY` (`auto` = official when available, socket next, helper last).
+Kept on purpose: `via` values (`socket`, `helper`, `socket→helper`) — §2.1 defines `via` as the adapter's own path
+id; and `msg_id`, `held_for_approval` (neutral already). Tests check that `tools.py` uses none of the socket
+helpers and goes through `delivery.deliver`.
+
+**Compatibility** (owner asked for a judgment): results are read by models, not programs, so the two result keys
+were renamed without aliases (README notes the old names). `self_check` keeps a one-line pointer at
+`socket_delivery` ("moved to delivery …") for a release, since older notes and conversations name it; the full
+structure isn't duplicated. `FLEETDECK_DELIVERY=socket` keeps working indefinitely (one line of code; users set it in
+their client config).
+
+**Adding an official transport now**: a new branch in `claude._deliver` (and a health part in
+`claude.delivery_health`, next to `socket`), chosen by `FLEETDECK_DELIVERY` (`auto` = official when available,
+direct socket next, helper last — that order is the owner's call when it exists). Nothing in `tools.py` or
+`delivery.py` changes. The full `AgentAdapter` (§2, §7 step 2) would later turn `delivery.py` into a lookup of the
+session's adapter.
 
 **What `self_check` can and can't tell** (added 2026-12-15): registry fields, the socket file, and whether a process
 listens on it — all read-only, no connection made. The wire format can only be confirmed by a real send, so
-`socket_delivery.format` reports the recorded outcomes of earlier sends (kept in `<state>/socket_history.json`, last
+`delivery.socket.format` reports the recorded outcomes of earlier sends (kept in `<state>/socket_history.json`, last
 20, no message text or path): `ok` (last confirmed on a version), `not yet confirmed on <version>` (windows run a
 newer Claude Code than the last confirmed send), `unknown` (no send recorded yet) or `suspect` (the last 3 socket
 writes were never recorded by the receivers while the helper's copies arrived — the pattern of a format change).
-With no open window the status is `unknown: no open windows to check`. `socket_delivery.affects` names the tools that
+With no open window the status is `unknown: no open windows to check`. `delivery.affects` names the tools that
 depend on it.
 
 ## 4. Registration, versioning, conformance tests
