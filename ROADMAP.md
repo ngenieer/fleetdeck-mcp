@@ -19,8 +19,7 @@ Nothing open (the last three items were done 12-15, see [§9](#9-done-12-11--12-
 
 | Item | Status | Background |
 |---|---|---|
-| Add the adapter interface around the Claude code: `AgentAdapter` Protocol, the common data shapes, `Capabilities`, the error classes | todo | [docs/adapters.md §2](docs/adapters.md#2-the-agent-adapter-interface), step 2 of [§7](docs/adapters.md#7-migration-plan) |
-| Move Claude-only settings (`PROJECTS_DIR`, `CLI_REGISTRY_DIR`, `DESKTOP_SESSIONS_DIR`) from `fleetdeck/state.py` into the Claude adapter, and `_window_options` to the tool layer once `Session` exists | todo | [docs/adapters.md §3](docs/adapters.md#3-claude-code-adapter-how-each-item-is-implemented-today) |
+| Step 2 is done (12-15, branch `feat/adapter-phase2`, see [§9](#9-done-12-11--12-15)). Left from it: the tools still call Claude functions directly except for the window list (full routing with step 4), `launch` isn't behind the interface yet (`open_cli_window` builds the argv), `PermissionLevel.read_only` has no Claude mode | todo | [docs/adapters.md §7 step 2](docs/adapters.md#7-migration-plan) |
 
 The later steps (abstract permission levels, session → agent routing, conformance suite, entry points) are listed in
 [docs/adapters.md §7](docs/adapters.md#7-migration-plan).
@@ -119,3 +118,4 @@ Checked 12-12. Where each kind of Claude conversation runs, and whether it can r
 - (12-12) Tab hint: number only when the agent's children and Ptyxis's pseudo-terminals agree; Alt+number / Ctrl+Shift+O instead of Ctrl+PageUp/PageDown; the launcher process is reaped (no zombie)
 - (12-15) A turn ended by a refused permission prompt or Esc (Claude Code writes "[Request interrupted by user…]", no `turn_duration`) now ends fleetdeck's completion watch (`prompt_refused` / `interrupted` notice), shows as `turn_ended` in `get_reply` and `deck_status`, and no longer blocks `close_cli_window`
 - (12-15) Small cleanup: `self_check.server_code`'s stale-code note now names the whole `fleetdeck` package and `fleetdeck_mcp.py` instead of "server.py"; finished `run_task` processes are reaped in the background without anyone polling them (`tests/test_task_reap.py`); the unused `_window_state` monkeypatch was removed from `tests/test_fresh_window.py`
+- (12-15) Adapter step 2 (branch `feat/adapter-phase2`): `AgentAdapter` Protocol, common data shapes, `Capabilities` and errors in `fleetdeck/agents/base.py`, `registry.get()`, `ClaudeAdapter` wrapping today's functions; Claude-only folders (`PROJECTS_DIR`, `CLI_REGISTRY_DIR`, `DESKTOP_SESSIONS_DIR`) moved into the Claude adapter; `_window_options` moved to the tool layer, built from `discover()` sessions. Snapshot unchanged ([docs/adapters.md §7](docs/adapters.md#7-migration-plan))
