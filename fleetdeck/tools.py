@@ -18,7 +18,7 @@ from pydantic import Field, create_model
 
 from . import approval_channels, approvals, grants, policy, state, terminals
 from . import notify as notifications
-from .agents import claude, delivery, registry
+from .agents import base, claude, delivery, registry
 
 
 class _LoggedFastMCP(FastMCP):
@@ -395,8 +395,9 @@ async def send_to_session(
         raise ValueError("message is empty")
     if len(message) > 4000:
         raise ValueError("message is limited to 4000 characters")
-    if claude._CSM_TAG.search(message):
-        raise ValueError("message can't contain <cross-session-message> tags (they clash with the message envelope)")
+    agent = registry.for_session(target)
+    if why := agent.message_problem(message):
+        raise ValueError(why)
     if re.search(r"</?\s*(body|target)\s*>", message, re.I):
         raise ValueError("message can't contain <body> or <target> tags (they clash with the relay template)")
     if re.search(r"\(\s*fleetdeck (sender|delivery note)\s*:", message, re.I):
@@ -409,7 +410,7 @@ async def send_to_session(
     suggested = None
     if target:
         try:
-            sid = claude._session_id(target)
+            sid = agent.resolve(target)
             suggested = next((o for o in opts if o["sid"] == sid), None)
         except ValueError:
             suggested = None
@@ -476,11 +477,14 @@ async def send_to_session(
             "So the message is not sent. Tell the user to type it into that window directly."
         )
 
-    who = {"sender": claude._clean_label(sender), "client": claude._clean_label(_client_report(ctx).get("name"))}
-    full = message + claude._sender_line(who["sender"], who["client"]) + claude.REPLY_NOTE
+    agent = registry.for_session(chosen.get("sid"))
+    who = {"sender": agent.clean_label(sender), "client": agent.clean_label(_client_report(ctx).get("name"))}
+    full = agent.envelope(message, who["sender"], who["client"])
     others = await anyio.to_thread.run_sync(lambda: _other_senders(chosen["sid"], who)) if chosen.get("sid") else []
     sent_at = time.time()
-    out = await anyio.to_thread.run_sync(lambda: delivery.deliver(chosen, full, wait_seconds))
+    d = await anyio.to_thread.run_sync(
+        lambda: delivery.deliver(_target(chosen), base.Message(body=full, msg_id=uuid.uuid4().hex), wait_seconds))
+    out = dict(d.extra)
     if out.get("delivered"):
         sid, wname = chosen["sid"], (chosen.get("window_name") or "?").strip()
         watch = notifications._start_watch(f"msg:{sid}:{int(sent_at)}", "send_to_session",
@@ -489,8 +493,9 @@ async def send_to_session(
         if watch:
             out["notify"] = watch
     if out.get("delivered") and wait_reply_seconds > 0:
-        out.update(await anyio.to_thread.run_sync(
-            lambda: claude._wait_reply(chosen["sid"], full, sent_at, min(wait_reply_seconds, 120))))
+        r = await anyio.to_thread.run_sync(lambda: agent.await_reply(
+            chosen["sid"], base.ReplyAnchor(body=full, since=sent_at), timeout=min(wait_reply_seconds, 120)))
+        out.update(r.extra)
         if out.get("reply_status") == "message_not_found" and out.get("stage") == "queued":
             # queued behind the receiver's current work: it reaches the transcript as a message only when dequeued
             out["reply_status"] = "still_working"
@@ -516,11 +521,20 @@ async def send_to_session(
 SENDER_OVERLAP_S = 600  # different senders messaging one window within this many seconds → sender_warning
 
 
+def _target(o: dict) -> base.Session:
+    """A window from _window_options, back as the adapter's Session (what deliver / close take as `target`)."""
+    return base.Session(agent=registry.for_session(o.get("sid")).name, session_id=o.get("sid"),
+                        name=o.get("window_name"), cwd=o.get("window_cwd"), open=True,
+                        status=o.get("window_status") or "unknown", waiting_for=o.get("window_waiting_for"),
+                        host=o.get("host"), pid=o.get("pid"),
+                        extra={k: o[k] for k in ("kind", "open_source") if o.get(k) is not None})
+
+
 def _other_senders(sid: str, who: dict) -> list[dict]:
     """Distinct senders other than `who` that messaged window `sid` recently. Two labels differ when a field both
     have (sender name, client name) differs; a missing field never counts as a difference."""
     seen, out = set(), []
-    for o in claude._recent_senders(sid, SENDER_OVERLAP_S):
+    for o in registry.for_session(sid).recent_senders(sid, SENDER_OVERLAP_S):
         differs = any(o[k] and who[k] and o[k] != who[k] for k in ("sender", "client"))
         key = (o["sender"], o["client"])
         if differs and key not in seen:
@@ -548,7 +562,7 @@ def get_reply(cli_session_id: str, wait_seconds: int = 45) -> dict:
     A window fleetdeck just opened that hasn't registered yet gives reply_status="waiting_for_startup_prompt" with startup_prompt
     (it may be stopped on a Claude Code startup question only the user can answer) instead of a "No transcript" error."""
     try:
-        sid = claude._session_id(cli_session_id)
+        sid = registry.for_session(cli_session_id).resolve(cli_session_id)
     except ValueError:
         sp = _startup_prompt_for(cli_session_id)
         if sp is None:
@@ -578,7 +592,7 @@ def _startup_prompt_for(raw: str) -> dict | None:
     hits = [k for k in opened if k == s or k.startswith(s)]
     if len(hits) != 1:
         return None
-    sp = claude._startup_prompt_view(hits[0], opened[hits[0]])
+    sp = registry.for_session(hits[0]).startup_prompt(hits[0], opened[hits[0]])
     if sp is None:
         return None
     return {"cli_session_id": hits[0], "reply_status": sp.pop("state"), "startup_prompt": sp}
@@ -591,7 +605,7 @@ def _startup_rows(reg: dict, now: float) -> list[dict]:
     for sid, op in state._opened_load().items():
         if sid in reg:
             continue
-        sp = claude._startup_prompt_view(sid, op, now)
+        sp = registry.for_session(sid).startup_prompt(sid, op, now)
         if sp is None:
             continue
         sp.pop("state")
@@ -607,18 +621,8 @@ def _startup_rows(reg: dict, now: float) -> list[dict]:
 def _get_reply(sid: str, wait_seconds: int) -> dict:
     w = min(max(wait_seconds, 0), 55)
     op = state._opened_load().get(sid)
-    f = claude._transcript_when_ready(sid, time.time() + (w if op else 0))
-    if f is None:  # an open window that hasn't written its transcript yet
-        return {"cli_session_id": sid, "reply_status": "still_working" if op else "message_not_found",
-                **({"answering": "first instruction from open_cli_window",
-                    "reply_note": "The window hasn't written its transcript yet. Try get_reply again shortly."} if op else {})}
-    # the last message from another session if there is one; otherwise, for a window opened by open_cli_window, the answer to its first instruction
-    if claude._reply_scan(f).get("found"):
-        return {"cli_session_id": sid, **claude._wait_reply(sid, None, 0.0, w)}
-    if op:
-        return {"cli_session_id": sid, "answering": "first instruction from open_cli_window",
-                **claude._wait_reply(sid, None, 0.0, w, typed=op["prompt"])}
-    return {"cli_session_id": sid, "reply_status": "message_not_found"}
+    r = registry.for_session(sid).last_reply(sid, timeout=w, first_prompt=op["prompt"] if op else None)
+    return dict(r.extra)
 
 
 @mcp.tool()

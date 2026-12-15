@@ -1932,6 +1932,36 @@ def _open_window_sessions() -> list[base.Session]:
     return out
 
 
+def _opt_from_session(s: base.Session) -> dict:
+    """The window dict _deliver / _close_window take, from a Session the tool layer picked out of discover()
+    (the same fields tools._window_options built it from, so the result is what it was before step 4)."""
+    return {"sid": s.session_id, "pid": s.pid, "host": s.host, "window_name": s.name,
+            "window_status": s.status if s.status != "unknown" else None, "window_waiting_for": s.waiting_for,
+            "window_cwd": s.cwd, **{k: v for k, v in s.extra.items() if k != "latest_input"}}
+
+
+def _last_reply(sid: str, w: int, first_prompt: str | None) -> dict:
+    """get_reply's answer: to the last message from another session if there is one; otherwise, for a window
+    fleetdeck opened (first_prompt = its first instruction), to that instruction."""
+    f = _transcript_when_ready(sid, time.time() + (w if first_prompt is not None else 0))
+    if f is None:  # an open window that hasn't written its transcript yet
+        return {"cli_session_id": sid, "reply_status": "still_working" if first_prompt is not None else "message_not_found",
+                **({"answering": "first instruction from open_cli_window",
+                    "reply_note": "The window hasn't written its transcript yet. Try get_reply again shortly."}
+                   if first_prompt is not None else {})}
+    if _reply_scan(f).get("found"):
+        return {"cli_session_id": sid, **_wait_reply(sid, None, 0.0, w)}
+    if first_prompt is not None:
+        return {"cli_session_id": sid, "answering": "first instruction from open_cli_window",
+                **_wait_reply(sid, None, 0.0, w, typed=first_prompt)}
+    return {"cli_session_id": sid, "reply_status": "message_not_found"}
+
+
+def _reply(r: dict) -> base.Reply:
+    return base.Reply(status=r["reply_status"], text=r.get("reply"), message_at=r.get("message_at"),
+                      ended_by=r.get("turn_ended"), waiting_for=r.get("waiting_for"), extra=r)
+
+
 def _window_opt(sid: str) -> dict:
     """The window dict _deliver / _close_window take, for an open session id (raises SessionNotFound if not open)."""
     v = _open_sessions().get(sid)
@@ -2056,19 +2086,55 @@ class ClaudeAdapter:
             names=list(ts["names"]), recorded_at=ts["recorded_at"], failed=ts["failed"], pending=ts["pending"],
             extra={"title": summ["title"]})
 
-    def deliver(self, session_id: str, message: base.Message, *, timeout: float) -> base.Delivery:
-        r = deliver(_window_opt(session_id), message.body, int(timeout))
+    def resolve(self, session_id: str) -> str:
+        """Step 4: the full session id for an id or its 8+ leading characters (also an open window that hasn't written
+        its transcript yet). Raises ValueError with the usual "No transcript for session …" text."""
+        return _session_id(session_id)
+
+    # the message envelope (step 4): how a fleetdeck message and its sender label are written into this agent's input
+    def message_problem(self, body: str) -> str | None:
+        """Why `body` can't be sent as-is (it holds this agent's own envelope markup), or None."""
+        if _CSM_TAG.search(body):
+            return "message can't contain <cross-session-message> tags (they clash with the message envelope)"
+        return None
+
+    def clean_label(self, raw: str | None) -> str | None:
+        """A sender / client label as it may appear in the envelope (one line, no markup), or None."""
+        return _clean_label(raw)
+
+    def envelope(self, body: str, sender: str | None, client: str | None) -> str:
+        """The text actually delivered: the message, the sender line and the note on how to answer."""
+        return body + _sender_line(sender, client) + REPLY_NOTE
+
+    def recent_senders(self, session_id: str, within_s: float) -> list[dict]:
+        """{sender, client} of the messages other conversations sent this session in the last within_s seconds."""
+        return _recent_senders(session_id, within_s)
+
+    def deliver(self, session_id: str, message: base.Message, *, timeout: float,
+                target: base.Session | None = None) -> base.Delivery:
+        # target: the window the person picked (from discover); without it the open window is looked up by id
+        r = deliver(_opt_from_session(target) if target is not None else _window_opt(session_id), message.body,
+                    int(timeout))
         notes = [r[k] for k in ("note", "delivery_note", "busy_note") if r.get(k)]
         return base.Delivery(
             delivered=r.get("delivered"), via=r.get("via") or "helper",
             stage=r.get("stage") or ("delivered" if r.get("delivered") else "not_seen"),
             fallback_reason=r.get("fallback_reason"), confirm_ms=r.get("confirm_ms"),
-            held_for_approval=bool(r.get("held_for_approval")), notes=notes)
+            held_for_approval=bool(r.get("held_for_approval")), notes=notes, extra=r)
 
     def await_reply(self, session_id: str, anchor: base.ReplyAnchor, *, timeout: float) -> base.Reply:
-        r = _wait_reply(_session_id(session_id), anchor.body, anchor.since, int(timeout), anchor.typed)
-        return base.Reply(status=r["reply_status"], text=r.get("reply"), message_at=r.get("message_at"),
-                          ended_by=r.get("turn_ended"), waiting_for=r.get("waiting_for"))
+        sid = session_id if _UUID.fullmatch(session_id or "") else _session_id(session_id)
+        return _reply(_wait_reply(sid, anchor.body, anchor.since, int(timeout), anchor.typed))
+
+    def last_reply(self, session_id: str, *, timeout: float, first_prompt: str | None = None) -> base.Reply:
+        """Step 4 (get_reply): the answer to the last message another session sent; when none was sent, the answer to
+        first_prompt (the first instruction of a window fleetdeck opened). extra = get_reply's result."""
+        return _reply(_last_reply(session_id, int(timeout), first_prompt))
+
+    def startup_prompt(self, session_id: str, opened: dict | None, now: float | None = None) -> dict | None:
+        """Step 4: for a window fleetdeck opened that hasn't registered, what it may be stopped on (a startup question
+        only the user can answer), or None."""
+        return _startup_prompt_view(session_id, opened, now)
 
     def launch(self, req: base.LaunchRequest, terminal: base.TerminalPort) -> base.Launch:
         # open_cli_window still builds the claude argv and picks the terminal itself; moving that here is later work

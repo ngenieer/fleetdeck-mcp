@@ -3,6 +3,10 @@ unchanged. Two kinds of checks:
 
 - reach: a test that replaces a Claude function (monkeypatch on `claude.<name>`) still changes what the tool does —
   shown by a stub that raises, which must surface from the tool;
+Patch only the modules imported at the top of this file: other test files import fresh copies of the server
+modules, and a patch on one of those misses (12-16: CONFIRM_MODE patched that way let send_to_session show the
+real desktop dialog).
+
 - off the usual path: the branches the snapshot doesn't see (ListAgents fallback rows, error texts, helper delivery,
   held / queued, …) keep their result keys.
 
@@ -36,7 +40,7 @@ os.environ.pop("FLEETDECK_NOTIFY", None)
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 for _m in [m for m in sys.modules if m in ("fleetdeck", "fleetdeck_mcp") or m.startswith("fleetdeck.")]:
     del sys.modules[_m]  # each test file gets fresh server modules (paths are read at import)
-from fleetdeck import tools  # noqa: E402
+from fleetdeck import policy, state, tools  # noqa: E402
 from fleetdeck.agents import claude  # noqa: E402
 
 OPEN: dict[str, dict] = {}
@@ -143,3 +147,113 @@ def test_read_result_keys():
     t = tools.cli_session_tools(sid)
     assert list(t) == ["session_id", "title", "cwd", "open", "host", "recorded_at", "mcp_server_count", "mcp_servers",
                        "builtin_tools", "failed_mcp_servers", "pending_mcp_servers"]
+
+
+# ── send_to_session / get_reply ─────────────────────────────────────────────────────────────────────────────────────
+
+def _ctx(name="claude-ai"):
+    from types import SimpleNamespace
+
+    from mcp import types
+    params = types.InitializeRequestParams(protocolVersion="2025-11-25", capabilities=types.ClientCapabilities(),
+                                           clientInfo=types.Implementation(name=name, version="1"))
+    return SimpleNamespace(session=SimpleNamespace(client_params=params))
+
+
+@pytest.fixture
+def sendable(monkeypatch):
+    # this file's own copies of the modules (later test files import fresh ones; a patch on those would miss)
+    monkeypatch.setattr(policy, "_form_elicitation_supported", lambda ctx: False)
+    monkeypatch.setattr(state, "CONFIRM_MODE", "client-approval")
+    monkeypatch.setattr(claude, "_registry_entry", lambda sid: {"pid": 4242, "version": "2.1.347"})
+    monkeypatch.setattr(claude, "_socket_record", lambda *a, **kw: None)
+
+
+def send(sid, msg="check the build", wait_reply=0, **kw):
+    import asyncio
+    label = next(o["label"] for o in tools._window_options() if o["sid"] == sid)
+    return asyncio.run(tools.send_to_session(msg, _ctx(), target=sid, target_label=label, wait_seconds=1,
+                                             wait_reply_seconds=wait_reply, notify=False, **kw))
+
+
+TOOL_KEYS = ["sent", "confirmed", "chosen_by_user", "suggested", "changed_from_suggestion", "sender"]
+TARGET_KEYS = ["target_session_id", "target_window", "target_host", "target_cwd", "target_status_before"]
+HELPER_KEYS = ["delivered", "helper_task_id", "helper_status", "helper_result"]
+
+
+def test_send_held_on_the_socket(monkeypatch, sendable):
+    sid = transcript(str(uuid.uuid4()))
+    window(sid)
+    monkeypatch.setattr(claude, "_socket_target", lambda sid: ("/x.sock", None))
+    monkeypatch.setattr(claude, "_deliver_socket", lambda sid, path, msg: {
+        "ok": False, "retry_safe": False, "held": True, "reason": "held for approval", "msg_id": "m1", "hit": None})
+    r = send(sid)
+    assert list(r) == TARGET_KEYS + HELPER_KEYS + ["via", "fallback_reason", "msg_id", "stage", "delivery_problem",
+                                                   "note", "held_for_approval"] + TOOL_KEYS
+    assert (r["via"], r["stage"], r["held_for_approval"], r["delivered"]) == ("socket", "held", True, False)
+
+
+def test_send_queued_then_reply_still_working(monkeypatch, sendable):
+    sid = transcript(str(uuid.uuid4()))
+    window(sid, status="busy")
+    monkeypatch.setattr(claude, "_socket_target", lambda sid: ("/x.sock", None))
+    monkeypatch.setattr(claude, "_deliver_socket", lambda sid, path, msg: {
+        "ok": True, "retry_safe": True, "held": False, "reason": None, "msg_id": "m1", "confirm_ms": 9,
+        "hit": {"exact": True, "at": "now", "stage": "queued"}})
+    monkeypatch.setattr(claude, "_wait_reply", lambda *a, **kw: {"reply_status": "message_not_found"})
+    r = send(sid, wait_reply=1)
+    assert r["target_status_before"] == "busy" and "busy_note" in r  # the window's status as the person saw it
+    assert (r["stage"], r["reply_status"]) == ("queued", "still_working") and "queued" in r["reply_note"]
+    assert list(r) == TARGET_KEYS + ["busy_note"] + HELPER_KEYS + [
+        "delivered_at", "exact_match", "via", "fallback_reason", "msg_id", "stage", "confirm_ms", "note", "reply_status",
+        "reply_note"] + TOOL_KEYS
+
+
+def test_send_through_the_helper(monkeypatch, sendable):
+    sid = transcript(str(uuid.uuid4()))
+    window(sid)
+    monkeypatch.setenv("FLEETDECK_DELIVERY", "helper")
+    monkeypatch.setattr(claude, "_start", lambda *a, **kw: "0101-000000-helper")
+    monkeypatch.setattr(claude, "_wait", lambda tid, w: {"task_id": tid, "status": "failed", "error": "no window"})
+    r = send(sid)
+    assert (r["via"], r["helper_task_id"], r["helper_status"], r["stage"]) == ("helper", "0101-000000-helper", "failed",
+                                                                               "not_seen")
+    assert list(r)[:len(TARGET_KEYS) + len(HELPER_KEYS)] == TARGET_KEYS + HELPER_KEYS
+
+
+SEND_REACH = ["deliver", "_wait_reply", "_recent_senders", "_sender_line", "_clean_label"]
+
+
+@pytest.mark.parametrize("name", SEND_REACH)
+def test_send_reaches_patched_claude_functions(monkeypatch, sendable, name):
+    sid = transcript(str(uuid.uuid4()))
+    window(sid)
+    monkeypatch.setattr(claude, "deliver", lambda opt, msg, w: {"delivered": True, "via": "socket", "stage": "delivered"})
+    monkeypatch.setattr(claude, "_wait_reply", lambda *a, **kw: {"reply_status": "done", "reply": "ok"})
+    assert send(sid, wait_reply=1)["reply_status"] == "done"
+    monkeypatch.setattr(claude, name, boom)
+    with pytest.raises(Boom):
+        send(sid, wait_reply=1)
+
+
+def test_get_reply_branches(monkeypatch):
+    sid = transcript(str(uuid.uuid4()))
+    assert tools.get_reply(sid, wait_seconds=0) == {"cli_session_id": sid, "reply_status": "message_not_found"}
+    fresh = str(uuid.uuid4())  # opened by fleetdeck, registered, no transcript yet
+    window(fresh)
+    monkeypatch.setattr(state, "_opened_load", lambda: {fresh: {"prompt": "hi", "cwd": str(TMP), "at": time.time()}})
+    r = tools.get_reply(fresh, wait_seconds=0)
+    assert list(r) == ["cli_session_id", "reply_status", "answering", "reply_note"] and r["reply_status"] == "still_working"
+    with pytest.raises(ValueError, match="No transcript for session"):
+        tools.get_reply("deadbeef", wait_seconds=0)
+
+
+@pytest.mark.parametrize("name", ["_reply_scan", "_wait_reply", "_transcript_when_ready", "_session_id"])
+def test_get_reply_reaches_patched_claude_functions(monkeypatch, name):
+    sid = transcript(str(uuid.uuid4()), extra=[{"type": "user", "isMeta": True, "timestamp": iso(),
+                                               "message": {"content": "ping"},
+                                               "origin": {"kind": "peer", "name": "x", "body": "ping"}}])
+    tools.get_reply(sid, wait_seconds=0)
+    monkeypatch.setattr(claude, name, boom)
+    with pytest.raises(Boom):
+        tools.get_reply(sid, wait_seconds=0)

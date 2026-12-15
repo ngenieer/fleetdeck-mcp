@@ -31,7 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 for _m in [m for m in sys.modules if m in ("fleetdeck", "fleetdeck_mcp") or m.startswith("fleetdeck.")]:
     del sys.modules[_m]  # each test file gets fresh server modules (paths are read at import)
 from fleetdeck import policy, state, tools  # noqa: E402
-from fleetdeck.agents import claude, delivery  # noqa: E402
+from fleetdeck.agents import base, claude, delivery  # noqa: E402
 
 ENV = dict(os.environ)  # restored by conftest while this file's tests run
 
@@ -141,9 +141,10 @@ def window(monkeypatch):
     opt = {"sid": sid, "window_name": "api", "label": "api — tty · ~/w", "stable_label": "api — tty · ~/w"}
     sent = []
 
-    def fake_deliver(o, full, wait_seconds):
-        sent.append(full)
-        return {"delivered": False, "via": "socket", "stage": "not_seen"}
+    def fake_deliver(target, message, wait_seconds):
+        sent.append(message.body)
+        r = {"delivered": False, "via": "socket", "stage": "not_seen"}
+        return base.Delivery(delivered=False, stage="not_seen", via="socket", extra=r)
     monkeypatch.setattr(tools, "_window_options", lambda: [opt])
     monkeypatch.setattr(policy, "_form_elicitation_supported", lambda ctx: False)
     monkeypatch.setattr(state, "CONFIRM_MODE", "client-approval")
