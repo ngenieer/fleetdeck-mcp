@@ -166,30 +166,16 @@ def list_cli_sessions(
     Pass the session_id as cli_session_id to read_cli_session or cli_session_tools, or continue it with run_task(resume_session_id=...).
     Avoid continuing a session with open=true, though: its transcript would mix with the open window's.
     """
-    if not claude.PROJECTS_DIR.exists():
+    rows = registry.get().sessions(open_only=open_only, limit=max(1, min(limit, 50)), cwd_contains=cwd_contains)
+    if not rows:
         return []
-    opened = claude._open_sessions()
     labels = {o["sid"]: o["label"] for o in _window_options() if o["sid"]}
-    files = [f for f in claude.PROJECTS_DIR.glob("*/*.jsonl") if claude._UUID.match(f.stem)]
-    if open_only:
-        files = [f for f in files if f.stem in opened]
-    files.sort(key=lambda p: (p.stem in opened, p.stat().st_mtime), reverse=True)
-    limit = max(1, min(limit, 50))
     out = []
-    for f in files:
-        s = claude._summary(f, opened)
-        if cwd_contains and cwd_contains not in ((s["cwd"] or "") + (s.get("window_cwd") or "")):
-            continue
-        if f.stem in labels:
-            s["target_label"] = labels[f.stem]  # pass as-is as send_to_session's target_label (a human-readable description)
+    for r in rows:
+        s = dict(r.extra)
+        if r.session_id in labels:
+            s["target_label"] = labels[r.session_id]  # pass as-is as send_to_session's target_label (a human-readable description)
         out.append(s)
-        if len(out) >= limit:
-            break
-    if (claude._FALLBACK_CACHE["at"] and time.time() - claude._FALLBACK_CACHE["at"] < 30
-            and not claude._open_sessions_registry()):
-        for u in claude._FALLBACK_CACHE["unmatched"]:
-            out.append({"session_id": None, "open": True, **u,
-                        "note": "Window found through the official list because the registry format couldn't be read. It couldn't be paired with a transcript, so there is no session_id"})
     return out
 
 
@@ -213,32 +199,11 @@ def read_cli_session(
     sender name (or its MCP client is known) the item also has sender = {sender, client} — a label, not verified. A first instruction from open_cli_window is recorded as typed
     (role=user) and then also has from="fleetdeck", via="open_cli_window" and sender.
     """
-    f = claude._resolve_session(cli_session_id)
     last_n = max(1, min(last_n, 200))
     cap = max(200, min(max_chars_per_item, 8000))
-    recs, bad = claude._read_tail_counted(f, 8 * 1024 * 1024)
-    check = claude._transcript_check(recs, bad)
-    if check["status"] == "broken":
-        state._log("format_broken", where="read_cli_session", session=f.stem, issues=check["issues"])
-        raise ValueError(
-            "Could not recognize the transcript format (it seems to have changed in a Claude Code update). "
-            "Stopped reading to avoid returning wrong content: " + "; ".join(check["issues"])
-        )
-
-    items = claude._transcript_items(recs, include_tool_output, cap)
-
-    last = items[-1]["role"] if items else None
-    s = claude._summary(f)
-    s["state_hint"] = (
-        "working" if s["active_recently"] and last in ("tool", "tool_output", "user")
-        else "waiting_for_user" if last == "claude"
-        else "idle"
-    )
-    s["items"] = items[-last_n:]
-    s["items_total_in_window"] = len(items)
-    if check["status"] != "ok":
-        s["format_warning"] = "Results may be incomplete (part of the transcript format wasn't recognized): " + "; ".join(check["issues"])
-    return s
+    t = registry.for_session(cli_session_id).read(cli_session_id, last=last_n, include_tools=include_tool_output,
+                                                  max_chars=cap)
+    return dict(t.extra)
 
 
 @mcp.tool()
@@ -253,24 +218,22 @@ def cli_session_tools(cli_session_id: str, include_tool_names: bool = False) -> 
     - recorded_at: when this information was last recorded. Connection state may have changed since.
     cli_session_id: a session_id from list_cli_sessions (local_... is accepted too).
     """
-    f = claude._resolve_session(cli_session_id)
-    ts = claude._session_toolset(f)
+    ts = registry.for_session(cli_session_id).toolset(cli_session_id)
     servers: dict[str, list[str]] = {}
     builtin: list[str] = []
-    for n in ts["names"]:
+    for n in ts.names:
         if n.startswith("mcp__"):
             parts = n.split("__", 2)
             servers.setdefault(parts[1], []).append(parts[2] if len(parts) > 2 else n)
         else:
             builtin.append(n)
-    summ = claude._summary(f)
     return {
-        "session_id": f.stem,
-        "title": summ["title"],
-        "cwd": summ["cwd"],
-        "open": summ["open"],
-        "host": summ.get("host"),
-        "recorded_at": ts["recorded_at"],
+        "session_id": ts.session.session_id,
+        "title": ts.extra.get("title"),
+        "cwd": ts.session.cwd,
+        "open": ts.session.open,
+        "host": ts.session.host,
+        "recorded_at": ts.recorded_at,
         "mcp_server_count": len(servers),
         "mcp_servers": {
             k: (sorted(v) if include_tool_names else len(v)) for k, v in sorted(servers.items())
@@ -278,9 +241,9 @@ def cli_session_tools(cli_session_id: str, include_tool_names: bool = False) -> 
         "builtin_tools": builtin,
         "failed_mcp_servers": [
             {"name": x.get("name"), "error": (x.get("errorCode") or x.get("error") or "")[:160]}
-            for x in ts["failed"] if isinstance(x, dict)
+            for x in ts.failed if isinstance(x, dict)
         ],
-        "pending_mcp_servers": ts["pending"],
+        "pending_mcp_servers": ts.pending,
     }
 
 

@@ -1940,6 +1940,66 @@ def _window_opt(sid: str) -> dict:
     return {"sid": sid, **v}
 
 
+def _list_rows(open_only: bool, limit: int, cwd_contains: str | None) -> list[base.Session]:
+    """list_cli_sessions' rows: transcripts (open windows first, then newest), each a Session whose extra is the row
+    the tool returns; plus, while the ListAgents fallback is fresh and the registry can't be read, open windows that
+    couldn't be paired with a transcript (session_id None)."""
+    if not PROJECTS_DIR.exists():
+        return []
+    opened = _open_sessions()
+    files = [f for f in PROJECTS_DIR.glob("*/*.jsonl") if _UUID.match(f.stem)]
+    if open_only:
+        files = [f for f in files if f.stem in opened]
+    files.sort(key=lambda p: (p.stem in opened, p.stat().st_mtime), reverse=True)
+    out = []
+    for f in files:
+        s = _summary(f, opened)
+        if cwd_contains and cwd_contains not in ((s["cwd"] or "") + (s.get("window_cwd") or "")):
+            continue
+        out.append(base.Session(agent="claude", session_id=f.stem, name=s.get("window_name"), cwd=s.get("cwd"),
+                                open=bool(s.get("open")), host=s.get("host"), last_prompt=s.get("last_prompt"),
+                                extra=s))
+        if len(out) >= limit:
+            break
+    if _FALLBACK_CACHE["at"] and time.time() - _FALLBACK_CACHE["at"] < 30 and not _open_sessions_registry():
+        for u in _FALLBACK_CACHE["unmatched"]:
+            row = {"session_id": None, "open": True, **u,
+                   "note": "Window found through the official list because the registry format couldn't be read. It couldn't be paired with a transcript, so there is no session_id"}
+            out.append(base.Session(agent="claude", session_id=None, name=u.get("window_name"), open=True,
+                                    host=u.get("host"), extra=row))
+    return out
+
+
+def _read_view(session_id: str, last_n: int, include_tools: bool, cap: int) -> tuple[dict, list[dict]]:
+    """read_cli_session's result for a session, and every item read (newest last). Raises FormatChanged (after
+    logging) when the transcript format isn't recognized."""
+    f = _resolve_session(session_id)
+    recs, bad = _read_tail_counted(f, 8 * 1024 * 1024)
+    check = _transcript_check(recs, bad)
+    if check["status"] == "broken":
+        state._log("format_broken", where="read_cli_session", session=f.stem, issues=check["issues"])
+        raise base.FormatChanged(
+            "Could not recognize the transcript format (it seems to have changed in a Claude Code update). "
+            "Stopped reading to avoid returning wrong content: " + "; ".join(check["issues"])
+        )
+    items = _transcript_items(recs, include_tools, cap)
+    last = items[-1]["role"] if items else None
+    s = _summary(f)
+    s["state_hint"] = (
+        "working" if s["active_recently"] and last in ("tool", "tool_output", "user")
+        else "waiting_for_user" if last == "claude"
+        else "idle"
+    )
+    s["items"] = items[-last_n:]
+    s["items_total_in_window"] = len(items)
+    if check["status"] != "ok":
+        s["format_warning"] = "Results may be incomplete (part of the transcript format wasn't recognized): " + "; ".join(check["issues"])
+    return s, items
+
+
+_ROLES = {"user": "user", "peer": "peer", "claude": "assistant", "tool": "tool", "tool_output": "tool"}
+
+
 class ClaudeAdapter:
     name = "claude"
     interface_version = base.INTERFACE_VERSION
@@ -1966,23 +2026,35 @@ class ClaudeAdapter:
                                              last_activity=f.stat().st_mtime, last_prompt=s.get("last_prompt")))
         return sessions[:max(0, limit)]
 
-    def read(self, session_id: str, *, last: int, include_tools: bool) -> base.Transcript:
+    def sessions(self, *, open_only: bool, limit: int, cwd_contains: str | None = None) -> list[base.Session]:
+        """Step 4 (list_cli_sessions): every session with a transcript, open windows first; extra = the listed row."""
+        return _list_rows(open_only, limit, cwd_contains)
+
+    def read(self, session_id: str, *, last: int, include_tools: bool, max_chars: int = 8000) -> base.Transcript:
         try:
-            f = _resolve_session(session_id)
+            view, items = _read_view(session_id, max(1, last), include_tools, max_chars)
+        except base.FormatChanged:
+            raise
         except ValueError as e:
             raise base.SessionNotFound(str(e)) from e
-        recs, bad = _read_tail_counted(f, 8 * 1024 * 1024)
-        check = _transcript_check(recs, bad)
-        if check["status"] == "broken":
-            raise base.FormatChanged("; ".join(check["issues"]))
-        roles = {"user": "user", "peer": "peer", "claude": "assistant", "tool": "tool", "tool_output": "tool"}
-        items = [base.Item(role=roles[i["role"]], text=i["text"])
-                 for i in _transcript_items(recs, include_tools, 8000)]
         n = max(1, last)
+        warn = view.get("format_warning")
         return base.Transcript(
-            session=base.Session(agent="claude", session_id=f.stem, open=f.stem in _open_sessions()),
-            items=items[-n:], truncated=len(items) > n,
-            format_warning="; ".join(check["issues"]) if check["status"] != "ok" else None)
+            session=base.Session(agent="claude", session_id=view["session_id"], name=view.get("window_name"),
+                                 cwd=view.get("cwd"), open=bool(view.get("open")), host=view.get("host")),
+            items=[base.Item(role=_ROLES[i["role"]], text=i["text"]) for i in items[-n:]], truncated=len(items) > n,
+            format_warning=warn.split(": ", 1)[1] if warn else None, extra=view)
+
+    def toolset(self, session_id: str) -> base.Toolset:
+        """Step 4 (cli_session_tools): the tools the session's transcript last recorded."""
+        f = _resolve_session(session_id)
+        ts = _session_toolset(f)
+        summ = _summary(f)
+        return base.Toolset(
+            session=base.Session(agent="claude", session_id=f.stem, cwd=summ["cwd"], open=summ["open"],
+                                 host=summ.get("host")),
+            names=list(ts["names"]), recorded_at=ts["recorded_at"], failed=ts["failed"], pending=ts["pending"],
+            extra={"title": summ["title"]})
 
     def deliver(self, session_id: str, message: base.Message, *, timeout: float) -> base.Delivery:
         r = deliver(_window_opt(session_id), message.body, int(timeout))

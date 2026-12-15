@@ -73,6 +73,17 @@ class Transcript:
     extra: dict = field(default_factory=dict)  # adapter-specific; the tool layer spreads it into the result (step 4)
 
 
+@dataclass(frozen=True)
+class Toolset:
+    """Tools connected to a session, as its agent last recorded them (step 4, for cli_session_tools)."""
+    session: Session
+    names: list[str]                 # every tool name, e.g. "Bash", "mcp__server__tool"
+    recorded_at: str | None = None
+    failed: list = field(default_factory=list)   # servers that failed to connect (adapter's records)
+    pending: list = field(default_factory=list)  # servers still connecting
+    extra: dict = field(default_factory=dict)
+
+
 DeliveryStage = Literal["delivered", "queued", "held", "not_seen"]
 
 
