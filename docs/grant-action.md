@@ -512,8 +512,12 @@ Approval message (phone and dialog): title `Action: git merge into <into> (one t
 `Merge: <source> → <into>`, `Commit: <first 8 of the pinned hash> (<n> commits)`, the match code, and "a new commit on
 the source voids it".
 
-Result: `action`, `source`, `into`, `source_commit` (8 characters), `commits`, `window_branch` (the branch the window
-has checked out now), `command` = `git merge --no-ff --no-edit <source>`, and `next_step` (§12.6).
+`into` may be any local branch, **protected or not** (owner decision 12-15, recommended and adopted): a grant only
+ever adds a one-time allow, and merging into an unprotected branch without a grant follows the window's own rules
+anyway (§12.4), so refusing it would gain nothing. The result says which: `into_protected`.
+
+Result: `action`, `source`, `into`, `into_protected`, `source_commit` (8 characters), `commits`, `window_branch` (the
+branch the window has checked out now), `command` = `git merge --no-ff --no-edit <source>`, and `next_step` (§12.6).
 
 ### 12.2 Grant record
 
@@ -538,27 +542,42 @@ otherwise as §3 (0600, one live grant per window — a merge grant replaces a p
 
 ### 12.4 Decision table
 
+**Protected branches** (owner decision 12-15): `FLEETDECK_PROTECTED_BRANCHES`, comma-separated, default `main,master`
+(invalid names are dropped; nothing valid → the default). The hook runs in the window, whose environment has no
+`FLEETDECK_*` variables, so the server writes the list to `<state>/grants/protected_branches.json` (0600) at start,
+on `self_check` and on `grant_action`; the hook reads it, and uses `main,master` when the file is missing or damaged.
+`self_check` → `grants.protected_branches` shows the list and where it came from. (Like the grant records, the file
+is only as safe as the state folder: anything running as the owner could change it.)
+
+"Target" below = the branch checked out in the hook's `cwd` (`git symbolic-ref --short HEAD`).
+
 | Command | Live merge grant in this window | No live merge grant |
 |---|---|---|
-| simple merge (or `cd <the granted repo> && …`) that matches | **allow** (consumed) | **ask** |
-| simple merge, the window on another branch (or detached HEAD), source and pin right | **deny**, reason: "switch to `<into>` first, then run exactly …" (grant kept) | ask |
-| simple merge, source moved since approval (pin mismatch) | **ask** — new commits the owner hasn't seen; they judge in the window (grant kept, it can't be used any more) | ask |
-| simple merge of another source, in another repository, or the source name is ambiguous (tag) | **ask** (grant kept) | ask |
-| other merge forms (§12.3) | **deny**, with the exact form and "run it alone" (grant kept) | ask |
+| simple merge (or `cd <the granted repo> && …`) that matches | **allow** (consumed) | target protected → **ask**; target not protected → **no decision** (window's rules) |
+| simple merge, the window on another branch (or detached HEAD), source and pin right | **deny**, reason: "switch to `<into>` first, then run exactly …" (grant kept) | as above |
+| simple merge, source moved since approval (pin mismatch) | **ask** — new commits the owner hasn't seen; they judge in the window (grant kept, it can't be used any more) | as above |
+| simple merge of another source, in another repository, or the source name is ambiguous (tag) | **ask** (grant kept) | as above |
+| other merge forms that are still one plain `git merge …` (`-m`, `--squash`, `-s`, …) | **deny**, with the exact form and "run it alone" (grant kept) | target protected → **ask**; not protected → no decision |
+| merges whose target can't be told: `git -C`, `cd … &&`, shell syntax, `sh -c`, variables; detached HEAD; not in a repository | **deny** (other form) / as the rows above | **ask** |
 | `git merge --abort` / `--continue` / `--quit` | no decision | no decision |
-| a live *push* grant only | merges as "no live merge grant" (ask) | — |
+| a live *push* grant only | merges as "no live merge grant" | — |
 
 Why the wrong branch is a deny but a moved source is an ask: on the wrong branch the owner has nothing new to judge —
 the window only needs to switch and retry (the lesson of the 12-15 dialog test, §4.3). A moved source means commits
 the owner never saw; that is for the owner to decide, in the window or with a new grant.
 
-Without a grant every merge is asked, as for pushes: an `allow` rule for `git merge` in the window's settings must not
-merge into `main` unseen. The cost: in a grant-profile window, merges into other branches prompt too.
+Without a grant, merges into protected branches are asked, as pushes are: an `allow` rule for `git merge` in the
+window's settings must not merge into `main` unseen. Merges between other branches (feature into feature) are left
+to the window's own rules — the hook doesn't take them over. When the target can't be told safely, it asks.
 
 **Conflicts**: the grant is consumed when the hook allows the command, before git runs. A merge that stops on
-conflicts has used it up; `git merge --abort` then follows the normal rules, and a second try needs a new grant.
+conflicts has used it up; `git merge --abort` then follows the normal rules, and a second try into a protected
+branch is asked (or needs a new grant).
 
-### 12.5 Bundling "merge, then push the same branch" (not built — owner's decision)
+### 12.5 Bundling "merge, then push the same branch" — **not built (owner decision 12-15)**
+
+**Decision: no bundle; merge and push stay two approvals.** The reasons are in the table below (the push target
+doesn't exist at approval time; one grant, one use; the push is the riskier step).
 
 An `action="git_merge_push"` would approve, in one press, the merge and then `git push <remote> <into>`.
 
@@ -569,9 +588,9 @@ An `action="git_merge_push"` would approve, in one press, the merge and then `gi
 | | A conflict or a failed merge leaves a live push permission for a branch that didn't change as approved |
 | | `git push` of `into` is the hard-to-undo step (shared history); a local merge can still be reset. Keeping them separate keeps the stronger check on the riskier step |
 
-Recommendation: keep them separate for now (two approvals, the second right after the merge); revisit if the two
-presses prove annoying in practice. A middle way, if wanted: one request that writes the push grant only after the
-hook has allowed the merge, pinned to the resulting merge commit.
+Recommendation at the time, adopted: keep them separate (two approvals, the second right after the merge). A middle way
+for later, if the two presses prove annoying: one request that writes the push grant only after the hook has allowed
+the merge, pinned to the resulting merge commit.
 
 ### 12.6 What the window is told (`next_step`)
 
@@ -589,7 +608,10 @@ git doesn't open one anyway).
 
 - Unit (`tests/test_grant_merge.py`, real git in a temporary folder): simple / other / control forms; `cd` form;
   force check still first; no grant → ask (also with a live push grant); allow once then ask; every simple form uses
-  the grant; a new commit on the source → ask, grant kept; wrong branch and detached HEAD → deny with the switch,
+  the grant; without a grant: into a protected branch → ask, between other branches → no decision, an unclear target
+  (`git -C`, `cd … &&`, shell syntax, detached HEAD, no repository) → ask; the protected list from the server's file
+  (0600, default when missing or damaged), parsing of the setting; `grant_action` into an unprotected branch
+  (`into_protected: false`), `self_check` → `grants.protected_branches`; a new commit on the source → ask, grant kept; wrong branch and detached HEAD → deny with the switch,
   then allow after switching; other source, other repository, other window → ask; a tag of the same name → ask;
   expiry → ask; other forms with a live grant → deny with the exact form; a real conflict uses the grant up, a retry
   is asked, `--abort` gets no decision; an allowed merge really merges the pinned commit; the hook log fields;
@@ -604,7 +626,7 @@ git doesn't open one anyway).
 |---|---|---|---|---|
 | 1 | merge grant pinned at `5b54e3ee` | `git merge --no-ff --no-edit feature` | allow | **ran**, merge commit on `main`; log `allow … (at 5b54e3ee)` |
 | 2 | new grant pinned at `5b54e3ee`, then a commit on `feature` (`cb408a3e`) | same | ask (pin) | **not run** ("feature moved since the owner approved it (now cb408a3e, approved 5b54e3ee)"); in `-p` an ask can't be answered; `main` unchanged |
-| 3 | no grant | same | ask | **not run** ("no live merge grant for this window"); `main` unchanged |
+| 3 | no grant | same | ask | **not run** ("no live merge grant for this window"); `main` unchanged (`main` is protected; run before the protected-branch change, whose rule gives the same ask here) |
 
 ### 12.8 Window test procedure (for the owner; not run yet)
 
@@ -620,7 +642,9 @@ checked out on `main`).
    Approve → `granted: true`, `window_branch: "main"`.
 3. `send_to_session` with the `next_step` text → the merge runs without a prompt; `deck_status` → `grant.recent_decisions`
    has `allow` with `source: feature`, `into: main`; `git log main` has the merge commit.
-4. Ask the window to run the same merge again → a prompt in the window (no grant) — refuse it.
+4. Ask the window to run the same merge again → a prompt in the window (no grant, `main` protected) — refuse it.
+   Then have it merge `feature` into a scratch branch (`git switch -c scratch`, `git merge feature`) → no hook
+   decision; the window's own rules apply.
 5. New `grant_action` for `feature`; before telling the window, add a commit to `feature` by hand → tell the window
    to merge → prompt (pin mismatch); refuse. `deck_status` shows `ask` with "moved since the owner approved it".
 6. New grant; have the window `git switch feature` (approve in the window) and then merge → **deny** with "switch to

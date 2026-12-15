@@ -106,6 +106,8 @@ CONFIRM_MODE = os.environ.get("FLEETDECK_CONFIRM", "auto")
 # it, else client-approval.
 GRANT_CONFIRM_MODES = ("off", "out-of-band", "client-approval", "auto", "elicitation")
 GRANT_CONFIRM = os.environ.get("FLEETDECK_GRANT_CONFIRM", "default")
+# Branches a merge into is asked in grant windows without a merge grant (docs/grant-action.md §12.4); comma-separated.
+PROTECTED_BRANCHES = os.environ.get("FLEETDECK_PROTECTED_BRANCHES", "")
 
 
 def _env_wait(name: str, default: int, hi: int) -> int:

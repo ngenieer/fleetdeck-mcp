@@ -122,13 +122,54 @@ def test_push_force_check_still_wins():
 
 
 # --- decision table ----------------------------------------------------------------------------------------------------
-def test_without_a_merge_grant_merges_are_asked():
-    assert _decide("git merge feature")["decision"] == "ask"
-    assert _decide("git merge -m x feature")["decision"] == "ask"
+def test_without_a_merge_grant_merges_into_a_protected_branch_are_asked():
+    d = _decide("git merge feature")
+    assert d["decision"] == "ask" and "protected branch main" in d["reason"] and d["into"] == "main"
+    assert _decide("git merge -m x feature")["decision"] == "ask"  # a plain git merge: its target is the cwd's branch
     grants.write_grant(STATE, grants.new_record(session_id=SID, window_pid=1, window_proc_start="1", repo=WORK,
                                                 remote="origin", remote_url="x", branch="main", approved_via="test"))
     d = _decide("git merge -m x feature")  # a live push grant doesn't turn a merge form into a deny
-    assert d["decision"] == "ask" and "no live merge grant" not in d["reason"]
+    assert d["decision"] == "ask" and "protected branch main" in d["reason"]
+
+
+def test_without_a_merge_grant_other_merges_follow_the_window_rules():
+    git("switch", "-q", "-c", "topic")
+    for cmd in ("git merge feature", "git merge --no-ff feature", "git merge -m x feature", "git merge --squash feature"):
+        assert _decide(cmd) is None, cmd
+    assert grants.read_log(STATE) == []
+
+
+@pytest.mark.parametrize("cmd", ["git -C . merge feature", "git merge feature && echo ok", f"cd {WORK} && git merge feature",
+                                 "sh -c 'git merge feature'", "git merge $B"])
+def test_without_a_merge_grant_an_unclear_target_is_asked(cmd):
+    git("switch", "-q", "-c", "topic")  # even on an unprotected branch: the command may merge elsewhere
+    d = _decide(cmd)
+    assert d["decision"] == "ask" and "can't tell which branch" in d["reason"]
+
+
+def test_without_a_merge_grant_detached_head_or_no_repo_is_asked():
+    git("switch", "-q", "--detach", "main")
+    assert "can't tell which branch" in _decide("git merge feature")["reason"]
+    assert _decide("git merge feature", cwd=str(TMP))["decision"] == "ask"
+
+
+def test_protected_list_comes_from_the_server_file():
+    assert grants.read_protected(STATE) == ("main", "master")  # no file: the default
+    grants.write_protected(STATE, ["release", "main"])
+    f = grants.grants_dir(STATE) / "protected_branches.json"
+    assert oct(f.stat().st_mode & 0o777) == "0o600" and grants.read_protected(STATE) == ("release", "main")
+    git("switch", "-q", "-c", "release")
+    assert _decide("git merge feature")["decision"] == "ask"
+    git("switch", "-q", "-c", "master")
+    assert _decide("git merge feature") is None  # master isn't in the list any more
+    f.write_text("{broken")
+    assert grants.read_protected(STATE) == ("main", "master") and _decide("git merge feature")["decision"] == "ask"
+
+
+@pytest.mark.parametrize("raw, want", [(None, ("main", "master")), ("", ("main", "master")), ("prod", ("prod",)),
+                                       (" main , release/1 ,main", ("main", "release/1")), ("-x,a..b", ("main", "master"))])
+def test_parse_protected(raw, want):
+    assert grants.parse_protected(raw) == want
 
 
 def test_merge_grant_allows_once_then_asks():
@@ -279,6 +320,22 @@ def test_grant_action_merge_writes_a_pinned_grant(window):
     assert _decide(r["command"])["decision"] == "allow"
     g = tools._grant_events(SID)
     assert [e["decision"] for e in g] == ["granted"] and g[0]["source"] == "feature" and g[0]["into"] == "main"
+
+
+def test_into_may_be_unprotected_and_the_setting_reaches_the_hook(window, monkeypatch):
+    git("branch", "topic", "main")
+    r = _call(into="topic")
+    assert r["granted"] and r["into"] == "topic" and r["into_protected"] is False
+    assert _call()["into_protected"] is True
+    monkeypatch.setattr(state, "PROTECTED_BRANCHES", "prod, main")
+    g = tools._grants_report({})["protected_branches"]
+    assert g["value"] == ["prod", "main"] and "asked" in g["meaning"]
+    assert grants.read_protected(STATE) == ("prod", "main")
+
+
+def test_self_check_shows_the_default_protected_branches(window):
+    g = tools._grants_report({})["protected_branches"]
+    assert g["value"] == ["main", "master"] and g["from"] == "default"
 
 
 def test_next_step_says_to_switch_first(window):

@@ -1587,7 +1587,15 @@
      "requirement": "Set grant_action to \"always ask\" (needs approval) in the Claude app's tool settings for this server. With FLEETDECK_GRANT_CONFIRM=client-approval that approval is the only owner check.",
      "warning": "WARNING: a client that skips tool approval (auto mode, or a session where tools run without asking) gives no owner check at all, and the server can't detect that. Observed 2026-12-14: grant_action from a conversation in auto mode wrote a grant without any prompt.",
      "hook_program": "<PYTHON_BIN>/fleetdeck-grant-hook",
-     "windows_with_live_grant": 0
+     "windows_with_live_grant": 0,
+     "protected_branches": {
+      "value": [
+       "main",
+       "master"
+      ],
+      "from": "default",
+      "meaning": "without a merge grant, a merge into these is asked in the window; other merges follow the window's own rules"
+     }
     },
     "approval": {
      "in_use": [],

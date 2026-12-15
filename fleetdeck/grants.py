@@ -30,6 +30,8 @@ GIT_PUSH = "git_push"
 GIT_MERGE = "git_merge"
 ACTIONS = (GIT_PUSH, GIT_MERGE)
 HOOK_PROGRAM = "fleetdeck-grant-hook"
+DEFAULT_PROTECTED = ("main", "master")  # merges into these are asked without a grant (FLEETDECK_PROTECTED_BRANCHES)
+_PROTECTED_FILE = "protected_branches.json"
 _LOG_MAX = 1024 * 1024
 _SID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 _GID_RE = re.compile(r"^[0-9a-f]{32}$")
@@ -515,6 +517,42 @@ def claim(root, sid: str, matches, now: float | None = None) -> dict | None:
 
 
 # ---------------------------------------------------------------------------
+# Protected branches: the server's setting, handed to the hook through the state folder (the window's environment has
+# no FLEETDECK_* variables)
+# ---------------------------------------------------------------------------
+
+def parse_protected(raw: str | None) -> tuple[str, ...]:
+    """'main, release/x' → ("main", "release/x"); invalid names are dropped; nothing valid → the default."""
+    names = tuple(dict.fromkeys(n.strip() for n in (raw or "").split(",") if valid_branch(n.strip())))
+    return names or DEFAULT_PROTECTED
+
+
+def write_protected(root, branches) -> None:
+    """Write the list for the hook (0600, atomic), only when it changed."""
+    branches = list(branches)
+    if read_protected(root) == tuple(branches):
+        return
+    base = grants_dir(root)
+    _ensure_dir(base)
+    tmp = base / f"{_PROTECTED_FILE}.{os.getpid()}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, json.dumps({"protected_branches": branches}).encode())
+    finally:
+        os.close(fd)
+    os.rename(tmp, base / _PROTECTED_FILE)
+
+
+def read_protected(root) -> tuple[str, ...]:
+    """The list the hook uses: the server's file, or the default when it is missing or damaged."""
+    d = _load(grants_dir(root) / _PROTECTED_FILE)
+    names = d.get("protected_branches") if d else None
+    if not isinstance(names, list):
+        return DEFAULT_PROTECTED
+    return parse_protected(",".join(n for n in names if isinstance(n, str)))
+
+
+# ---------------------------------------------------------------------------
 # Log: <root>/grants/log.jsonl (0600) — what fleetdeck reports grant use from
 # ---------------------------------------------------------------------------
 
@@ -593,7 +631,7 @@ def decide(root, sid: str | None, cwd: str | None, cmd: str, now: float | None =
         else:
             kind, info = f"{kind}_other", f"`cd {word}` doesn't go to the granted repository's folder"
     if kind.startswith("merge"):
-        return _decide_merge(root, sid, cwd, kind, info, live, now)
+        return _decide_merge(root, sid, cwd, kind, info, live, now, cmd)
     if kind == "push_other" and live:
         return {"decision": "deny", "reason": _exact_form_reason(live, info)}
     if kind in ("push_other", "alias"):
@@ -625,13 +663,32 @@ def decide(root, sid: str | None, cwd: str | None, cmd: str, now: float | None =
     return {"decision": "ask", **base, "reason": f"fleetdeck: {why}. Approve here, or have the owner grant it with grant_action."}
 
 
-def _decide_merge(root, sid, cwd, kind: str, info, live: list[dict], now) -> dict | None:
-    """docs/grant-action.md §12.3: the same principle as for a push — without a live merge grant every merge is asked
-    (an allow rule mustn't merge into main unseen); with one, other forms are denied with the exact form."""
+def _plain_merge(cmd: str) -> bool:
+    """A single `git merge …` with no shell syntax and nothing before `merge`: it merges into the branch checked out
+    in the hook's cwd (whatever its options)."""
+    if any(c in _UNSAFE_CHARS for c in cmd):
+        return False
+    try:
+        words = shlex.split(cmd)
+    except ValueError:
+        return False
+    return words[:2] == ["git", "merge"]
+
+
+def _decide_merge(root, sid, cwd, kind: str, info, live: list[dict], now, cmd: str = "") -> dict | None:
+    """docs/grant-action.md §12.4. Without a live merge grant: a merge into a protected branch (or one whose target
+    can't be told) is asked; any other merge gets no decision (the window's normal rules). With one, other forms are
+    denied with the exact form."""
     if not live:
-        why = info if kind == "merge_other" else "no live merge grant for this window"
-        return {"decision": "ask", "action": GIT_MERGE, **({"source": info["source"]} if kind == "merge" else {}),
-                "reason": f"fleetdeck: {why}. Approve here if intended, or have the owner grant it with grant_action."}
+        into = current_branch(git_toplevel(cwd)) if kind == "merge" or _plain_merge(cmd) else None
+        if into is not None and into not in read_protected(root):
+            return None
+        why = (f"merging into protected branch {into} needs the owner's approval" if into else
+               "can't tell which branch this merge goes into" + (f" ({info})" if kind == "merge_other" else ""))
+        return {"decision": "ask", "action": GIT_MERGE, "into": into,
+                **({"source": info["source"]} if kind == "merge" else {}),
+                "reason": f"fleetdeck: {why} (no live merge grant for this window). Approve here if intended, or have "
+                          "the owner grant it with grant_action."}
     if kind == "merge_other":
         return {"decision": "deny", "action": GIT_MERGE, "reason": _exact_form_reason(live, info)}
     source = info["source"]

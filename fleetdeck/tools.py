@@ -895,12 +895,13 @@ def _merge_text(source: str, into: str, facts: dict, repo_disp: str, name: str) 
 
 async def _grant_merge(ctx, mode, opt, entry, repo, source, into, name, repo_disp) -> dict:
     facts = await anyio.to_thread.run_sync(lambda: _merge_facts(repo, source, into))
+    facts["into_protected"] = into in await anyio.to_thread.run_sync(_protected_branches)
     title, lines, summary = _merge_text(source, into, facts, repo_disp, name)
     sid = opt["sid"]
     cmd = f"git merge --no-ff --no-edit {source}"
     base = {"session_id": sid, "window": name, "action": grants.GIT_MERGE, "source": source, "into": into,
             "source_commit": facts["source_sha"][:8], "commits": facts["commits"], "repo": repo_disp,
-            "window_branch": facts["head"]}
+            "window_branch": facts["head"], "into_protected": facts["into_protected"]}
     if mode == "out-of-band":
         params = {"action": grants.GIT_MERGE, "repo": os.path.realpath(repo), "source": source, "into": into,
                   "source_sha": facts["source_sha"], "commits": facts["commits"]}
@@ -1620,6 +1621,16 @@ def _client_report(ctx: Context | None) -> dict:
     }
 
 
+def _protected_branches() -> list[str]:
+    """FLEETDECK_PROTECTED_BRANCHES (default main,master), also written to the state folder for the hook."""
+    names = list(grants.parse_protected(state.PROTECTED_BRANCHES))
+    try:
+        grants.write_protected(_grant_root(), names)
+    except OSError as e:
+        state._log("protected_branches_write_failed", error=type(e).__name__)
+    return names
+
+
 def _grants_report(client: dict) -> dict:
     mode = _grant_mode()
     form = bool(client.get("form_elicitation"))
@@ -1635,7 +1646,10 @@ def _grants_report(client: dict) -> dict:
         live = 0
     return {"confirm": state._setting(state.GRANT_CONFIRM, "GRANT_CONFIRM"), "effective_for_this_client": effective,
             "requirement": GRANT_REQUIREMENT, "warning": GRANT_WARNING, "hook_program": str(hook) if hook.exists() else None,
-            "windows_with_live_grant": live}
+            "windows_with_live_grant": live,
+            "protected_branches": {**state._setting(_protected_branches(), "PROTECTED_BRANCHES"),
+                                   "meaning": "without a merge grant, a merge into these is asked in the window; other "
+                                              "merges follow the window's own rules"}}
 
 
 def _oob_effective() -> str:
@@ -1729,6 +1743,10 @@ def self_check(ctx: Context | None = None) -> dict:
 
 
 def _startup_check() -> None:
+    try:  # hand the protected-branch setting to the grant hook (it can't read the server's environment)
+        _protected_branches()
+    except Exception as e:  # noqa: BLE001
+        state._log("protected_branches_error", error=type(e).__name__)
     try:  # pending phone approvals of an earlier server process can't be acted on as asked (oob-approval.md §8)
         if _approval_service()[0] is None:
             approvals.expire_orphans(_grant_root())
