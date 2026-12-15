@@ -207,6 +207,9 @@ class TelegramChannel:
         self._chat_checked = False
         self.last_poll_ok: float | None = None
         self.last_error: str | None = None
+        # whether the latest poll outcome was an error — kept as an event order, not compared by timestamp: a success
+        # and an error can share a timestamp (coarse or frozen clock), and then "<" between them can't tell the order
+        self._failing = False
         self.last_error_at: float | None = None
         self.polling = False
         self._key = _bot_key(str(cfg.get("token", "")))
@@ -324,15 +327,14 @@ class TelegramChannel:
                 core._log("approval_edit_failed", request_id=rec["request_id"], error=str(e))
 
     def failing_since(self, t: float) -> bool:
-        return self.last_error_at is not None and self.last_error_at >= t and \
-            (self.last_poll_ok is None or self.last_poll_ok < self.last_error_at)
+        return self._failing and self.last_error_at is not None and self.last_error_at >= t
 
     def stop(self) -> None:
         pass  # the poller checks hub.stopped()
 
     # -- helpers
     def _error(self, kind: str) -> None:
-        self.last_error, self.last_error_at = kind, self.hub.clock()
+        self.last_error, self.last_error_at, self._failing = kind, self.hub.clock(), True
 
     def _offset_file(self) -> Path:
         return core.approvals_dir(self.hub.root) / "offset"
@@ -369,7 +371,7 @@ class TelegramChannel:
             if str(e) == "http 409" and not (self.hub and self.hub.stopped()):
                 self._conflict()
             raise
-        self.last_poll_ok = self.hub.clock()
+        self.last_poll_ok, self._failing = self.hub.clock(), False
         n = 0
         for u in ups:
             uid = u.get("update_id") if isinstance(u, dict) else None
