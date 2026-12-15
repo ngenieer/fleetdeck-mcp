@@ -131,11 +131,12 @@ def _opened_load() -> dict:
 
 
 def _opened_save(sid: str, prompt: str, terminal: str | None = None, tmux_target: str | None = None,
-                 settings_profile: str | None = None) -> None:
+                 settings_profile: str | None = None, name: str | None = None, cwd: str | None = None) -> None:
     d = _opened_load()
     d[sid] = {"prompt": prompt[:4000], "at": datetime.now().isoformat(timespec="seconds"),
               **({"terminal": terminal} if terminal else {}), **({"tmux_target": tmux_target} if tmux_target else {}),
-              **({"settings_profile": settings_profile} if settings_profile else {})}
+              **({"settings_profile": settings_profile} if settings_profile else {}),
+              **({"name": name} if name else {}), **({"cwd": cwd} if cwd else {})}
     d = dict(sorted(d.items(), key=lambda kv: kv[1]["at"])[-200:])  # keep the latest 200 only
     OPENED_FILE.parent.mkdir(parents=True, exist_ok=True)
     tmp = OPENED_FILE.with_suffix(".tmp")

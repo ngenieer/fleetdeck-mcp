@@ -167,7 +167,16 @@ _PROFILE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 _PROFILE_MAX_BYTES = 64 * 1024
 # Only these keys may appear. Everything else (env, apiKeyHelper, additionalDirectories, statusLine, MCP and plugin
 # settings, skipDangerousModePermissionPrompt, …) is refused: an allowlist, so unknown keys can't widen a window.
-_PROFILE_KEYS = {"hooks", "permissions", "fleetdeck"}
+_PROFILE_KEYS = {"hooks", "permissions", "fleetdeck", "mcp_servers"}
+# "mcp_servers" is fleetdeck's, like "fleetdeck": the MCP servers a window opened with this profile gets, in .mcp.json's
+# mcpServers shape. fleetdeck removes it from the settings and hands it to the window with --mcp-config (written to a
+# 0600 file) next to --strict-mcp-config, so the window loads these servers and no .mcp.json / pre-approval it finds
+# (docs/delegation-and-permissions.md "MCP servers in fleetdeck windows").
+_FLEETDECK_ONLY_KEYS = {"fleetdeck", "mcp_servers"}
+_MCP_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+_MCP_MAX_SERVERS = 20
+_MCP_STDIO_KEYS = {"type", "command", "args", "env"}
+_MCP_REMOTE_KEYS = {"type", "url", "headers"}
 _PROFILE_PERMISSION_KEYS = {"allow", "ask", "deny", "defaultMode"}
 # "fleetdeck" holds fleetdeck's own notes about the profile and is removed before the settings reach Claude Code.
 # Its only key, test_profile: true, marks a profile made for testing hook behavior: such a profile may have
@@ -318,6 +327,8 @@ def _settings_profile_problems(data) -> list[str]:
             problems.append(f"fleetdeck.{k} must be true or false")
     if meta.get("grant_hook") is True:
         problems += _grant_profile_problems(data, meta)
+    if "mcp_servers" in data:
+        problems += _mcp_servers_problems(data["mcp_servers"])
     hooks = data.get("hooks")
     if hooks is not None and not isinstance(hooks, dict):
         problems.append("'hooks' must be an object")
@@ -347,8 +358,54 @@ def _settings_profile_problems(data) -> list[str]:
     return problems
 
 
-def _load_settings_profile(name: str) -> dict:
-    """Load and check the named profile. Returns the settings dict to pass with --settings; raises ValueError."""
+def _str_map(v) -> bool:
+    return isinstance(v, dict) and all(isinstance(k, str) and isinstance(x, str) for k, x in v.items())
+
+
+def _mcp_servers_problems(servers) -> list[str]:
+    """Why a profile's "mcp_servers" can't be used; empty when acceptable. Messages name servers and keys only, never
+    values (env and headers usually hold tokens)."""
+    if not isinstance(servers, dict):
+        return ["'mcp_servers' must be an object: server name → definition (the mcpServers shape of .mcp.json)"]
+    if len(servers) > _MCP_MAX_SERVERS:
+        return [f"'mcp_servers' has more than {_MCP_MAX_SERVERS} servers"]
+    problems = []
+    for name, d in servers.items():
+        if not isinstance(name, str) or not _MCP_NAME_RE.match(name):
+            problems.append("mcp_servers: a server name must be letters, digits, '_', '-' or '.' (max 64)")
+            continue
+        if not isinstance(d, dict):
+            problems.append(f"mcp_servers.{name} must be an object")
+            continue
+        kind = d.get("type", "stdio")
+        if kind == "stdio":
+            allowed = _MCP_STDIO_KEYS
+            if not (isinstance(d.get("command"), str) and d["command"].strip()):
+                problems.append(f"mcp_servers.{name}.command must be a non-empty string")
+            if "args" in d and not (isinstance(d["args"], list) and all(isinstance(a, str) for a in d["args"])):
+                problems.append(f"mcp_servers.{name}.args must be a list of strings")
+            if "env" in d and not _str_map(d["env"]):
+                problems.append(f"mcp_servers.{name}.env must map names to strings")
+        elif kind in ("http", "sse"):
+            allowed = _MCP_REMOTE_KEYS
+            if not (isinstance(d.get("url"), str) and d["url"].startswith(("https://", "http://"))):
+                problems.append(f"mcp_servers.{name}.url must be an http(s) URL")
+            if "headers" in d and not _str_map(d["headers"]):
+                problems.append(f"mcp_servers.{name}.headers must map names to strings")
+        else:
+            problems.append(f"mcp_servers.{name}.type must be stdio, http or sse")
+            continue
+        problems += [f"mcp_servers.{name}.{k} is not allowed (allowed: {', '.join(sorted(allowed))})"
+                     for k in d if k not in allowed]
+    return problems
+
+
+def _mcp_secrets(servers: dict) -> bool:
+    return any(isinstance(d, dict) and (d.get("env") or d.get("headers")) for d in servers.values())
+
+
+def _read_settings_profile(name: str) -> dict:
+    """Load and check the named profile, all of it (fleetdeck's own keys included); raises ValueError."""
     if not isinstance(name, str) or not _PROFILE_NAME_RE.match(name):
         raise ValueError("settings_profile must be a profile name: lowercase letters, digits, '-' or '_' (max 40)")
     folder = _settings_profiles_dir()
@@ -369,7 +426,21 @@ def _load_settings_profile(name: str) -> dict:
     problems = _settings_profile_problems(data)
     if problems:
         raise ValueError(f"settings profile {name!r} refused by this server's policy:\n- " + "\n- ".join(problems))
-    return {k: v for k, v in data.items() if k != "fleetdeck"}  # fleetdeck's notes don't go to Claude Code
+    if _mcp_secrets(data.get("mcp_servers") or {}) and path.stat().st_mode & 0o044:
+        raise ValueError(f"settings profile {name!r} refused: its mcp_servers carry env or headers (often tokens), so "
+                         f"{path} must not be readable by group or others (chmod 600)")
+    return data
+
+
+def _load_settings_profile(name: str) -> dict:
+    """Load and check the named profile. Returns the settings dict to pass with --settings; raises ValueError."""
+    data = _read_settings_profile(name)
+    return {k: v for k, v in data.items() if k not in _FLEETDECK_ONLY_KEYS}  # fleetdeck's keys don't go to Claude Code
+
+
+def _profile_mcp_servers(name: str) -> dict:
+    """The profile's mcp_servers ({} when it has none); raises ValueError like _load_settings_profile."""
+    return dict(_read_settings_profile(name).get("mcp_servers") or {})
 
 
 def _is_test_profile(name: str) -> bool:
