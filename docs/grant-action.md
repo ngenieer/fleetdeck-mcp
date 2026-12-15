@@ -8,7 +8,7 @@ confirmation out of band (G17, §11) — **built 2026-12-15** ([oob-approval.md]
 set by the owner the same day. Background and the checks this builds on: [delegation-and-permissions.md](delegation-and-permissions.md)
 (part B, checks 1–3). Tracked in [ROADMAP.md §5](../ROADMAP.md#5-hardening).
 
-**Second action, `git_merge` (merge a branch locally into `main` or another branch): built 2026-12-15 — §12.**
+**Second action, `git_merge` (merge a branch locally into `main` or another branch): built and tested in a window 2026-12-15 — §12.**
 
 ## Decisions (owner, 2026-12-14)
 
@@ -489,6 +489,8 @@ notification config and are never shown in results or logs.
 
 ## 12. Second action: `git_merge` (built 2026-12-15)
 
+Status: unit-tested, checked headless (§12.7) and in a window (§12.8) — done.
+
 Goal: merging a branch into `main` needs one out-of-band approval (desktop dialog or phone) instead of the owner
 going to the window to press its prompt. Same structure as `git_push`: approval request → one-time grant → the hook
 compares and allows once.
@@ -628,7 +630,7 @@ git doesn't open one anyway).
 | 2 | new grant pinned at `5b54e3ee`, then a commit on `feature` (`cb408a3e`) | same | ask (pin) | **not run** ("feature moved since the owner approved it (now cb408a3e, approved 5b54e3ee)"); in `-p` an ask can't be answered; `main` unchanged |
 | 3 | no grant | same | ask | **not run** ("no live merge grant for this window"); `main` unchanged (`main` is protected; run before the protected-branch change, whose rule gives the same ask here) |
 
-### 12.8 Window test procedure (for the owner; not run yet)
+### 12.8 Window test procedure — **done** (2026-12-15, result below)
 
 Needs: this branch merged, the MCP server restarted, the grant profile installed (§9.3), and a disposable repository
 (e.g. `~/Projects/fleetdeck-hooktest` with `git init -b main`, one commit, a branch `feature` with two commits,
@@ -654,4 +656,19 @@ checked out on `main`).
 8. `close_cli_window` → `grants_removed` when a grant was still live.
 
 Judge every step by the grant log and `git log`, not by the window's account.
+
+**Result of the window test (2026-12-15, server `86398cc`, disposable window `merge-test`, grant profile, strict MCP,
+approval on the phone and the desktop dialog):**
+
+| Time | Event | Result |
+|---|---|---|
+| 11:51:49 | `grant_action(git_merge, source=feature)` | **granted** — approved on the phone (match code `7JV7`); `feature → main`, pinned `025b1c57`, 1 commit, `into_protected: true` |
+| 11:52:17 | the window made a new commit on `feature` (`afbd0150`), then tried the merge | **ask**: "feature moved since the owner approved it (now afbd0150, approved 025b1c57)"; the owner pressed No in the window's prompt — the pin worked as designed |
+| 11:53:17 | `grant_action` again | **granted** — approved on the phone (`YNUU`); pinned `afbd0150`, 2 commits |
+| 11:53:26 | the window ran `git merge --no-ff --no-edit feature` alone, on the first try | **allow**; merge commit `e556861`; grant `used` |
+| — | close | the window closed normally, without force |
+
+Observation: a window whose first instruction says "run it alone; a hook deny of another form is not the owner
+refusing" ran the exact form on the first try — for the push (oob-approval.md §15) and for the merge. Steps 6–7
+(wrong branch → deny with the switch; a conflict) weren't run in the window; they are covered by the unit tests.
 
