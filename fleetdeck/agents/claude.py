@@ -947,19 +947,20 @@ def _reply_scan(f: Path, body: str | None = None, since_ts: float = 0.0, typed: 
         return {"found": False}
     peer = recs[idx]
     anchor_text = (_user_text(peer) if typed is not None else str((_peer_origin(peer) or {}).get("body") or ""))
-    texts, done, ended_by = [], False, None
-    for r in recs[idx + 1:]:
+    texts, done, ended_by, rest = [], False, None, len(recs)
+    for j in range(idx + 1, len(recs)):
+        r = recs[j]
         if r.get("isSidechain"):
             continue
         t = r.get("type")
         if t == "system" and r.get("subtype") == "turn_duration":
-            done, ended_by = True, "turn_end"
+            done, ended_by, rest = True, "turn_end", j + 1
             break
         if (kind := _interrupt_kind(r)):  # refused prompt / Esc: the turn ends with no turn_duration record
-            done, ended_by = True, kind
+            done, ended_by, rest = True, kind, j + 1
             break
         if t == "user" and _user_text(r):
-            done, ended_by = True, "user_typed_next"
+            done, ended_by, rest = True, "user_typed_next", j
             break
         if t == "assistant":
             c = (r.get("message") or {}).get("content")
@@ -972,10 +973,53 @@ def _reply_scan(f: Path, body: str | None = None, since_ts: float = 0.0, typed: 
         who = _split_envelope(anchor_text or "")[1]
     else:
         who = (_split_first_prompt(anchor_text) or (None, None))[1]
+    newer = _newer_turns(recs[rest:]) if done else None
     return {"found": True, "message_at": _local_ts(peer.get("timestamp", "")),
             "message": (anchor_text or "")[:300],
             "reply": "\n\n".join(texts), "done": done, "ended_by": ended_by,
-            **({"sender": who} if who else {})}
+            **({"sender": who} if who else {}), **({"newer": newer} if newer else {})}
+
+
+NEWER_REPLY_MAX = 300
+
+
+def _newer_turns(recs: list[dict]) -> dict | None:
+    """Instructions that reached the window after the answered one (typed by the user, or messages from fleetdeck or
+    another session) and the answer to the latest of them. None when there are none. get_reply otherwise answers only
+    the last fleetdeck message, and an older answer came back as "done" while the window had moved on (12-16)."""
+    count, last, texts, done = 0, None, [], False
+    for r in recs:
+        if r.get("isSidechain"):
+            continue
+        u = _user_text(r)
+        org = None if u else _peer_origin(r)
+        if u or org:
+            count += 1
+            if org:
+                body = _split_envelope(str(org.get("body") or ""))[0].strip()
+                frm = "fleetdeck" if org.get("name") in _FLEETDECK_SENDERS else "other_session"
+            else:
+                body, frm = u, "user"
+            last, texts, done = {"from": frm, "at": _local_ts(r.get("timestamp", "")),
+                                 "instruction": state._deck_line(body, 120)}, [], False
+            continue
+        if last is None:
+            continue
+        if r.get("type") == "assistant":
+            c = (r.get("message") or {}).get("content")
+            for b in ([{"type": "text", "text": c}] if isinstance(c, str) else c or []):
+                if isinstance(b, dict) and b.get("type") == "text" and b.get("text", "").strip():
+                    texts.append(b["text"].strip())
+                    last["reply_at"] = _local_ts(r.get("timestamp", ""))
+        elif (r.get("type") == "system" and r.get("subtype") == "turn_duration") or _interrupt_kind(r):
+            done = True
+    if not count:
+        return None
+    reply = "\n\n".join(texts)
+    return {"count": count, "latest_from": last["from"], "latest_at": last["at"],
+            "latest_instruction": last["instruction"],
+            "latest_reply": (reply[:NEWER_REPLY_MAX] + ("…" if len(reply) > NEWER_REPLY_MAX else "")) or None,
+            "latest_reply_at": last.get("reply_at"), "latest_done": done}
 
 
 def _window_state(sid: str) -> tuple[str | None, str | None]:
@@ -1013,6 +1057,8 @@ def _wait_reply(sid: str, body: str | None, since_ts: float, wait_seconds: int, 
     out = {"reply_status": st, "reply": r["reply"] or None, "message_at": r["message_at"]}
     if r.get("sender"):
         out["sender"] = r["sender"]  # which conversation sent the message this answers (a label, not verified)
+    if r.get("newer"):
+        out["newer_turns"] = r["newer"]
     if r["ended_by"] == "user_typed_next":
         out["reply_note"] = "The user typed a new instruction in that window, so the answer was cut off there."
     elif r["ended_by"] in ("prompt_refused", "interrupted"):
@@ -1029,6 +1075,11 @@ def _wait_reply(sid: str, body: str | None, since_ts: float, wait_seconds: int, 
     elif st == "still_working":
         out["reply_note"] = ("That window is still working. Fetch the finished answer later with get_reply(cli_session_id=...) "
                              "(what it has written so far is in reply).")
+    if (nt := out.get("newer_turns")):
+        line = (f"reply_status and reply are for the message at {out['message_at']}; the window has had "
+                f"{nt['count']} newer instruction(s) since (latest from {nt['latest_from']} at {nt['latest_at']}). "
+                "Its latest answer starts in newer_turns.latest_reply; read_cli_session shows the full flow.")
+        out["reply_note"] = f"{out['reply_note']} {line}" if out.get("reply_note") else line
     return out
 
 
