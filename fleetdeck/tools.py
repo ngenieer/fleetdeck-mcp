@@ -685,8 +685,8 @@ GRANT_REQUIREMENT = ("Set grant_action to \"always ask\" (needs approval) in the
 GRANT_WARNING = ("WARNING: a client that skips tool approval (auto mode, or a session where tools run without asking) "
                  "gives no owner check at all, and the server can't detect that. Observed 2026-12-14: grant_action from a "
                  "conversation in auto mode wrote a grant without any prompt.")
-GRANT_OFF_NEXT = ("Approve the push in the window's own permission prompt (in the window, or by Remote Control on the phone). "
-                  "Tell the window to run the push; the prompt appears there.")
+GRANT_OFF_NEXT = ("Approve the push or merge in the window's own permission prompt (in the window, or by Remote Control on "
+                  "the phone). Tell the window to run it; the prompt appears there.")
 
 
 def _grant_root() -> Path:
@@ -699,15 +699,34 @@ def _fmt_time(t: float) -> str:
 
 def _grant_view(r: dict) -> dict:
     p = r.get("params") or {}
-    return {"grant_id": r.get("grant_id"), "action": r.get("action"), "remote": p.get("remote"), "branch": p.get("branch"),
+    what = ({"source": p.get("source"), "into": p.get("into"), "source_commit": str(p.get("source_sha") or "")[:8],
+             "commits": p.get("commits")} if r.get("action") == grants.GIT_MERGE
+            else {"remote": p.get("remote"), "branch": p.get("branch")})
+    return {"grant_id": r.get("grant_id"), "action": r.get("action"), **what, "command": grants.grant_command(r),
             "repo": str(r.get("repo") or "").replace(str(Path.home()), "~", 1),
             "expires_at": _fmt_time(float(r.get("expires_at", 0))), "expires_in_s": max(0, int(float(r.get("expires_at", 0)) - time.time()))}
 
 
 def _grant_events(sid: str, since: float | None = None, limit: int = 5) -> list[dict]:
-    return [{"at": _fmt_time(e.get("at", 0)), "decision": e.get("decision"), "remote": e.get("remote"),
-             "branch": e.get("branch"), "grant_id": e.get("grant_id"), "reason": e.get("reason")}
+    return [{"at": _fmt_time(e.get("at", 0)), "decision": e.get("decision"), "action": e.get("action") or grants.GIT_PUSH,
+             **({"source": e.get("source"), "into": e.get("into")} if e.get("action") == grants.GIT_MERGE
+                else {"remote": e.get("remote"), "branch": e.get("branch")}),
+             "grant_id": e.get("grant_id"), "reason": e.get("reason")}
             for e in grants.read_log(_grant_root(), sid, since, limit)]
+
+
+def _merge_next_step(source: str, into: str, head: str | None) -> str:
+    """What to tell the window after a merge grant (docs/grant-action.md §12.6)."""
+    cmd = f"git merge --no-ff --no-edit {source}"
+    switch = ("" if head == into else
+              f"First the window must be on {into} (it is on {head or 'no branch'}): have it run `git switch {into}` — "
+              "not covered by the grant; if the window asks, the owner approves that in the window. Then ")
+    return (f"Tell the window with send_to_session: {switch}run `{cmd}` as its own Bash command — alone, with nothing "
+            f"before or after it (no cd/&&/;/pipes, no `git -C`, no -m/--squash/-s). Don't commit to {source} in between: "
+            "the grant is for the commit the owner approved. While the grant is live, any other merge form is denied "
+            "by the hook with the exact form to use: that is not the owner refusing, just retry exactly. A merge that "
+            "stops on conflicts still uses the grant up (one try); `git merge --abort` follows the window's normal "
+            "rules. Then check deck_status or get_reply for the grant decision. Pushing the result is a separate grant.")
 
 
 def _grant_next_step(remote: str, branch: str) -> str:
@@ -719,9 +738,15 @@ def _grant_next_step(remote: str, branch: str) -> str:
 
 
 @mcp.tool()
-async def grant_action(ctx: Context, target: str, target_label: str, remote: str, branch: str, action: str = "git_push") -> dict:
-    """Grant ONE window ONE hard-to-undo action, once, within 10 minutes. First action: action="git_push" — the
-    window may then run exactly `git push <remote> <branch>` once, in the repository it works in, without a prompt.
+async def grant_action(ctx: Context, target: str, target_label: str, remote: str | None = None, branch: str | None = None,
+                       action: str = "git_push", source: str | None = None, into: str | None = None) -> dict:
+    """Grant ONE window ONE hard-to-undo action, once, within 10 minutes. Actions:
+    - action="git_push" (remote, branch): the window may run exactly `git push <remote> <branch>` once, in the
+      repository it works in, without a prompt.
+    - action="git_merge" (source, into="main"): the window may run `git merge --no-ff --no-edit <source>` once while
+      on branch <into>. The source's current tip commit is pinned: a new commit on it afterwards voids the grant.
+      Switching to <into> is not covered (the window must be on it, or switch first and the owner approves that in
+      the window). Pushing the merge is a separate git_push grant.
     The owner approves OUT OF BAND — on their phone (the dedicated approval bot) and in a dialog on this computer's
     screen, asked at once; the first answer counts. This call waits up to 45 s; without an answer it returns
     outcome="pending_owner" with a match code — don't call again, check deck_status or get_reply ("approval"). With
@@ -732,9 +757,10 @@ async def grant_action(ctx: Context, target: str, target_label: str, remote: str
     another session asked for it.
     - target / target_label: the window, as for send_to_session (from deck_status or list_cli_sessions(open_only=true)).
       Only windows fleetdeck opened with a grant settings profile can receive grants.
-    - remote, branch: e.g. "origin", "feature-x". Force pushes, branch deletion, --mirror and --prune are never granted
-      (always refused in the window). A new grant for the same window replaces the previous one.
-    - Result: what was granted (window, repository, remote, branch, expiry) and the exact command for the window.
+    - remote, branch (git_push): e.g. "origin", "feature-x". Force pushes, branch deletion, --mirror and --prune are
+      never granted (always refused in the window). A new grant for the same window replaces the previous one.
+    - source, into (git_merge): local branches of the window's repository; into defaults to "main".
+    - Result: what was granted (window, repository, remote/branch or source/into/commit, expiry) and the exact command.
       This tool sends nothing: tell the window with send_to_session afterwards. deck_status and get_reply show whether
       the grant was used."""
     mode = _grant_mode()
@@ -747,10 +773,24 @@ async def grant_action(ctx: Context, target: str, target_label: str, remote: str
         raise ValueError(f"FLEETDECK_GRANT_CONFIRM={mode!r} is not one of {', '.join(state.GRANT_CONFIRM_MODES)}; grant_action is off.")
     if action not in grants.ACTIONS:
         raise ValueError(f"action must be one of: {', '.join(grants.ACTIONS)}")
-    if not grants.valid_remote(remote):
-        raise ValueError("remote must be a remote name such as 'origin' (letters, digits, '.', '_', '-'; no leading '-')")
-    if not grants.valid_branch(branch):
-        raise ValueError("branch is not a valid branch name (no spaces, '..', ':', '~', '^', '?', '*', '[', leading '-', or HEAD)")
+    bad_branch = "is not a valid branch name (no spaces, '..', ':', '~', '^', '?', '*', '[', leading '-', or HEAD)"
+    if action == grants.GIT_MERGE:
+        into = into or "main"
+        if remote or branch:
+            raise ValueError("git_merge takes source and into, not remote/branch (pushing the merge is a separate git_push grant)")
+        if not grants.valid_branch(source):
+            raise ValueError(f"source {bad_branch}")
+        if not grants.valid_branch(into):
+            raise ValueError(f"into {bad_branch}")
+        if source == into:
+            raise ValueError("source and into are the same branch")
+    else:
+        if source or into:
+            raise ValueError("git_push takes remote and branch, not source/into")
+        if not grants.valid_remote(remote):
+            raise ValueError("remote must be a remote name such as 'origin' (letters, digits, '.', '_', '-'; no leading '-')")
+        if not grants.valid_branch(branch):
+            raise ValueError(f"branch {bad_branch}")
     if not target or not target_label:
         raise ValueError("Both target (session_id) and target_label are required — values from deck_status or "
                          "list_cli_sessions(open_only=true).")
@@ -771,20 +811,22 @@ async def grant_action(ctx: Context, target: str, target_label: str, remote: str
         raise ValueError("The window's registration can't be verified (pid/start time), so no grant is written.")
     opened = state._opened_load().get(sid)
     if not opened:
-        raise ValueError("This window wasn't opened by fleetdeck, so it has no grant hook. Approve the push in the window instead.")
+        raise ValueError("This window wasn't opened by fleetdeck, so it has no grant hook. Approve the push or merge in the window instead.")
     why = policy._grant_profile_refusal(opened.get("settings_profile"))
     if why:
-        raise ValueError(f"No grant for this window: {why}. Approve the push in the window instead, or open a new window "
+        raise ValueError(f"No grant for this window: {why}. Approve the push or merge in the window instead, or open a new window "
                          "with a grant profile (open_cli_window(settings_profile=…)).")
     cwd = entry.get("cwd") or opt.get("window_cwd")
     repo = await anyio.to_thread.run_sync(lambda: grants.git_toplevel(cwd))
     if not repo:
         raise ValueError(f"The window's folder ({cwd}) isn't inside a git repository.")
+    name = (opt.get("window_name") or "(no name)").strip()
+    repo_disp = repo.replace(str(Path.home()), "~", 1)
+    if action == grants.GIT_MERGE:
+        return await _grant_merge(ctx, mode, opt, entry, repo, source, into, name, repo_disp)
     url = await anyio.to_thread.run_sync(lambda: grants.remote_push_url(repo, remote))
     if not url:
         raise ValueError(f"Remote {remote!r} isn't configured in {repo}.")
-    name = (opt.get("window_name") or "(no name)").strip()
-    repo_disp = repo.replace(str(Path.home()), "~", 1)
     summary = (f"Window '{name}' may run once, within 10 minutes:\n  git push {remote} {branch}\n"
                f"repository {repo_disp}\nremote {remote} = {grants.redact_url(url)}\n(force push, delete, --mirror, --prune: never)")
 
@@ -822,6 +864,87 @@ async def grant_action(ctx: Context, target: str, target_label: str, remote: str
             "command": f"git push {remote} {branch}",
             "next_step": _grant_next_step(remote, branch),
             **({"requirement": GRANT_REQUIREMENT, "warning": GRANT_WARNING} if via == "client-approval" else {})}
+
+
+def _merge_facts(repo: str, source: str, into: str) -> dict:
+    """Read-only git facts for a merge grant; raises ValueError with what is wrong."""
+    tip = grants.branch_tip(repo, source)
+    if not tip:
+        raise ValueError(f"{source!r} isn't a local branch of {repo} (or a tag/other ref of the same name makes "
+                         "`git merge` ambiguous).")
+    if not grants.branch_tip(repo, into):
+        raise ValueError(f"{into!r} isn't a local branch of {repo} (or a tag/other ref of the same name).")
+    commits = grants.commits_between(repo, into, source)
+    if commits == 0:
+        raise ValueError(f"Nothing to merge: {into} already contains every commit of {source}.")
+    return {"source_sha": tip, "commits": commits, "head": grants.current_branch(repo)}
+
+
+def _merge_text(source: str, into: str, facts: dict, repo_disp: str, name: str) -> tuple[str, list[str], str]:
+    """(title, lines, summary) for the approval channels and the client confirmation."""
+    n = facts["commits"]
+    count = f"{n} commit{'s' if n != 1 else ''}" if n is not None else "commits: unknown"
+    title = f"Action: git merge into {into} (one time)"
+    lines = [f"Window: {name}", f"Repo: {repo_disp}", f"Merge: {source} → {into}",
+             f"Commit: {facts['source_sha'][:8]} ({count})",
+             "After approval the window may merge once within 10 minutes; a new commit on the source voids it."]
+    summary = (f"Window '{name}' may run once, within 10 minutes:\n  git merge --no-ff --no-edit {source}\n"
+               f"while on {into}, repository {repo_disp}\n{source} at {facts['source_sha'][:8]} ({count})")
+    return title, lines, summary
+
+
+async def _grant_merge(ctx, mode, opt, entry, repo, source, into, name, repo_disp) -> dict:
+    facts = await anyio.to_thread.run_sync(lambda: _merge_facts(repo, source, into))
+    facts["into_protected"] = into in await anyio.to_thread.run_sync(_protected_branches)
+    title, lines, summary = _merge_text(source, into, facts, repo_disp, name)
+    sid = opt["sid"]
+    cmd = f"git merge --no-ff --no-edit {source}"
+    base = {"session_id": sid, "window": name, "action": grants.GIT_MERGE, "source": source, "into": into,
+            "source_commit": facts["source_sha"][:8], "commits": facts["commits"], "repo": repo_disp,
+            "window_branch": facts["head"], "into_protected": facts["into_protected"]}
+    if mode == "out-of-band":
+        params = {"action": grants.GIT_MERGE, "repo": os.path.realpath(repo), "source": source, "into": into,
+                  "source_sha": facts["source_sha"], "commits": facts["commits"]}
+        out = await _ask_out_of_band(opt, entry, name, params, title, lines, f"merging {source} into {into}")
+        out = {**base, **out}
+        if out.get("granted"):
+            out.update(command=cmd, next_step=_merge_next_step(source, into, facts["head"]))
+        else:
+            out.setdefault("command", cmd)
+        return out
+    use_form = policy._form_elicitation_supported(ctx)
+    if mode == "elicitation" and not use_form:
+        raise ValueError("FLEETDECK_GRANT_CONFIRM=elicitation, but this client can't show a confirmation form "
+                         "(self_check → client.capabilities.elicitation). No grant written.")
+    if mode in ("elicitation", "auto") and use_form:
+        Confirm = create_model("ConfirmMerge", allow=(bool, Field(default=False, description=f"Allow: merge {source} into {into}")))
+        res = await ctx.elicit(message="Grant a one-time merge?\n" + summary, schema=Confirm)
+        if res.action != "accept" or not res.data.allow:
+            return {"granted": False, "outcome": "declined_by_user", "session_id": sid,
+                    "next_step": "Don't ask again right away. The owner declined."}
+        via = "elicitation"
+    else:
+        via = "client-approval"
+    rec = grants.new_merge_record(session_id=sid, window_pid=entry.get("pid"), window_proc_start=entry.get("procStart"),
+                                  repo=repo, source=source, into=into, source_sha=facts["source_sha"],
+                                  commits=facts["commits"], approved_via=via)
+    await anyio.to_thread.run_sync(lambda: _write_grant(rec, f"grant_action ({via})"))
+    return {"granted": True, **base, **_grant_view(rec), "approved_via": via, "approval": summary, "command": cmd,
+            "next_step": _merge_next_step(source, into, facts["head"]),
+            **({"requirement": GRANT_REQUIREMENT, "warning": GRANT_WARNING} if via == "client-approval" else {})}
+
+
+def _write_grant(rec: dict, reason: str) -> None:
+    root = _grant_root()
+    p = rec["params"]
+    grants.sweep(root)
+    grants.write_grant(root, rec)
+    what = ({"source": p["source"], "into": p["into"]} if rec["action"] == grants.GIT_MERGE
+            else {"remote": p["remote"], "branch": p["branch"]})
+    grants.log_event(root, {"session_id": rec["session_id"], "decision": "granted", "grant_id": rec["grant_id"],
+                            "action": rec["action"], **what, "reason": reason})
+    state._log("grant_written", sid=rec["session_id"], grant_id=rec["grant_id"], action=rec["action"], **what,
+               via=rec["approved_via"])
 
 
 # ---------------------------------------------------------------------------
@@ -872,6 +995,17 @@ def _approve_grant(rec: dict) -> dict:
     sid = w["session_id"]
     if not _same_process(claude._registry_entry(sid), w):
         return {"ok": False, "reason": "the window closed or changed since the request"}
+    if p.get("action") == grants.GIT_MERGE:
+        if grants.branch_tip(p["repo"], p["source"]) != p["source_sha"]:
+            return {"ok": False, "reason": f"{p['source']} moved since the request (the approved commit is no longer its tip)"}
+        if not grants.branch_tip(p["repo"], p["into"]):
+            return {"ok": False, "reason": f"branch {p['into']} is gone"}
+        g = grants.new_merge_record(session_id=sid, window_pid=w.get("pid"), window_proc_start=w.get("proc_start"),
+                                    repo=p["repo"], source=p["source"], into=p["into"], source_sha=p["source_sha"],
+                                    commits=p.get("commits"), approved_via="out-of-band")
+        _write_grant(g, f"grant_action (out-of-band {rec['match_code']})")
+        return {"ok": True, "status": approvals.APPROVED, "grant_id": g["grant_id"], "grant_expires_at": g["expires_at"],
+                "note": f"one merge allowed until {time.strftime('%H:%M', time.localtime(g['expires_at']))}"}
     url = grants.remote_push_url(p["repo"], p["remote"])
     if not url or grants.url_digest(url) != p["remote_url_sha256"]:
         return {"ok": False, "reason": f"remote {p['remote']} changed since the request"}
@@ -968,7 +1102,9 @@ def _approval_view(sid: str) -> dict:
     return {"approval": _approval_brief(reqs[-1])} if reqs else {}
 
 
-async def _grant_out_of_band(opt, entry, repo, remote, branch, url, name, repo_disp) -> dict:
+async def _ask_out_of_band(opt, entry, name: str, params: dict, title: str, lines: list[str], what: str) -> dict:
+    """Ask the owner out of band for a grant; the grant is written on Approve (_approve_grant). → granted True with
+    grant_id/expiry, or granted False with the outcome. The caller adds the action's fields, command and next_step."""
     svc, report = await anyio.to_thread.run_sync(_approval_service)
     sid = opt["sid"]
     if svc is None:
@@ -977,27 +1113,35 @@ async def _grant_out_of_band(opt, entry, repo, remote, branch, url, name, repo_d
                            f"({_channels_unavailable(report)}). No grant written."),
                 "next_step": GRANT_OFF_NEXT}
     window = {"session_id": sid, "pid": entry.get("pid"), "proc_start": entry.get("procStart"), "name": name}
-    params = {"repo": os.path.realpath(repo), "remote": remote, "remote_url_sha256": grants.url_digest(url),
-              "branch": branch, "force": False}
-    lines = [f"Window: {name}", f"Repo: {repo_disp}", f"Remote: {remote} → {grants.redact_url(url)}",
-             f"Branch: {branch}", "After approval the window may push once within 10 minutes."]
     try:
-        rec = await anyio.to_thread.run_sync(lambda: svc.create("grant", window, params, "Action: git push (one time, no force)", lines))
+        rec = await anyio.to_thread.run_sync(lambda: svc.create("grant", window, params, title, lines))
     except ValueError as e:
         return {"granted": False, "outcome": "refused", "session_id": sid, "reason": str(e)}
     rec = await anyio.to_thread.run_sync(lambda: svc.wait(rec["request_id"], state.APPROVAL_WAIT)) or rec
-    base = {"session_id": sid, "window": name, "remote": remote, "branch": branch, "repo": repo_disp,
-            "remote_url": grants.redact_url(url), "approved_via": "out-of-band"}
     if rec["status"] == approvals.PENDING:
-        return {"granted": False, **base, **_pending_owner(rec, f"git push {remote} {branch}"),
-                "command": f"git push {remote} {branch}"}
+        return {"granted": False, "approved_via": "out-of-band", **_pending_owner(rec, what)}
     res = rec.get("result") or {}
     if rec["status"] in (approvals.APPROVED, approvals.USED) and res.get("grant_id"):
-        return {"granted": True, **base, "grant_id": res["grant_id"], "expires_at": _fmt_time(float(res["grant_expires_at"])),
+        return {"granted": True, "approved_via": "out-of-band", "grant_id": res["grant_id"],
+                "expires_at": _fmt_time(float(res["grant_expires_at"])),
                 "expires_in_s": max(0, int(float(res["grant_expires_at"]) - time.time())),
-                "approval": _approval_brief(rec), "command": f"git push {remote} {branch}",
-                "next_step": _grant_next_step(remote, branch)}
-    return {"granted": False, **base, **_not_approved(rec), "next_step": GRANT_OFF_NEXT}
+                "approval": _approval_brief(rec)}
+    return {"granted": False, "approved_via": "out-of-band", **_not_approved(rec), "next_step": GRANT_OFF_NEXT}
+
+
+async def _grant_out_of_band(opt, entry, repo, remote, branch, url, name, repo_disp) -> dict:
+    params = {"action": grants.GIT_PUSH, "repo": os.path.realpath(repo), "remote": remote,
+              "remote_url_sha256": grants.url_digest(url), "branch": branch, "force": False}
+    lines = [f"Window: {name}", f"Repo: {repo_disp}", f"Remote: {remote} → {grants.redact_url(url)}",
+             f"Branch: {branch}", "After approval the window may push once within 10 minutes."]
+    cmd = f"git push {remote} {branch}"
+    out = await _ask_out_of_band(opt, entry, name, params, "Action: git push (one time, no force)", lines, cmd)
+    base = {"session_id": opt["sid"], "window": name, "remote": remote, "branch": branch, "repo": repo_disp,
+            "remote_url": grants.redact_url(url)}
+    out = {**base, **out, "command": cmd}
+    if out.get("granted"):
+        out["next_step"] = _grant_next_step(remote, branch)
+    return out
 
 
 async def _close_force_out_of_band(svc, opt, entry, name) -> dict:
@@ -1477,6 +1621,16 @@ def _client_report(ctx: Context | None) -> dict:
     }
 
 
+def _protected_branches() -> list[str]:
+    """FLEETDECK_PROTECTED_BRANCHES (default main,master), also written to the state folder for the hook."""
+    names = list(grants.parse_protected(state.PROTECTED_BRANCHES))
+    try:
+        grants.write_protected(_grant_root(), names)
+    except OSError as e:
+        state._log("protected_branches_write_failed", error=type(e).__name__)
+    return names
+
+
 def _grants_report(client: dict) -> dict:
     mode = _grant_mode()
     form = bool(client.get("form_elicitation"))
@@ -1492,7 +1646,10 @@ def _grants_report(client: dict) -> dict:
         live = 0
     return {"confirm": state._setting(state.GRANT_CONFIRM, "GRANT_CONFIRM"), "effective_for_this_client": effective,
             "requirement": GRANT_REQUIREMENT, "warning": GRANT_WARNING, "hook_program": str(hook) if hook.exists() else None,
-            "windows_with_live_grant": live}
+            "windows_with_live_grant": live,
+            "protected_branches": {**state._setting(_protected_branches(), "PROTECTED_BRANCHES"),
+                                   "meaning": "without a merge grant, a merge into these is asked in the window; other "
+                                              "merges follow the window's own rules"}}
 
 
 def _oob_effective() -> str:
@@ -1586,6 +1743,10 @@ def self_check(ctx: Context | None = None) -> dict:
 
 
 def _startup_check() -> None:
+    try:  # hand the protected-branch setting to the grant hook (it can't read the server's environment)
+        _protected_branches()
+    except Exception as e:  # noqa: BLE001
+        state._log("protected_branches_error", error=type(e).__name__)
     try:  # pending phone approvals of an earlier server process can't be acted on as asked (oob-approval.md §8)
         if _approval_service()[0] is None:
             approvals.expire_orphans(_grant_root())
