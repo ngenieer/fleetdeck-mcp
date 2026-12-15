@@ -210,7 +210,8 @@ def read_cli_session(
       contain secrets such as tokens or .env values, so turn it on only when needed.
     Subagent internals are left out.
     Messages sent through send_to_session show as role=peer, from="fleetdeck"; when the sending conversation gave a
-    sender name (or its MCP client is known) the item also has sender = {sender, client} — a label, not verified.
+    sender name (or its MCP client is known) the item also has sender = {sender, client} — a label, not verified. A first instruction from open_cli_window is recorded as typed
+    (role=user) and then also has from="fleetdeck", via="open_cli_window" and sender.
     """
     f = claude._resolve_session(cli_session_id)
     last_n = max(1, min(last_n, 200))
@@ -571,7 +572,8 @@ def get_reply(cli_session_id: str, wait_seconds: int = 45) -> dict:
     For a window opened with open_cli_window that hasn't been sent a message yet, returns the answer to its first instruction.
     Also carries approval (a phone approval request for that window: pending or recently decided) when there is one.
     - cli_session_id: target_session_id from send_to_session's result, or session_id from open_cli_window (8+ leading characters).
-    sender (when present): {sender, client} of the conversation that sent the message being answered — a label, not verified.
+    sender (when present): {sender, client} of the conversation that sent the message being answered (or open_cli_window's
+    first instruction) — a label, not verified.
     A window fleetdeck just opened that hasn't registered yet gives reply_status="waiting_for_startup_prompt" with startup_prompt
     (it may be stopped on a Claude Code startup question only the user can answer) instead of a "No transcript" error."""
     try:
@@ -626,7 +628,7 @@ def _startup_rows(reg: dict, now: float) -> list[dict]:
                      "cwd": op["cwd"].replace(home, "~", 1) if op.get("cwd") else None,
                      "state": "waiting_for_startup_prompt", "waiting_for": sp.get("question") or "startup question (possible)",
                      "last_instruction": state._deck_line(op.get("prompt"), 120), "instruction_from": "fleetdeck",
-                     "from_session": None, "instruction_sender": None, "since_instruction_s": sp["since_open_s"], "reply_first_line": None,
+                     "from_session": None, "instruction_sender": op.get("sender"), "since_instruction_s": sp["since_open_s"], "reply_first_line": None,
                      "remote_control": False, "fleetdeck_watch": False, "startup_prompt": sp})
     return rows
 
@@ -1285,7 +1287,8 @@ def deck_status(cwd_contains: str | None = None, include_recent_closed: int = 0)
     Claude Code's folder trust or MCP server question — startup_prompt.note says what to tell the user) >
     working (longest-running first) > idle > closed.
     Per window: window_name, host (terminal app), cwd, state, last_instruction (first line) and who sent it
-    (instruction_from: user / fleetdeck / other_session, with from_session; for fleetdeck messages instruction_sender =
+    (instruction_from: user / fleetdeck / other_session, with from_session; open_cli_window's first instruction counts as
+    fleetdeck; for fleetdeck messages instruction_sender =
     the sending conversation's label {sender, client}, not verified), since_instruction_s, reply_first_line
     (first line of the latest answer, ≤120 chars; no tool output), remote_control, fleetdeck_watch (a completion notice is pending); when present: turn_ended, grant, approval (a phone
     approval request for that window — pending, or decided in the last 10 minutes; only the server sees the answer).
@@ -1429,6 +1432,8 @@ def open_cli_window(
     notify: bool = True,
     remote_control: bool | None = None,
     settings_profile: str | None = None,
+    sender: str | None = None,
+    ctx: Context = None,
 ) -> dict:
     """Open a new terminal tab (or window) on the user's screen and start interactive Claude Code with a first instruction.
     Unlike run_task, which runs in the background with no screen and returns only the result, a window opened with this tool
@@ -1438,6 +1443,13 @@ def open_cli_window(
     **Before opening, always** call suggest_window_setup and ask the user its two ask_user questions (working folder, window name)
     through a selection UI. Skip this only if the user already gave both the folder and the name. If they cancel, don't open.
     - prompt: the first instruction (max 4000 characters). Passed as a single argument, never through a shell.
+      Claude Code records it as if the user had typed it, so fleetdeck appends a sender line and a short note
+      ('(fleetdeck sender: … · client: …)', '(fleetdeck delivery note: …)') telling the window it came through fleetdeck
+      from another conversation. If the instruction forbids something until approval arrives, say so in it (for example
+      "don't merge or push until fleetdeck relays the approval") — the window can then tell a later relayed approval apart.
+    - sender: (optional) a short name for this conversation (max 40 characters, one line), as for send_to_session. The MCP
+      client's name is added automatically. read_cli_session, get_reply and deck_status (instruction_from="fleetdeck",
+      instruction_sender) show it. A label to tell senders apart, not verified and not a security boundary.
     - cwd: working folder — required, the one the user picked (existing folders inside the allowed roots only,
       default: home). Refused if empty.
     - name: window name (derived from the first instruction if omitted). ' (2)' is appended if it clashes with an open window.
@@ -1474,6 +1486,8 @@ def open_cli_window(
         raise ValueError("prompt is empty")
     if len(prompt) > 4000:
         raise ValueError("prompt is limited to 4000 characters")
+    if re.search(r"\(\s*fleetdeck (sender|delivery note)\s*:", prompt, re.I):
+        raise ValueError("prompt can't contain '(fleetdeck sender: …)' or '(fleetdeck delivery note: …)' — the server adds those itself")
     if not cwd or not cwd.strip():
         raise ValueError("cwd (working folder) is missing. Call suggest_window_setup, ask the user for the working folder and window name "
                          "through a selection UI, then call again with the chosen folder as cwd.")
@@ -1508,7 +1522,9 @@ def open_cli_window(
         cl += ["--settings", settings_arg]
     mcp_args, mcp_file = claude._window_mcp_args(sid, mcp_servers)  # default: --strict-mcp-config (no .mcp.json questions)
     cl += mcp_args
-    cl += ["--", prompt]
+    who = {"sender": claude._clean_label(sender), "client": claude._clean_label(_client_report(ctx).get("name"))}
+    first = prompt + claude._first_prompt_envelope(who["sender"], who["client"])
+    cl += ["--", first]
     cl = terminals._shell_wrap(cl)
     session_env = terminals._session_env()
     env = terminals._terminal_env(env, session_env)
@@ -1542,7 +1558,7 @@ def open_cli_window(
     state._log("open_window", sid=sid, at=time.strftime("%Y-%m-%dT%H:%M:%S%z"), cwd=str(wd), name=nm, mode=permission_mode,
                adapter=adapter, as_tab=as_tab, terminal_was_running=was_running, launch=launch, layout=layout,
                settings_profile=settings_profile, window_mcp=claude._window_mcp_mode(), mcp_servers=sorted(mcp_servers),
-               argv=["<prompt>" if a == prompt else f"<settings:{settings_profile}>" if a == settings_arg
+               argv=["<prompt>" if a == first else f"<settings:{settings_profile}>" if a == settings_arg
                      else f"<mcp-config:{','.join(sorted(mcp_servers))}>" if mcp_file and a == str(mcp_file) else a
                      for a in run_argv])
     tab_note = terminals._tab_note(adapter, layout) if as_tab else None
@@ -1553,7 +1569,7 @@ def open_cli_window(
                                                                 if as_tab else None), notify)
     try:
         state._opened_save(sid, prompt, terminal=adapter, tmux_target=tmux_target, settings_profile=settings_profile,
-                           name=nm, cwd=str(wd))
+                           name=nm, cwd=str(wd), sender=who)
     except OSError as e:
         state._log("opened_save_error", error=str(e))
     deadline = time.time() + max(0, min(wait_seconds, 50))
@@ -1567,7 +1583,8 @@ def open_cli_window(
            "opened_as": "tab" if as_tab else "window",
            "permission_mode": permission_mode or "(user's usual setting)",
            "terminal_adapter": adapter,
-           "remote_control": rc}
+           "remote_control": rc,
+           "sender": who}
     if settings_profile:
         out["settings_profile"] = settings_profile
     out["mcp"] = {"mode": claude._window_mcp_mode(), "servers": sorted(mcp_servers)}

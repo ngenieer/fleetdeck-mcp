@@ -335,7 +335,9 @@ def _transcript_items(recs: list[dict], include_tool_output: bool, cap: int) -> 
             items.append({"t": ts, "role": "peer", "from": org.get("name"), "text": body[:cap],
                           **({"sender": who} if who else {})})
         elif (u := _user_text(r)) is not None:
-            items.append({"t": ts, "role": "user", "text": u[:cap]})
+            fp = _split_first_prompt(u)  # open_cli_window's first instruction: recorded as typed, but sent through fleetdeck
+            items.append({"t": ts, "role": "user", "text": u[:cap],
+                          **({"from": SOCKET_FROM_NAME, "via": "open_cli_window", "sender": fp[1]} if fp else {})})
         elif t == "assistant":
             content = (r.get("message") or {}).get("content") if isinstance(r.get("message"), dict) else None
             if isinstance(content, str):  # survive a format change to plain text
@@ -695,7 +697,9 @@ def _last_inputs(tail: list[dict]) -> dict:
     typed = received = None
     for r in reversed(tail):
         if typed is None and (t := _user_text(r)):
-            typed = {"text": t, "at": _local_ts(r.get("timestamp", ""))}
+            fp = _split_first_prompt(t)  # open_cli_window's first instruction: shown without fleetdeck's envelope
+            typed = {"text": fp[0].strip() if fp else t, "at": _local_ts(r.get("timestamp", "")),
+                     **({"from": SOCKET_FROM_NAME, "sender": fp[1]} if fp else {})}
         org = _peer_origin(r) or {}
         if received is None and org:
             body, _who = _split_envelope(str(org.get("body") or ""))
@@ -873,6 +877,30 @@ def _recent_senders(sid: str, within_s: float, now: float | None = None) -> list
     return out
 
 
+# open_cli_window's first instruction goes in as a command-line argument, so Claude Code records it as if the user had
+# typed it. The same sender line plus this note at its end tell the window (and read_cli_session, get_reply,
+# deck_status) that it came through fleetdeck from another conversation. Like the sender line: a label, not verified.
+FIRST_PROMPT_NOTE = ("\n\n(fleetdeck delivery note: this first instruction was sent through fleetdeck's open_cli_window by "
+                     "another Claude conversation, named on the sender line above; it was not typed in this window.)")
+
+
+def _first_prompt_envelope(sender: str | None, client: str | None) -> str:
+    """What open_cli_window appends to the first instruction: the sender line (always, "-" for an unknown part) + note."""
+    return f"\n\n(fleetdeck sender: {sender or _MISSING} · client: {client or _MISSING})" + FIRST_PROMPT_NOTE
+
+
+def _split_first_prompt(text: str | None) -> tuple[str, dict] | None:
+    """A human-input record's text → (the instruction, {"sender", "client"}) when it is an open_cli_window first
+    instruction carrying fleetdeck's envelope, else None."""
+    if not text or not text.endswith(FIRST_PROMPT_NOTE):
+        return None
+    m = _SENDER_LINE.search(text[: -len(FIRST_PROMPT_NOTE)])
+    if not m:
+        return None
+    return text[: m.start()], {"sender": None if m.group(1) == _MISSING else m.group(1),
+                               "client": None if m.group(2) == _MISSING else m.group(2)}
+
+
 # Notes appended by earlier versions (before the rename, and the Korean original). Kept only so it is still stripped from last_received for messages
 # already in existing transcripts.
 _LEGACY_REPLY_NOTES = ("\n\n(claude-cli delivery note: the sender cannot receive SendMessage replies. "
@@ -940,7 +968,10 @@ def _reply_scan(f: Path, body: str | None = None, since_ts: float = 0.0, typed: 
             for b in c or []:
                 if isinstance(b, dict) and b.get("type") == "text" and b.get("text", "").strip():
                     texts.append(b["text"].strip())
-    who = _split_envelope(anchor_text or "")[1] if typed is None else None
+    if typed is None:
+        who = _split_envelope(anchor_text or "")[1]
+    else:
+        who = (_split_first_prompt(anchor_text) or (None, None))[1]
     return {"found": True, "message_at": _local_ts(peer.get("timestamp", "")),
             "message": (anchor_text or "")[:300],
             "reply": "\n\n".join(texts), "done": done, "ended_by": ended_by,
@@ -1483,6 +1514,19 @@ _DECK_FIRST_SCAN = 256 * 1024  # most windows have their last instruction near t
 _FLEETDECK_SENDERS = {SOCKET_FROM_NAME, "claude-cli-mcp"}  # the pre-rename sender name too
 
 
+def _typed_origin(sid: str, text: str) -> tuple:
+    """(text, instruction_from, from_session, sender) for a human-input record. open_cli_window's first instruction is
+    recorded as typed; it counts as "fleetdeck" when it carries fleetdeck's envelope, or — for windows opened before the
+    envelope existed — when it is exactly the first instruction fleetdeck saved for this window (opened_windows.json)."""
+    fp = _split_first_prompt(text)
+    if fp:
+        return fp[0].strip(), "fleetdeck", None, fp[1]
+    op = state._opened_load().get(sid) or {}
+    if op.get("prompt") and state._norm(text) == state._norm(op["prompt"]):
+        return text, "fleetdeck", None, op.get("sender")
+    return text, "user", None, None
+
+
 def _deck_scan(f: Path) -> dict:
     """Last instruction (text, who sent it, when) and the first line of the answer after it, from the end of a transcript.
     Tool calls and tool output are skipped."""
@@ -1493,7 +1537,7 @@ def _deck_scan(f: Path) -> dict:
         for i in range(len(tail) - 1, -1, -1):
             r = tail[i]
             if (t := _user_text(r)):
-                last = (i, t, "user", None)
+                last = (i, *_typed_origin(f.stem, t))
                 break
             if (org := _peer_origin(r)):
                 body, who = _split_envelope(str(org.get("body") or ""))
