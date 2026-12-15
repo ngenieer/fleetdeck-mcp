@@ -195,7 +195,8 @@ def _code_freshness() -> dict:
            "loaded_file_sha256": _LOADED_CODE["file_sha256"], "current_file_sha256": now["file_sha256"],
            "up_to_date": _LOADED_CODE["file_sha256"] == now["file_sha256"]}
     if not out["up_to_date"]:
-        out["note"] = ("server.py changed on disk since this server started; it is still running the old code. "
+        out["note"] = ("The server's code (the fleetdeck package or fleetdeck_mcp.py) changed on disk since this server "
+                       "started; it is still running the old code. "
                        "Restart the MCP client (e.g. quit and reopen Claude Desktop) to load the new code.")
     return out
 
