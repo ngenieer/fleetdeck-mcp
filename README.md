@@ -47,7 +47,7 @@ Design history and field observations are in [NOTES.md](NOTES.md); the plan for 
 | `list_cli_sessions(limit=10, cwd_contains?, open_only=false)` | Claude Code sessions on this machine (terminal, IDE, `run_task`). Open windows (`open`) first, then by recent activity. Includes title, cwd, first/last instruction, window name, `host` (VS Code, Ptyxis terminal, Claude Desktop, … — detected from ancestor processes) and `window_status` (idle/busy/waiting). |
 | `cli_session_tools(cli_session_id, include_tool_names=false)` | MCP servers connected to that session with tool counts (or names), built-in tools, and servers that failed to connect. Rebuilt from the transcript's `api-request-shape` + accumulated `deferred_tools_delta` (changes after `recorded_at` are unknown). |
 | `read_cli_session(cli_session_id, last_n=30, include_tool_output=false)` | Recent flow of a session (instructions, answers, tool summaries) + `state_hint` (working / waiting_for_user / idle). |
-| `send_to_session(message, target?, expect_cwd?, wait_seconds=45, wait_reply_seconds=40)` | Send a message to an **open window**. **A person picks the receiving window** (see [Choosing the receiving window](#choosing-the-receiving-window)). Returns the receiving window's answer as `reply`. |
+| `send_to_session(message, target?, expect_cwd?, wait_seconds=45, wait_reply_seconds=40, sender?)` | Send a message to an **open window**. **A person picks the receiving window** (see [Choosing the receiving window](#choosing-the-receiving-window)). Returns the receiving window's answer as `reply`. `sender` labels which conversation sent it ([Which conversation sent a message](#which-conversation-sent-a-message)). |
 | `get_reply(cli_session_id, wait_seconds=45)` | The answer a window wrote to the last message sent with `send_to_session` (or to its first instruction, for windows opened with `open_cli_window`). Waits for the end of the turn. |
 | `suggest_window_setup(prompt)` | Before opening a window: working-folder candidates (folders named in the prompt → recent session folders → git repos under `~/Projects`, labeled with recent session names) and a suggested window name, for the client to confirm with the user. |
 | `open_cli_window(prompt, cwd, name?, permission_mode?, model?, placement="tab", remote_control?, settings_profile?)` | Open a **new terminal tab or window** (Ptyxis, GNOME Terminal, Konsole, kitty, WezTerm, Alacritty, foot, xterm, or a tmux window on headless machines — see [Opening new windows](#opening-new-windows)) running interactive `claude` with the first instruction. Returns `session_id` and `target_label` for `send_to_session`, plus the first `reply`. `settings_profile` picks a settings profile you set up (see [Security policy](#security-policy)). |
@@ -127,6 +127,26 @@ With `FLEETDECK_CONFIRM=client-approval` no desktop dialog is shown. Instead, th
 > **Limit of `client-approval`.** It relies on the client asking the user, and a client that runs tools without asking (auto mode and similar) skips that silently — the server can't detect it. This covers the window choice for `send_to_session` and the confirmation of `close_cli_window`: on 2026-12-14 a conversation in auto mode called `close_cli_window` four times and no confirmation ever appeared. A result's `confirmed: "the client reports the user picked it"` is the calling model's claim, not a guarantee. Checks that can't be skipped run outside the conversation: the desktop dialog (`auto`), the window's own permission prompt, and the approval channels of [docs/oob-approval.md](docs/oob-approval.md) — the server's own approval dialog and the phone (approval bot) — used for `grant_action` and `close_cli_window(force=true)`, which is refused without them. Details: [docs/delegation-and-permissions.md](docs/delegation-and-permissions.md#client-side-confirmation-can-be-skipped).
 
 Window descriptions (`target_label`) contain only things a person can recognize: window name · app · working folder · the most recent instruction typed in that window or message received from another session, plus "· working" / "· awaiting confirmation" when relevant. Matching only compares the stable leading part (name, app, folder), so a changed last instruction or status doesn't cause a refusal.
+
+### Which conversation sent a message
+
+Every message arrives from "fleetdeck", whichever conversation sent it. In Claude Desktop all conversations share one
+fleetdeck server process and one MCP connection (one `initialize` per server start; checked 12-16), so the server
+can't tell them apart by itself. Instead:
+
+- `send_to_session(sender="…")` takes a short name for the sending conversation (one line, max 40 characters; control
+  characters and `( ) · [ ] < >` are removed). The MCP client's name (from its `initialize`) is added automatically.
+- Both go into the fleetdeck note at the end of the message — `(fleetdeck sender: <name> · client: <client>)`, just
+  before the reply note — so the receiving window's Claude and anyone reading that window see it. `read_cli_session`
+  (peer items), `get_reply` and `deck_status` (`instruction_sender`, next to `instruction_from`) show it as
+  `{sender, client}`, read back from the transcript (so it survives restarts and works across server processes).
+  A message may not contain that note itself.
+- If a different sender messaged the same window within the last 10 minutes, the result has `sender_warning`. The
+  message is still sent.
+
+> **Not a security boundary.** The name is whatever the calling conversation writes, and the client name is what the
+> client declares; nothing verifies either. It helps people and models tell senders apart — it doesn't decide what is
+> allowed.
 
 ### Getting replies
 

@@ -212,7 +212,7 @@
   },
   {
    "name": "read_cli_session",
-   "description": "Read the recent flow of a CLI session: user instructions, Claude's answers, tools used (summarized).\n\n    cli_session_id: a session_id from list_cli_sessions. Also accepts local_... IDs from Desktop's built-in tools.\n    (The argument is deliberately not named session_id: Desktop treats an argument with that name specially.)\n\n    - last_n: number of recent items (max 200).\n    - include_tool_output: also include tool output (command results, etc.). Off by default — output may\n      contain secrets such as tokens or .env values, so turn it on only when needed.\n    Subagent internals are left out.\n    ",
+   "description": "Read the recent flow of a CLI session: user instructions, Claude's answers, tools used (summarized).\n\n    cli_session_id: a session_id from list_cli_sessions. Also accepts local_... IDs from Desktop's built-in tools.\n    (The argument is deliberately not named session_id: Desktop treats an argument with that name specially.)\n\n    - last_n: number of recent items (max 200).\n    - include_tool_output: also include tool output (command results, etc.). Off by default — output may\n      contain secrets such as tokens or .env values, so turn it on only when needed.\n    Subagent internals are left out.\n    Messages sent through send_to_session show as role=peer, from=\"fleetdeck\"; when the sending conversation gave a\n    sender name (or its MCP client is known) the item also has sender = {sender, client} — a label, not verified.\n    ",
    "inputSchema": {
     "properties": {
      "cli_session_id": {
@@ -266,7 +266,7 @@
   },
   {
    "name": "send_to_session",
-   "description": "Send a message to a Claude Code window that is open right now (terminal, VS Code, Desktop Code tab).\nThe message appears on the receiving window's screen, and that window's Claude handles it within its own permissions\n(it is shown as \"a message sent by another session\", not as something the user typed).\n\n**The user picks the receiving window — you (the model) cannot pick it.**\nCalling this shows the user the list of open windows (window name, app, folder, last instruction typed in it) and the start\nof the message: either a dropdown in the chat (clients that support it) or a desktop confirmation dialog on the user's computer.\nIt is sent only after the user picks a window and presses 'Send'. If sent=false, look at outcome:\ndeclined_by_user (the user declined — don't send again) / no_response (no answer for about 55 seconds — ask the user first).\nchosen_by_user in the result is the window it was actually sent to — report it to the user by that window name.\n\n- message: the content to send (max 4000 characters).\n- target: (optional) session_id of the window to suggest (from list_cli_sessions, 8+ leading characters). It is only preselected.\n- target_label: (usually unnecessary) used only when the server is in client-approval mode. list_cli_sessions' target_label as-is\n  (e.g. \"Explain how Laravel works — VS Code · ~/laravel.io · last instruction “in artisan ...”\").\n  The user recognizes the window by this description (especially the last instruction typed in it).\n- expect_cwd: (optional) refuse before asking if the suggested window's working folder doesn't contain this string (e.g. \"my-project\").\n- Result: chosen_by_user (the window the user picked), changed_from_suggestion (whether they picked a different window than suggested);\n  delivered=true means the same body was confirmed to have actually arrived in the receiving window's transcript.\n- wait_reply_seconds: how long to wait for the receiving window to finish answering (default 40, 0 = don't wait). The receiving\n  window can't answer with SendMessage (the helper session ends after delivery), so the server reads the answer from that\n  window's transcript and returns it as reply.\n  If reply_status=still_working, fetch it later with get_reply(cli_session_id=target_session_id).\n- Delivery: sent straight into the receiving window (well under a second, no model involved) and confirmed against\n  its transcript; if that isn't possible or isn't confirmed within 5 s, a short helper session (claude -p, about\n  4 s) sends it instead. Result: stage = delivered | queued (waits behind that window's current work) | held\n  (waits for the user's approval there; not resent) | not_seen; via names the path, fallback_reason why.\n  The sender shows as \"fleetdeck\".\n- notify: when the server has notifications configured, it pushes a notice when that window finishes answering\n  (or stops for a confirmation). Default true; false = no notice for this message. The result then has a \"notify\" key.",
+   "description": "Send a message to a Claude Code window that is open right now (terminal, VS Code, Desktop Code tab).\nThe message appears on the receiving window's screen, and that window's Claude handles it within its own permissions\n(it is shown as \"a message sent by another session\", not as something the user typed).\n\n**The user picks the receiving window — you (the model) cannot pick it.**\nCalling this shows the user the list of open windows (window name, app, folder, last instruction typed in it) and the start\nof the message: either a dropdown in the chat (clients that support it) or a desktop confirmation dialog on the user's computer.\nIt is sent only after the user picks a window and presses 'Send'. If sent=false, look at outcome:\ndeclined_by_user (the user declined — don't send again) / no_response (no answer for about 55 seconds — ask the user first).\nchosen_by_user in the result is the window it was actually sent to — report it to the user by that window name.\n\n- message: the content to send (max 4000 characters).\n- target: (optional) session_id of the window to suggest (from list_cli_sessions, 8+ leading characters). It is only preselected.\n- target_label: (usually unnecessary) used only when the server is in client-approval mode. list_cli_sessions' target_label as-is\n  (e.g. \"Explain how Laravel works — VS Code · ~/laravel.io · last instruction “in artisan ...”\").\n  The user recognizes the window by this description (especially the last instruction typed in it).\n- expect_cwd: (optional) refuse before asking if the suggested window's working folder doesn't contain this string (e.g. \"my-project\").\n- Result: chosen_by_user (the window the user picked), changed_from_suggestion (whether they picked a different window than suggested);\n  delivered=true means the same body was confirmed to have actually arrived in the receiving window's transcript.\n- wait_reply_seconds: how long to wait for the receiving window to finish answering (default 40, 0 = don't wait). The receiving\n  window can't answer with SendMessage (the helper session ends after delivery), so the server reads the answer from that\n  window's transcript and returns it as reply.\n  If reply_status=still_working, fetch it later with get_reply(cli_session_id=target_session_id).\n- Delivery: sent straight into the receiving window (well under a second, no model involved) and confirmed against\n  its transcript; if that isn't possible or isn't confirmed within 5 s, a short helper session (claude -p, about\n  4 s) sends it instead. Result: stage = delivered | queued (waits behind that window's current work) | held\n  (waits for the user's approval there; not resent) | not_seen; via names the path, fallback_reason why.\n  The sender shows as \"fleetdeck\".\n- sender: (optional) a short name for this conversation (max 40 characters, one line), so the receiving window, its\n  transcript, read_cli_session, get_reply and deck_status (instruction_sender) can tell which conversation sent it.\n  The MCP client's name is added automatically. Pick one name and keep using it in this conversation. It is a label\n  to tell senders apart, not verified and not a security boundary — any caller can write any name.\n  If a different sender messaged the same window within the last 10 minutes, the result has sender_warning\n  (the message is still sent).\n- notify: when the server has notifications configured, it pushes a notice when that window finishes answering\n  (or stops for a confirmation). Default true; false = no notice for this message. The result then has a \"notify\" key.",
    "inputSchema": {
     "properties": {
      "message": {
@@ -323,6 +323,18 @@
       "default": true,
       "title": "Notify",
       "type": "boolean"
+     },
+     "sender": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Sender"
      }
     },
     "required": [
@@ -334,7 +346,7 @@
   },
   {
    "name": "get_reply",
-   "description": "Get what a window wrote in answer to the last message sent to it with send_to_session.\n    If the window is still working, waits up to wait_seconds (≤55). reply_status: done / still_working / message_not_found.\n    For a window opened with open_cli_window that hasn't been sent a message yet, returns the answer to its first instruction.\n    Also carries approval (a phone approval request for that window: pending or recently decided) when there is one.\n    - cli_session_id: target_session_id from send_to_session's result, or session_id from open_cli_window (8+ leading characters).\n    A window fleetdeck just opened that hasn't registered yet gives reply_status=\"waiting_for_startup_prompt\" with startup_prompt\n    (it may be stopped on a Claude Code startup question only the user can answer) instead of a \"No transcript\" error.",
+   "description": "Get what a window wrote in answer to the last message sent to it with send_to_session.\n    If the window is still working, waits up to wait_seconds (≤55). reply_status: done / still_working / message_not_found.\n    For a window opened with open_cli_window that hasn't been sent a message yet, returns the answer to its first instruction.\n    Also carries approval (a phone approval request for that window: pending or recently decided) when there is one.\n    - cli_session_id: target_session_id from send_to_session's result, or session_id from open_cli_window (8+ leading characters).\n    sender (when present): {sender, client} of the conversation that sent the message being answered — a label, not verified.\n    A window fleetdeck just opened that hasn't registered yet gives reply_status=\"waiting_for_startup_prompt\" with startup_prompt\n    (it may be stopped on a Claude Code startup question only the user can answer) instead of a \"No transcript\" error.",
    "inputSchema": {
     "properties": {
      "cli_session_id": {
@@ -470,7 +482,7 @@
   },
   {
    "name": "deck_status",
-   "description": "One overview of every open Claude Code window, plus run_task tasks still running. Read-only and fast; nothing is sent.\n    Windows needing attention come first: waiting_for_approval (stopped on a permission prompt) > waiting_for_user and\n    waiting_for_startup_prompt (a window fleetdeck opened in the last 30 min that hasn't registered: it may be stopped on\n    Claude Code's folder trust or MCP server question — startup_prompt.note says what to tell the user) >\n    working (longest-running first) > idle > closed.\n    Per window: window_name, host (terminal app), cwd, state, last_instruction (first line) and who sent it\n    (instruction_from: user / fleetdeck / other_session, with from_session), since_instruction_s, reply_first_line\n    (first line of the latest answer, ≤120 chars; no tool output), remote_control, fleetdeck_watch (a completion notice is pending); when present: turn_ended, grant, approval (a phone\n    approval request for that window — pending, or decided in the last 10 minutes; only the server sees the answer).\n    - cwd_contains: only windows whose folder contains this text.\n    - include_recent_closed: also list this many recently active sessions that are no longer open (max 20).\n    Follow up with read_cli_session / get_reply (session_id) or send_to_session.",
+   "description": "One overview of every open Claude Code window, plus run_task tasks still running. Read-only and fast; nothing is sent.\n    Windows needing attention come first: waiting_for_approval (stopped on a permission prompt) > waiting_for_user and\n    waiting_for_startup_prompt (a window fleetdeck opened in the last 30 min that hasn't registered: it may be stopped on\n    Claude Code's folder trust or MCP server question — startup_prompt.note says what to tell the user) >\n    working (longest-running first) > idle > closed.\n    Per window: window_name, host (terminal app), cwd, state, last_instruction (first line) and who sent it\n    (instruction_from: user / fleetdeck / other_session, with from_session; for fleetdeck messages instruction_sender =\n    the sending conversation's label {sender, client}, not verified), since_instruction_s, reply_first_line\n    (first line of the latest answer, ≤120 chars; no tool output), remote_control, fleetdeck_watch (a completion notice is pending); when present: turn_ended, grant, approval (a phone\n    approval request for that window — pending, or decided in the last 10 minutes; only the server sees the answer).\n    - cwd_contains: only windows whose folder contains this text.\n    - include_recent_closed: also list this many recently active sessions that are no longer open (max 20).\n    Follow up with read_cli_session / get_reply (session_id) or send_to_session.",
    "inputSchema": {
     "properties": {
      "cwd_contains": {
@@ -691,6 +703,7 @@
       "last_instruction": "background job",
       "instruction_from": "user",
       "from_session": null,
+      "instruction_sender": null,
       "since_instruction_s": "<volatile>",
       "reply_first_line": "fake reply to: background job",
       "remote_control": false,
@@ -1320,6 +1333,10 @@
     "reply_status": "done",
     "reply": "fake reply to peer: Any lint errors left?",
     "message_at": "<time>",
+    "sender": {
+     "sender": null,
+     "client": "mcp"
+    },
     "sent": true,
     "confirmed": "picked by user",
     "chosen_by_user": "snapshot window — xterm · ~/Projects/alpha · last instruction “Check alpha lint then report”",
@@ -1341,7 +1358,11 @@
     "cli_session_id": "<uuid-2>",
     "reply_status": "done",
     "reply": "fake reply to peer: Any lint errors left?",
-    "message_at": "<time>"
+    "message_at": "<time>",
+    "sender": {
+     "sender": null,
+     "client": "mcp"
+    }
    }
   ],
   "structured": null
@@ -1365,6 +1386,7 @@
       "last_instruction": "background job",
       "instruction_from": "user",
       "from_session": null,
+      "instruction_sender": null,
       "since_instruction_s": "<volatile>",
       "reply_first_line": "fake reply to: background job",
       "remote_control": false,
@@ -1380,6 +1402,10 @@
       "last_instruction": "Any lint errors left?",
       "instruction_from": "fleetdeck",
       "from_session": null,
+      "instruction_sender": {
+       "sender": null,
+       "client": "mcp"
+      },
       "since_instruction_s": "<volatile>",
       "reply_first_line": "fake reply to peer: Any lint errors left?",
       "remote_control": false,
@@ -1395,6 +1421,7 @@
       "last_instruction": "Status?",
       "instruction_from": "other_session",
       "from_session": "other",
+      "instruction_sender": null,
       "since_instruction_s": "<volatile>",
       "reply_first_line": "All green now.",
       "remote_control": false,
@@ -1410,6 +1437,7 @@
       "last_instruction": "Summarize beta's README",
       "instruction_from": "user",
       "from_session": null,
+      "instruction_sender": null,
       "since_instruction_s": "<volatile>",
       "reply_first_line": "Beta is a small CLI.",
       "remote_control": false,
@@ -1488,6 +1516,10 @@
       "last_instruction": "Any lint errors left?",
       "instruction_from": "fleetdeck",
       "from_session": null,
+      "instruction_sender": {
+       "sender": null,
+       "client": "mcp"
+      },
       "since_instruction_s": "<volatile>",
       "reply_first_line": "fake reply to peer: Any lint errors left?",
       "remote_control": false,

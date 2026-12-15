@@ -330,8 +330,10 @@ def _transcript_items(recs: list[dict], include_tool_output: bool, cap: int) -> 
         t = r.get("type")
         org = _peer_origin(r) or {}
         if org:  # message sent by another session (SendMessage / inbox socket), incl. ones injected mid-turn
-            items.append({"t": ts, "role": "peer", "from": org.get("name"),
-                          "text": str(org.get("body") or "")[:cap]})
+            body = str(org.get("body") or "")
+            who = _split_envelope(body)[1] if org.get("name") in _FLEETDECK_SENDERS else None
+            items.append({"t": ts, "role": "peer", "from": org.get("name"), "text": body[:cap],
+                          **({"sender": who} if who else {})})
         elif (u := _user_text(r)) is not None:
             items.append({"t": ts, "role": "user", "text": u[:cap]})
         elif t == "assistant":
@@ -696,11 +698,7 @@ def _last_inputs(tail: list[dict]) -> dict:
             typed = {"text": t, "at": _local_ts(r.get("timestamp", ""))}
         org = _peer_origin(r) or {}
         if received is None and org:
-            body = str(org.get("body") or "")
-            for note in (globals().get("REPLY_NOTE", ""), *globals().get("_LEGACY_REPLY_NOTES", ())):
-                if note and body.endswith(note):
-                    body = body[: -len(note)]
-                    break
+            body, _who = _split_envelope(str(org.get("body") or ""))
             received = {"text": body.strip(), "at": _local_ts(r.get("timestamp", "")), "from": org.get("name")}
         if typed and received:
             break
@@ -813,6 +811,68 @@ def _find_peer_delivery(f: Path, body: str, since_ts: float) -> dict | None:
 
 REPLY_NOTE = ("\n\n(fleetdeck delivery note: the sender cannot receive SendMessage replies. "
               "Don't reply with SendMessage; write your answer right here in this window — the sender reads it from this window's transcript.)")
+# Which conversation sent a send_to_session message: a line in the fleetdeck envelope, just before REPLY_NOTE, so the
+# receiving window, its transcript, read_cli_session, get_reply and deck_status all show it (the delivery path itself
+# always names the sender "fleetdeck"). A label the sending conversation chose plus the MCP client's name — it tells
+# senders apart, it is NOT authenticated and not a security boundary.
+SENDER_MAX = 40
+_MISSING = "-"
+_SENDER_LINE = re.compile(r"\n\n\(fleetdeck sender: ([^\n()·]*) · client: ([^\n()·]*)\)\Z")
+
+
+def _clean_label(raw: str | None, n: int = SENDER_MAX) -> str | None:
+    """A short one-line label: control characters and the envelope's own delimiters removed, spaces collapsed, cut to n."""
+    if raw is None:
+        return None
+    import unicodedata
+    s = "".join(" " if unicodedata.category(c).startswith("C") or c in "()·[]<>" else c for c in str(raw))
+    s = " ".join(s.split())[:n].strip()
+    return s if s and s != _MISSING else None
+
+
+def _sender_line(sender: str | None, client: str | None) -> str:
+    """The envelope line for an already-cleaned sender / client name ("" when neither is known)."""
+    if not sender and not client:
+        return ""
+    return f"\n\n(fleetdeck sender: {sender or _MISSING} · client: {client or _MISSING})"
+
+
+def _split_envelope(body: str) -> tuple[str, dict | None]:
+    """A fleetdeck message body → (the message without the delivery note and sender line, {"sender", "client"} or None)."""
+    for note in (globals().get("REPLY_NOTE", ""), *globals().get("_LEGACY_REPLY_NOTES", ())):
+        if note and body.endswith(note):
+            body = body[: -len(note)]
+            break
+    m = _SENDER_LINE.search(body)
+    if not m:
+        return body, None
+    who = {"sender": None if m.group(1) == _MISSING else m.group(1),
+           "client": None if m.group(2) == _MISSING else m.group(2)}
+    return body[: m.start()], who
+
+
+def _recent_senders(sid: str, within_s: float, now: float | None = None) -> list[dict]:
+    """fleetdeck messages with a sender line that reached window `sid` in the last `within_s` seconds, newest first:
+    [{"sender", "client", "at"}]. Read from the transcript, so it works across server processes and restarts."""
+    now = now or time.time()
+    try:
+        tail = _read_tail(_resolve_session(sid), _DECK_FIRST_SCAN)
+    except (ValueError, OSError):
+        return []
+    out = []
+    for r in reversed(tail):
+        ts = _ts(r)
+        if ts is not None and ts < now - within_s:
+            break
+        org = _peer_origin(r)
+        if not org or org.get("name") not in _FLEETDECK_SENDERS:
+            continue
+        _, who = _split_envelope(str(org.get("body") or ""))
+        if who:
+            out.append({**who, "at": ts})
+    return out
+
+
 # Notes appended by earlier versions (before the rename, and the Korean original). Kept only so it is still stripped from last_received for messages
 # already in existing transcripts.
 _LEGACY_REPLY_NOTES = ("\n\n(claude-cli delivery note: the sender cannot receive SendMessage replies. "
@@ -880,9 +940,11 @@ def _reply_scan(f: Path, body: str | None = None, since_ts: float = 0.0, typed: 
             for b in c or []:
                 if isinstance(b, dict) and b.get("type") == "text" and b.get("text", "").strip():
                     texts.append(b["text"].strip())
+    who = _split_envelope(anchor_text or "")[1] if typed is None else None
     return {"found": True, "message_at": _local_ts(peer.get("timestamp", "")),
             "message": (anchor_text or "")[:300],
-            "reply": "\n\n".join(texts), "done": done, "ended_by": ended_by}
+            "reply": "\n\n".join(texts), "done": done, "ended_by": ended_by,
+            **({"sender": who} if who else {})}
 
 
 def _window_state(sid: str) -> tuple[str | None, str | None]:
@@ -918,6 +980,8 @@ def _wait_reply(sid: str, body: str | None, since_ts: float, wait_seconds: int, 
     else:
         st = "still_working"
     out = {"reply_status": st, "reply": r["reply"] or None, "message_at": r["message_at"]}
+    if r.get("sender"):
+        out["sender"] = r["sender"]  # which conversation sent the message this answers (a label, not verified)
     if r["ended_by"] == "user_typed_next":
         out["reply_note"] = "The user typed a new instruction in that window, so the answer was cut off there."
     elif r["ended_by"] in ("prompt_refused", "interrupted"):
@@ -1432,21 +1496,18 @@ def _deck_scan(f: Path) -> dict:
                 last = (i, t, "user", None)
                 break
             if (org := _peer_origin(r)):
-                body = str(org.get("body") or "")
-                for note in (REPLY_NOTE, *_LEGACY_REPLY_NOTES):
-                    if note and body.endswith(note):
-                        body = body[: -len(note)]
-                        break
+                body, who = _split_envelope(str(org.get("body") or ""))
                 name = org.get("name")
-                last = (i, body.strip(), "fleetdeck" if name in _FLEETDECK_SENDERS else "other_session", name)
+                last = (i, body.strip(), "fleetdeck" if name in _FLEETDECK_SENDERS else "other_session", name, who)
                 break
         if last or f.stat().st_size <= size:
             break
-    out = {"last_instruction": None, "instruction_from": None, "from_session": None, "instruction_at": None,
-           "reply_first_line": None, "turn_done": None}
+    out = {"last_instruction": None, "instruction_from": None, "from_session": None, "instruction_sender": None,
+           "instruction_at": None, "reply_first_line": None, "turn_done": None}
     if not last:
         return out
-    i, text, who, name = last
+    i, text, who, name, *rest = last
+    sender = rest[0] if rest else None
     texts, done, ended = [], False, None
     for r in tail[i + 1:]:
         if r.get("type") == "assistant":
@@ -1461,6 +1522,7 @@ def _deck_scan(f: Path) -> dict:
             done, ended = True, kind
     out.update({"last_instruction": state._deck_line(text, 120), "instruction_from": who,
                 "from_session": name if who == "other_session" else None,
+                "instruction_sender": sender if who == "fleetdeck" else None,
                 "instruction_at": _ts(tail[i]), "reply_first_line": state._deck_line(texts[-1] if texts else None, 120),
                 "turn_done": done})
     if ended:
