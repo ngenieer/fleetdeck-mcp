@@ -16,15 +16,17 @@ would change.
 
 from __future__ import annotations
 
-from . import claude
+from . import base, claude, registry
 
 STAGES = ("delivered", "queued", "held", "not_seen")
 
 
-def deliver(opt: dict, message: str, wait_seconds: int) -> dict:
-    """Deliver `message` to the open window `opt` (from the adapter's window list). Raises ValueError when it can't be
+def deliver(target: base.Session, message: base.Message, wait_seconds: int) -> base.Delivery:
+    """Deliver `message` to the open window `target` (a Session from the adapter's window list, picked by a person),
+    through the adapter that owns it. The adapter's own result keys are in `extra`. Raises ValueError when it can't be
     sent at all (e.g. the window can't be told apart, or FLEETDECK_DELIVERY forbids the only usable path)."""
-    return claude.deliver(opt, message, wait_seconds)
+    return registry.for_session(target.session_id).deliver(target.session_id, message, timeout=wait_seconds,
+                                                          target=target)
 
 
 def health() -> dict:

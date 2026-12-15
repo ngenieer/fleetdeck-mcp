@@ -70,6 +70,18 @@ class Transcript:
     items: list[Item]
     format_warning: str | None = None
     truncated: bool = False
+    extra: dict = field(default_factory=dict)  # adapter-specific; the tool layer spreads it into the result (step 4)
+
+
+@dataclass(frozen=True)
+class Toolset:
+    """Tools connected to a session, as its agent last recorded them (step 4, for cli_session_tools)."""
+    session: Session
+    names: list[str]                 # every tool name, e.g. "Bash", "mcp__server__tool"
+    recorded_at: str | None = None
+    failed: list = field(default_factory=list)   # servers that failed to connect (adapter's records)
+    pending: list = field(default_factory=list)  # servers still connecting
+    extra: dict = field(default_factory=dict)
 
 
 DeliveryStage = Literal["delivered", "queued", "held", "not_seen"]
@@ -84,6 +96,7 @@ class Delivery:
     confirm_ms: int | None = None
     held_for_approval: bool = False
     notes: list[str] = field(default_factory=list)
+    extra: dict = field(default_factory=dict)  # adapter-specific; the tool layer spreads it into the result (step 4)
 
 
 @dataclass(frozen=True)
@@ -95,11 +108,25 @@ class ReplyAnchor:
 
 @dataclass(frozen=True)
 class Reply:
-    status: Literal["done", "still_working", "waiting_for_user", "message_not_found"]
+    status: Literal["done", "still_working", "waiting_for_user", "waiting_for_background", "message_not_found"]
     text: str | None = None
     message_at: str | None = None
     ended_by: str | None = None
     waiting_for: str | None = None
+    extra: dict = field(default_factory=dict)  # adapter-specific; the tool layer spreads it into the result (step 4)
+
+
+@dataclass(frozen=True)
+class ReplyProgress:
+    """One look at how far a window has got answering (step 4, for the completion watch). Pass it back as `previous`
+    on the next look: an adapter may then skip re-reading what hasn't changed (`token`)."""
+    readable: bool                   # the session's transcript could be read (False: not written yet)
+    found: bool = False              # the message / instruction being answered is in it
+    done: bool = False               # the answer to it has ended
+    ended_by: str | None = None      # turn_end | prompt_refused | interrupted | user_typed_next
+    text: str | None = None          # the answer so far
+    background: dict | None = None   # {"tasks", "since"}: the turn ended while background work it started still runs
+    token: object = None
 
 
 @dataclass(frozen=True)
@@ -131,6 +158,7 @@ class Close:
     registry: str | None = None
     terminal: str | None = None
     resume: str | None = None
+    extra: dict = field(default_factory=dict)  # adapter-specific; the tool layer spreads it into the result (step 4)
 
 
 @dataclass(frozen=True)
@@ -157,12 +185,15 @@ class TaskStatus:
     session_id: str | None = None
     cost_usd: float | None = None
     duration_s: int | None = None
+    internal: bool = False          # a task the adapter started for its own use (e.g. a delivery helper)
+    extra: dict = field(default_factory=dict)  # adapter-specific; the tool layer spreads it into the result (step 4)
 
 
 @dataclass(frozen=True)
 class Health:
     status: Literal["ok", "degraded", "broken", "unknown"]
     parts: dict = field(default_factory=dict)  # adapter-specific detail for self_check
+    extra: dict = field(default_factory=dict)  # adapter-specific; self_check spreads it into its result (step 4)
 
 
 # ── capabilities (§2.2) ─────────────────────────────────────────────────────────────────────────────────────────────

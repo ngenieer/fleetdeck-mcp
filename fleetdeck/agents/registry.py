@@ -20,5 +20,11 @@ def get(name: str = DEFAULT) -> base.AgentAdapter:
     return a
 
 
+def for_session(session_id: str | None) -> base.AgentAdapter:
+    """The adapter that owns `session_id` (docs/adapters.md §7 step 4). Claude Code is the only adapter, so this is
+    always it; session ids get an agent namespace when a second adapter arrives."""
+    return get(DEFAULT)
+
+
 def names() -> list[str]:
     return sorted(_ADAPTERS)

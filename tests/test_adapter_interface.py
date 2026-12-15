@@ -217,3 +217,15 @@ def test_window_options_are_built_from_the_adapters_sessions(monkeypatch):
             return [base.Session(agent="claude", session_id="s", name="stub", host="H", cwd="/x", open=True)] * 2
     monkeypatch.setitem(registry._ADAPTERS, "claude", Stub())
     assert [o["label"] for o in tools._window_options()] == ["stub — H · /x (#1)", "stub — H · /x (#2)"]
+
+
+def test_for_session_routes_to_the_claude_adapter():
+    # step 4: tools pick the adapter by session; Claude Code is the only one, so every id (even unknown) routes to it
+    assert registry.for_session(str(uuid.uuid4())) is A
+    assert registry.for_session(None) is A
+
+
+def test_result_shapes_carry_extra():
+    # step 4: the adapter's own keys ride in `extra` and the tool layer spreads them into its result
+    for cls in (base.Transcript, base.Delivery, base.Reply, base.TaskStatus, base.Close, base.Session):
+        assert "extra" in {f.name for f in dataclasses.fields(cls)}, cls

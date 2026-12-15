@@ -6,6 +6,7 @@ adapter interface around it comes in step 2."""
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import re
@@ -1932,12 +1933,121 @@ def _open_window_sessions() -> list[base.Session]:
     return out
 
 
+def _opt_from_session(s: base.Session) -> dict:
+    """The window dict _deliver / _close_window take, from a Session the tool layer picked out of discover()
+    (the same fields tools._window_options built it from, so the result is what it was before step 4)."""
+    return {"sid": s.session_id, "pid": s.pid, "host": s.host, "window_name": s.name,
+            "window_status": s.status if s.status != "unknown" else None, "window_waiting_for": s.waiting_for,
+            "window_cwd": s.cwd, **{k: v for k, v in s.extra.items() if k != "latest_input"}}
+
+
+def _last_reply(sid: str, w: int, first_prompt: str | None) -> dict:
+    """get_reply's answer: to the last message from another session if there is one; otherwise, for a window
+    fleetdeck opened (first_prompt = its first instruction), to that instruction."""
+    f = _transcript_when_ready(sid, time.time() + (w if first_prompt is not None else 0))
+    if f is None:  # an open window that hasn't written its transcript yet
+        return {"cli_session_id": sid, "reply_status": "still_working" if first_prompt is not None else "message_not_found",
+                **({"answering": "first instruction from open_cli_window",
+                    "reply_note": "The window hasn't written its transcript yet. Try get_reply again shortly."}
+                   if first_prompt is not None else {})}
+    if _reply_scan(f).get("found"):
+        return {"cli_session_id": sid, **_wait_reply(sid, None, 0.0, w)}
+    if first_prompt is not None:
+        return {"cli_session_id": sid, "answering": "first instruction from open_cli_window",
+                **_wait_reply(sid, None, 0.0, w, typed=first_prompt)}
+    return {"cli_session_id": sid, "reply_status": "message_not_found"}
+
+
+def _reply(r: dict) -> base.Reply:
+    return base.Reply(status=r["reply_status"], text=r.get("reply"), message_at=r.get("message_at"),
+                      ended_by=r.get("turn_ended"), waiting_for=r.get("waiting_for"), extra=r)
+
+
 def _window_opt(sid: str) -> dict:
     """The window dict _deliver / _close_window take, for an open session id (raises SessionNotFound if not open)."""
     v = _open_sessions().get(sid)
     if v is None:
         raise base.SessionNotFound(f"No open window for session {sid}")
     return {"sid": sid, **v}
+
+
+def _list_rows(open_only: bool, limit: int, cwd_contains: str | None) -> list[base.Session]:
+    """list_cli_sessions' rows: transcripts (open windows first, then newest), each a Session whose extra is the row
+    the tool returns; plus, while the ListAgents fallback is fresh and the registry can't be read, open windows that
+    couldn't be paired with a transcript (session_id None)."""
+    if not PROJECTS_DIR.exists():
+        return []
+    opened = _open_sessions()
+    files = [f for f in PROJECTS_DIR.glob("*/*.jsonl") if _UUID.match(f.stem)]
+    if open_only:
+        files = [f for f in files if f.stem in opened]
+    files.sort(key=lambda p: (p.stem in opened, p.stat().st_mtime), reverse=True)
+    out = []
+    for f in files:
+        s = _summary(f, opened)
+        if cwd_contains and cwd_contains not in ((s["cwd"] or "") + (s.get("window_cwd") or "")):
+            continue
+        out.append(base.Session(agent="claude", session_id=f.stem, name=s.get("window_name"), cwd=s.get("cwd"),
+                                open=bool(s.get("open")), host=s.get("host"), last_prompt=s.get("last_prompt"),
+                                extra=s))
+        if len(out) >= limit:
+            break
+    if _FALLBACK_CACHE["at"] and time.time() - _FALLBACK_CACHE["at"] < 30 and not _open_sessions_registry():
+        for u in _FALLBACK_CACHE["unmatched"]:
+            row = {"session_id": None, "open": True, **u,
+                   "note": "Window found through the official list because the registry format couldn't be read. It couldn't be paired with a transcript, so there is no session_id"}
+            out.append(base.Session(agent="claude", session_id=None, name=u.get("window_name"), open=True,
+                                    host=u.get("host"), extra=row))
+    return out
+
+
+def _read_view(session_id: str, last_n: int, include_tools: bool, cap: int) -> tuple[dict, list[dict]]:
+    """read_cli_session's result for a session, and every item read (newest last). Raises FormatChanged (after
+    logging) when the transcript format isn't recognized."""
+    f = _resolve_session(session_id)
+    recs, bad = _read_tail_counted(f, 8 * 1024 * 1024)
+    check = _transcript_check(recs, bad)
+    if check["status"] == "broken":
+        state._log("format_broken", where="read_cli_session", session=f.stem, issues=check["issues"])
+        raise base.FormatChanged(
+            "Could not recognize the transcript format (it seems to have changed in a Claude Code update). "
+            "Stopped reading to avoid returning wrong content: " + "; ".join(check["issues"])
+        )
+    items = _transcript_items(recs, include_tools, cap)
+    last = items[-1]["role"] if items else None
+    s = _summary(f)
+    s["state_hint"] = (
+        "working" if s["active_recently"] and last in ("tool", "tool_output", "user")
+        else "waiting_for_user" if last == "claude"
+        else "idle"
+    )
+    s["items"] = items[-last_n:]
+    s["items_total_in_window"] = len(items)
+    if check["status"] != "ok":
+        s["format_warning"] = "Results may be incomplete (part of the transcript format wasn't recognized): " + "; ".join(check["issues"])
+    return s, items
+
+
+_ROLES = {"user": "user", "peer": "peer", "claude": "assistant", "tool": "tool", "tool_output": "tool"}
+
+
+def _overview_row(sid: str, v: dict | None, f: Path | None) -> base.Session:
+    """One deck_status window (v: its registry entry if open; f: its transcript if any) as a Session."""
+    scan = _deck_scan(f) if f else {}
+    entry = _registry_entry(sid) if v else None
+    cwd, name = (v or {}).get("window_cwd"), (v or {}).get("window_name")
+    if f and not (cwd and name):  # a closed session: take folder and name from the transcript's first records
+        head = _read_head(f, 64 * 1024)
+        cwd = cwd or next((r.get("cwd") for r in head if r.get("cwd")), None)
+        titles = [r.get("customTitle") or r.get("agentName") for r in head if r.get("type") in ("custom-title", "agent-name")]
+        name = name or next((t for t in reversed(titles) if t), None)
+    return base.Session(agent="claude", session_id=sid, name=name, cwd=cwd, open=v is not None,
+                        status=(v or {}).get("window_status") or "unknown",
+                        waiting_for=(v or {}).get("window_waiting_for"), host=(v or {}).get("host"),
+                        extra={**scan, "remote_control": bool(entry and entry.get("bridgeSessionId"))})
+
+
+_HELPER_PREFIXES = (_SEND_PROMPT.split("{", 1)[0][:40], _LIST_PROMPT[:40])  # tasks this adapter starts for itself
 
 
 class ClaudeAdapter:
@@ -1966,37 +2076,85 @@ class ClaudeAdapter:
                                              last_activity=f.stat().st_mtime, last_prompt=s.get("last_prompt")))
         return sessions[:max(0, limit)]
 
-    def read(self, session_id: str, *, last: int, include_tools: bool) -> base.Transcript:
+    def sessions(self, *, open_only: bool, limit: int, cwd_contains: str | None = None) -> list[base.Session]:
+        """Step 4 (list_cli_sessions): every session with a transcript, open windows first; extra = the listed row."""
+        return _list_rows(open_only, limit, cwd_contains)
+
+    def read(self, session_id: str, *, last: int, include_tools: bool, max_chars: int = 8000) -> base.Transcript:
         try:
-            f = _resolve_session(session_id)
+            view, items = _read_view(session_id, max(1, last), include_tools, max_chars)
+        except base.FormatChanged:
+            raise
         except ValueError as e:
             raise base.SessionNotFound(str(e)) from e
-        recs, bad = _read_tail_counted(f, 8 * 1024 * 1024)
-        check = _transcript_check(recs, bad)
-        if check["status"] == "broken":
-            raise base.FormatChanged("; ".join(check["issues"]))
-        roles = {"user": "user", "peer": "peer", "claude": "assistant", "tool": "tool", "tool_output": "tool"}
-        items = [base.Item(role=roles[i["role"]], text=i["text"])
-                 for i in _transcript_items(recs, include_tools, 8000)]
         n = max(1, last)
+        warn = view.get("format_warning")
         return base.Transcript(
-            session=base.Session(agent="claude", session_id=f.stem, open=f.stem in _open_sessions()),
-            items=items[-n:], truncated=len(items) > n,
-            format_warning="; ".join(check["issues"]) if check["status"] != "ok" else None)
+            session=base.Session(agent="claude", session_id=view["session_id"], name=view.get("window_name"),
+                                 cwd=view.get("cwd"), open=bool(view.get("open")), host=view.get("host")),
+            items=[base.Item(role=_ROLES[i["role"]], text=i["text"]) for i in items[-n:]], truncated=len(items) > n,
+            format_warning=warn.split(": ", 1)[1] if warn else None, extra=view)
 
-    def deliver(self, session_id: str, message: base.Message, *, timeout: float) -> base.Delivery:
-        r = deliver(_window_opt(session_id), message.body, int(timeout))
+    def toolset(self, session_id: str) -> base.Toolset:
+        """Step 4 (cli_session_tools): the tools the session's transcript last recorded."""
+        f = _resolve_session(session_id)
+        ts = _session_toolset(f)
+        summ = _summary(f)
+        return base.Toolset(
+            session=base.Session(agent="claude", session_id=f.stem, cwd=summ["cwd"], open=summ["open"],
+                                 host=summ.get("host")),
+            names=list(ts["names"]), recorded_at=ts["recorded_at"], failed=ts["failed"], pending=ts["pending"],
+            extra={"title": summ["title"]})
+
+    def resolve(self, session_id: str) -> str:
+        """Step 4: the full session id for an id or its 8+ leading characters (also an open window that hasn't written
+        its transcript yet). Raises ValueError with the usual "No transcript for session …" text."""
+        return _session_id(session_id)
+
+    # the message envelope (step 4): how a fleetdeck message and its sender label are written into this agent's input
+    def message_problem(self, body: str) -> str | None:
+        """Why `body` can't be sent as-is (it holds this agent's own envelope markup), or None."""
+        if _CSM_TAG.search(body):
+            return "message can't contain <cross-session-message> tags (they clash with the message envelope)"
+        return None
+
+    def clean_label(self, raw: str | None) -> str | None:
+        """A sender / client label as it may appear in the envelope (one line, no markup), or None."""
+        return _clean_label(raw)
+
+    def envelope(self, body: str, sender: str | None, client: str | None) -> str:
+        """The text actually delivered: the message, the sender line and the note on how to answer."""
+        return body + _sender_line(sender, client) + REPLY_NOTE
+
+    def recent_senders(self, session_id: str, within_s: float) -> list[dict]:
+        """{sender, client} of the messages other conversations sent this session in the last within_s seconds."""
+        return _recent_senders(session_id, within_s)
+
+    def deliver(self, session_id: str, message: base.Message, *, timeout: float,
+                target: base.Session | None = None) -> base.Delivery:
+        # target: the window the person picked (from discover); without it the open window is looked up by id
+        r = deliver(_opt_from_session(target) if target is not None else _window_opt(session_id), message.body,
+                    int(timeout))
         notes = [r[k] for k in ("note", "delivery_note", "busy_note") if r.get(k)]
         return base.Delivery(
             delivered=r.get("delivered"), via=r.get("via") or "helper",
             stage=r.get("stage") or ("delivered" if r.get("delivered") else "not_seen"),
             fallback_reason=r.get("fallback_reason"), confirm_ms=r.get("confirm_ms"),
-            held_for_approval=bool(r.get("held_for_approval")), notes=notes)
+            held_for_approval=bool(r.get("held_for_approval")), notes=notes, extra=r)
 
     def await_reply(self, session_id: str, anchor: base.ReplyAnchor, *, timeout: float) -> base.Reply:
-        r = _wait_reply(_session_id(session_id), anchor.body, anchor.since, int(timeout), anchor.typed)
-        return base.Reply(status=r["reply_status"], text=r.get("reply"), message_at=r.get("message_at"),
-                          ended_by=r.get("turn_ended"), waiting_for=r.get("waiting_for"))
+        sid = session_id if _UUID.fullmatch(session_id or "") else _session_id(session_id)
+        return _reply(_wait_reply(sid, anchor.body, anchor.since, int(timeout), anchor.typed))
+
+    def last_reply(self, session_id: str, *, timeout: float, first_prompt: str | None = None) -> base.Reply:
+        """Step 4 (get_reply): the answer to the last message another session sent; when none was sent, the answer to
+        first_prompt (the first instruction of a window fleetdeck opened). extra = get_reply's result."""
+        return _reply(_last_reply(session_id, int(timeout), first_prompt))
+
+    def startup_prompt(self, session_id: str, opened: dict | None, now: float | None = None) -> dict | None:
+        """Step 4: for a window fleetdeck opened that hasn't registered, what it may be stopped on (a startup question
+        only the user can answer), or None."""
+        return _startup_prompt_view(session_id, opened, now)
 
     def launch(self, req: base.LaunchRequest, terminal: base.TerminalPort) -> base.Launch:
         # open_cli_window still builds the claude argv and picks the terminal itself; moving that here is later work
@@ -2013,20 +2171,91 @@ class ClaudeAdapter:
         status = st["status"] if st["status"] in ("running", "done", "failed", "cancelled") else "lost"
         return base.TaskStatus(task_id=st["task_id"], status=status, result=st.get("result"), error=st.get("error"),
                                session_id=st.get("session_id"), cost_usd=st.get("cost_usd"),
-                               duration_s=st.get("duration_s"))
+                               duration_s=st.get("duration_s"),
+                               internal=str(st.get("prompt", "")).startswith(_HELPER_PREFIXES), extra=st)
 
     def task_status(self, handle: base.TaskHandle) -> base.TaskStatus:
-        return self._task(_status(handle.task_id))
+        st = _status(handle.task_id)
+        return dataclasses.replace(self._task({"task_id": handle.task_id, **st}), extra=st)
+
+    def wait_task(self, handle: base.TaskHandle, *, timeout: float) -> base.TaskStatus:
+        """Step 4 (run_task / get_task): the task's status after waiting up to `timeout` seconds (≤50) for it to end.
+        extra = the tool result."""
+        r = _wait(handle.task_id, int(timeout))
+        return dataclasses.replace(self._task({"task_id": handle.task_id, **r}), extra=r)
 
     def cancel(self, handle: base.TaskHandle) -> base.TaskStatus:
-        return self._task({"task_id": handle.task_id, **_cancel(handle.task_id)})
+        r = _cancel(handle.task_id)
+        return dataclasses.replace(self._task({"task_id": handle.task_id, **r}), extra=r)
 
-    def close(self, session_id: str, *, force: bool) -> base.Close:
-        # the caller has already applied the close policy (policy._close_refusal) and asked the human (D6)
-        r = _close_window(_window_opt(session_id), force)
+    def close(self, session_id: str, *, force: bool, target: base.Session | None = None) -> base.Close:
+        # the caller has already applied the close policy (policy._close_refusal) and asked the human (D6);
+        # target: the window the person picked (from discover); without it the open window is looked up by id
+        r = _close_window(_opt_from_session(target) if target is not None else _window_opt(session_id), force)
         return base.Close(closed=r["closed"], method=r.get("method") or r.get("signal"), exit_ms=r.get("exit_ms"),
                           transcript_kept=r.get("transcript_kept", True), registry=r.get("registry"),
-                          terminal=r.get("terminal"), resume=r.get("resume"))
+                          terminal=r.get("terminal"), resume=r.get("resume"), extra=r)
+
+    def registration(self, session_id: str) -> dict | None:
+        """Step 4: the agent's own record of an open window (for Claude Code its registry entry: pid, procStart,
+        status, waitingFor, bridgeSessionId, …), or None. The close policy and the approval checks read it."""
+        return _registry_entry(session_id)
+
+    @property
+    def background_wait_max_s(self) -> int:
+        """How long a completion watch keeps waiting once a turn ended with background work still running."""
+        return BACKGROUND_WAIT_MAX_S
+
+    def window(self, session_id: str) -> base.Session | None:
+        """Step 4 (completion watch): the open window's live state from the registry, or None when it isn't open."""
+        v = _open_sessions_registry().get(session_id)
+        if v is None:
+            return None
+        return base.Session(agent="claude", session_id=session_id, name=v.get("window_name"), cwd=v.get("window_cwd"),
+                            open=True, status=v.get("window_status") or "unknown",
+                            waiting_for=v.get("window_waiting_for"), host=v.get("host"), pid=v.get("pid"))
+
+    def reply_progress(self, session_id: str, anchor: base.ReplyAnchor,
+                       previous: base.ReplyProgress | None = None) -> base.ReplyProgress:
+        """Step 4 (completion watch): one look at the answer to `anchor`, without waiting. The transcript is re-read
+        only when it has grown since `previous`; when it can't be read, `previous` (if any) is returned unchanged."""
+        try:
+            f = _resolve_session(session_id)
+            size = f.stat().st_size
+        except (ValueError, OSError):
+            return previous or base.ReplyProgress(readable=False)  # a freshly opened window may have no transcript yet
+        if previous is not None and previous.readable and previous.token == size:
+            return previous
+        r = _reply_scan(f, anchor.body, anchor.since, anchor.typed)
+        return base.ReplyProgress(readable=True, found=bool(r.get("found")), done=bool(r.get("done")),
+                                  ended_by=r.get("ended_by"), text=r.get("reply"), background=r.get("background"),
+                                  token=size)
+
+    def task_meta(self, handle: base.TaskHandle) -> dict:
+        """Step 4 (completion watch): what a task was started with (prompt, cwd, started_ts, …)."""
+        return json.loads((_task_dir(handle.task_id) / "meta.json").read_text())
+
+    def overview(self, *, closed: int = 0) -> list[base.Session]:
+        """Step 4 (deck_status): every registered open window, then up to `closed` recently active sessions that are no
+        longer open. extra = what the window was last asked and answered (last_instruction, instruction_from,
+        from_session, instruction_sender, instruction_at, reply_first_line, turn_ended) and remote_control."""
+        reg = _open_sessions_registry()
+        out = []
+        for sid, v in reg.items():
+            try:
+                f = _resolve_session(sid)
+            except ValueError:
+                f = None  # a brand-new window may not have a transcript yet
+            out.append(_overview_row(sid, v, f))
+        if closed > 0:
+            n = 0
+            for f in sorted(PROJECTS_DIR.glob("*/*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True):
+                if n >= closed:
+                    break
+                if _UUID.match(f.stem) and f.stem not in reg:
+                    out.append(_overview_row(f.stem, None, f))
+                    n += 1
+        return out
 
     def health(self) -> base.Health:
         reg, dlv = _registry_health(), delivery_health()
@@ -2035,7 +2264,31 @@ class ClaudeAdapter:
         d = str(dlv.get("status") or "")
         dlv_level = "ok" if d == "ok" else "degraded" if d.startswith(("suspect", "partial", "unavailable")) else None
         worst = max((x for x in (reg.get("status"), dlv_level) if x in order), key=order.index, default="unknown")
-        return base.Health(status=worst, parts={"registry": reg, "delivery": dlv, "cli_version": _cli_version()})
+        return base.Health(status=worst, parts={"registry": reg, "delivery": dlv, "cli_version": _cli_version()},
+                           extra=_self_check_view(reg))
+
+
+def _self_check_view(reg: dict) -> dict:
+    """self_check's Claude Code part: CLI version, binary, registry, a format check of the 3 newest transcripts and
+    the Desktop sessions folder (the keys self_check has always had, in its order)."""
+    out: dict = {"cli_version": _cli_version(), "known_good_version": KNOWN_GOOD_CLI_VERSION}
+    out["cli_version_changed"] = out["cli_version"] != KNOWN_GOOD_CLI_VERSION
+    cbin, csrc = _claude_bin_source()
+    out["claude_binary"] = os.path.isfile(cbin) and os.access(cbin, os.X_OK)
+    out["claude_binary_path"] = {"path": cbin, "from": csrc}
+    out["registry"] = reg
+    files = sorted((f for f in PROJECTS_DIR.glob("*/*.jsonl") if _UUID.match(f.stem)),
+                   key=lambda p: p.stat().st_mtime, reverse=True)[:3] if PROJECTS_DIR.exists() else []
+    tchecks = []
+    for f in files:
+        recs, bad = _read_tail_counted(f, 1024 * 1024)
+        c = _transcript_check(recs, bad)
+        tchecks.append({"session_id": f.stem, **c})
+    worst = "broken" if any(c["status"] == "broken" for c in tchecks) else \
+        "degraded" if any(c["status"] == "degraded" for c in tchecks) else "ok" if tchecks else "broken"
+    out["transcripts"] = {"status": worst, "sampled": tchecks}
+    out["desktop_sessions_dir"] = DESKTOP_SESSIONS_DIR.exists()
+    return out
 
 
 ADAPTER = ClaudeAdapter()

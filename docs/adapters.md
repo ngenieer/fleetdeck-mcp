@@ -1,8 +1,9 @@
 # Agent adapters — design
 
 Status: **step 1 done** (ba1d3a2, merged to main) — the package split with no behavior change. **Step 2 done**
-(2026-12-15, branch `feat/adapter-phase2`, not merged yet) — the interface around the Claude code; what it covers and
-what it leaves for later is in §7. Owner decisions of
+(2026-12-15, merged) — the interface around the Claude code. **Step 4 done without its result changes** (2026-12-16,
+branch `feat/adapter-phase4`) — the tools go through the adapter; step 3 and the `agent` key wait. What each step
+covers and leaves for later is in §7. Owner decisions of
 2026-12-11 are recorded in §0; what comes next is tracked in [ROADMAP.md](../ROADMAP.md). Written 2026-12-11 against Claude Code 2.1.345, Codex CLI 0.141.0,
 Gemini CLI 0.41.2. Line numbers in §3 refer to `fleetdeck_mcp.py` at commit `d9de6ec` (3,099 lines, single module,
 14 MCP tools at the time; 15 today with `grant_action`) — the last single-module version.
@@ -392,6 +393,35 @@ Each step keeps all tool names, arguments and result keys, and the full test sui
 4. **Session → agent routing.** Session ids get an agent namespace in results (`agent` key added; ids unchanged for
    Claude). `list_cli_sessions` merges adapters; `send_to_session`/`get_reply` route by the session's agent. Default
    agent for `run_task`/`open_cli_window` = `claude`; new optional `agent=` argument.
+   **Done without the result changes (2026-12-16, branch `feat/adapter-phase4`)**, snapshot byte-identical. Owner
+   decisions of 12-16: Claude-only result keys ride in `extra` and the tool layer spreads them (option A); the `agent`
+   key and `agent=` argument wait for a second adapter; `launch` moves separately; step 3 comes later (`run` still
+   takes Claude's mode string). What was built and where it differs from the plan above:
+   - `registry.for_session(id)` picks the adapter for a session (always Claude today); the tools call it, or
+     `registry.get()` where there is no session yet. `tools.py` calls `claude.*` directly only on the launch side
+     (`open_cli_window`, `suggest_window_setup`, the settings report) — moved with `launch`.
+   - `extra`: `Transcript`, `Delivery`, `Reply`, `TaskStatus`, `Close`, `Toolset` and `Health` got an `extra` dict
+     (`Session` had one). The Claude adapter puts its **whole** native result there, not only the keys the common
+     shape lacks, so the tools can return it with the keys in their old order; the common fields are the
+     agent-independent view of the same values. A second adapter fills the common fields; the tools then add what its
+     `extra` lacks (to be written with that adapter). `Session.extra` is spread, not nested under `agent_extra` (§2.1).
+   - Methods the §2 Protocol didn't have, added to `ClaudeAdapter` (to be added to the Protocol with the conformance
+     suite, step 5): `resolve` (id or prefix → session id), `sessions` (list_cli_sessions' rows, separate from
+     `discover`, whose `open_only=True` result the window list needs as it is), `toolset`, `last_reply` (get_reply),
+     `startup_prompt`, the message envelope (`message_problem`, `clean_label`, `envelope`, `recent_senders`),
+     `registration` (the window's registry entry, which the close policy and the phone-approval checks read),
+     `overview` (deck_status), `wait_task`, `task_meta`, `window`, `reply_progress` (the completion watch; returns a
+     `ReplyProgress` and re-reads the transcript only when it grew) and `background_wait_max_s`.
+     `TaskStatus.internal` marks the adapter's own helper tasks (hidden in deck_status).
+   - `deliver` and `close` take an optional `target` Session: the window the person picked, so delivery reports the
+     status they saw (`target_status_before`) and a ListAgents-fallback window without a session id can still be
+     reached. `delivery.deliver(target, Message, wait)` returns a `Delivery`.
+   - The adapter is still one Claude module; `grant_action`'s window check uses `resolve`/`registration` too.
+   - Tests: `tests/test_adapter_routing.py` — patches on `claude.<name>` still reach each tool (a raising stub must
+     surface), and the result keys of branches the snapshot doesn't see (ListAgents fallback rows, error texts, socket
+     held / queued, helper delivery, busy window, get_reply without a transcript, deck rows for waiting / closed /
+     no-transcript windows and running tasks, close refusal, task errors, watch events, self_check). Each commit's
+     new tests also passed on the commit before it.
 5. **Conformance suite** (`fleetdeck.testing`) running against the Claude adapter with its fake environment.
 6. **Codex adapter, read-only first** (only if D1 says go): `run`/`resume`/`read` + format guard. Later, as separate
    decisions: `launch` with an owned app-server for delivery, then the tmux fallback for its own windows behind

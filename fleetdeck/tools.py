@@ -18,7 +18,7 @@ from pydantic import Field, create_model
 
 from . import approval_channels, approvals, grants, policy, state, terminals
 from . import notify as notifications
-from .agents import claude, delivery, registry
+from .agents import base, claude, delivery, registry
 
 
 class _LoggedFastMCP(FastMCP):
@@ -108,9 +108,12 @@ def run_task(
     """
     wd = policy._check_cwd(cwd)
     policy._check_allowed_tools(allowed_tools)
-    task_id = claude._start(prompt, str(wd), permission_mode, allowed_tools, resume_session_id, model)
+    agent = registry.get()
+    task_id = agent.run(base.RunRequest(prompt=prompt, cwd=str(wd), permission=permission_mode,
+                                        allowed_tools=allowed_tools, resume_session_id=resume_session_id,
+                                        model=model)).task_id
     watch = notifications._start_watch(f"task:{task_id}", "run_task", lambda dl: notifications._watch_task(task_id, dl), notify)
-    out = claude._wait(task_id, wait_seconds)
+    out = dict(agent.wait_task(base.TaskHandle(task_id), timeout=wait_seconds).extra)
     if watch:
         out["notify"] = watch
     if not cwd and (dc := state._default_cwd_info())["fallback"]:
@@ -124,7 +127,7 @@ def get_task(task_id: str, wait_seconds: int = 0) -> dict:
 
     status: running | done | failed | cancelled | unknown
     """
-    return claude._wait(task_id, wait_seconds)
+    return dict(registry.get().wait_task(base.TaskHandle(task_id), timeout=wait_seconds).extra)
 
 
 @mcp.tool()
@@ -135,7 +138,7 @@ def list_tasks(limit: int = 10) -> list[dict]:
     ids = sorted((p.name for p in state.STATE_DIR.iterdir() if p.is_dir()), reverse=True)
     rows = []
     for tid in ids[: max(1, min(limit, 50))]:
-        st = claude._status(tid)
+        st = dict(registry.get().task_status(base.TaskHandle(tid)).extra)
         st.pop("result", None)
         st.pop("error", None)
         rows.append(st)
@@ -145,7 +148,7 @@ def list_tasks(limit: int = 10) -> list[dict]:
 @mcp.tool()
 def cancel_task(task_id: str) -> dict:
     """Stop a running task (SIGTERM to its process group)."""
-    return claude._cancel(task_id)
+    return dict(registry.get().cancel(base.TaskHandle(task_id)).extra)
 
 
 @mcp.tool()
@@ -166,30 +169,16 @@ def list_cli_sessions(
     Pass the session_id as cli_session_id to read_cli_session or cli_session_tools, or continue it with run_task(resume_session_id=...).
     Avoid continuing a session with open=true, though: its transcript would mix with the open window's.
     """
-    if not claude.PROJECTS_DIR.exists():
+    rows = registry.get().sessions(open_only=open_only, limit=max(1, min(limit, 50)), cwd_contains=cwd_contains)
+    if not rows:
         return []
-    opened = claude._open_sessions()
     labels = {o["sid"]: o["label"] for o in _window_options() if o["sid"]}
-    files = [f for f in claude.PROJECTS_DIR.glob("*/*.jsonl") if claude._UUID.match(f.stem)]
-    if open_only:
-        files = [f for f in files if f.stem in opened]
-    files.sort(key=lambda p: (p.stem in opened, p.stat().st_mtime), reverse=True)
-    limit = max(1, min(limit, 50))
     out = []
-    for f in files:
-        s = claude._summary(f, opened)
-        if cwd_contains and cwd_contains not in ((s["cwd"] or "") + (s.get("window_cwd") or "")):
-            continue
-        if f.stem in labels:
-            s["target_label"] = labels[f.stem]  # pass as-is as send_to_session's target_label (a human-readable description)
+    for r in rows:
+        s = dict(r.extra)
+        if r.session_id in labels:
+            s["target_label"] = labels[r.session_id]  # pass as-is as send_to_session's target_label (a human-readable description)
         out.append(s)
-        if len(out) >= limit:
-            break
-    if (claude._FALLBACK_CACHE["at"] and time.time() - claude._FALLBACK_CACHE["at"] < 30
-            and not claude._open_sessions_registry()):
-        for u in claude._FALLBACK_CACHE["unmatched"]:
-            out.append({"session_id": None, "open": True, **u,
-                        "note": "Window found through the official list because the registry format couldn't be read. It couldn't be paired with a transcript, so there is no session_id"})
     return out
 
 
@@ -213,32 +202,11 @@ def read_cli_session(
     sender name (or its MCP client is known) the item also has sender = {sender, client} — a label, not verified. A first instruction from open_cli_window is recorded as typed
     (role=user) and then also has from="fleetdeck", via="open_cli_window" and sender.
     """
-    f = claude._resolve_session(cli_session_id)
     last_n = max(1, min(last_n, 200))
     cap = max(200, min(max_chars_per_item, 8000))
-    recs, bad = claude._read_tail_counted(f, 8 * 1024 * 1024)
-    check = claude._transcript_check(recs, bad)
-    if check["status"] == "broken":
-        state._log("format_broken", where="read_cli_session", session=f.stem, issues=check["issues"])
-        raise ValueError(
-            "Could not recognize the transcript format (it seems to have changed in a Claude Code update). "
-            "Stopped reading to avoid returning wrong content: " + "; ".join(check["issues"])
-        )
-
-    items = claude._transcript_items(recs, include_tool_output, cap)
-
-    last = items[-1]["role"] if items else None
-    s = claude._summary(f)
-    s["state_hint"] = (
-        "working" if s["active_recently"] and last in ("tool", "tool_output", "user")
-        else "waiting_for_user" if last == "claude"
-        else "idle"
-    )
-    s["items"] = items[-last_n:]
-    s["items_total_in_window"] = len(items)
-    if check["status"] != "ok":
-        s["format_warning"] = "Results may be incomplete (part of the transcript format wasn't recognized): " + "; ".join(check["issues"])
-    return s
+    t = registry.for_session(cli_session_id).read(cli_session_id, last=last_n, include_tools=include_tool_output,
+                                                  max_chars=cap)
+    return dict(t.extra)
 
 
 @mcp.tool()
@@ -253,24 +221,22 @@ def cli_session_tools(cli_session_id: str, include_tool_names: bool = False) -> 
     - recorded_at: when this information was last recorded. Connection state may have changed since.
     cli_session_id: a session_id from list_cli_sessions (local_... is accepted too).
     """
-    f = claude._resolve_session(cli_session_id)
-    ts = claude._session_toolset(f)
+    ts = registry.for_session(cli_session_id).toolset(cli_session_id)
     servers: dict[str, list[str]] = {}
     builtin: list[str] = []
-    for n in ts["names"]:
+    for n in ts.names:
         if n.startswith("mcp__"):
             parts = n.split("__", 2)
             servers.setdefault(parts[1], []).append(parts[2] if len(parts) > 2 else n)
         else:
             builtin.append(n)
-    summ = claude._summary(f)
     return {
-        "session_id": f.stem,
-        "title": summ["title"],
-        "cwd": summ["cwd"],
-        "open": summ["open"],
-        "host": summ.get("host"),
-        "recorded_at": ts["recorded_at"],
+        "session_id": ts.session.session_id,
+        "title": ts.extra.get("title"),
+        "cwd": ts.session.cwd,
+        "open": ts.session.open,
+        "host": ts.session.host,
+        "recorded_at": ts.recorded_at,
         "mcp_server_count": len(servers),
         "mcp_servers": {
             k: (sorted(v) if include_tool_names else len(v)) for k, v in sorted(servers.items())
@@ -278,9 +244,9 @@ def cli_session_tools(cli_session_id: str, include_tool_names: bool = False) -> 
         "builtin_tools": builtin,
         "failed_mcp_servers": [
             {"name": x.get("name"), "error": (x.get("errorCode") or x.get("error") or "")[:160]}
-            for x in ts["failed"] if isinstance(x, dict)
+            for x in ts.failed if isinstance(x, dict)
         ],
-        "pending_mcp_servers": ts["pending"],
+        "pending_mcp_servers": ts.pending,
     }
 
 
@@ -432,8 +398,9 @@ async def send_to_session(
         raise ValueError("message is empty")
     if len(message) > 4000:
         raise ValueError("message is limited to 4000 characters")
-    if claude._CSM_TAG.search(message):
-        raise ValueError("message can't contain <cross-session-message> tags (they clash with the message envelope)")
+    agent = registry.for_session(target)
+    if why := agent.message_problem(message):
+        raise ValueError(why)
     if re.search(r"</?\s*(body|target)\s*>", message, re.I):
         raise ValueError("message can't contain <body> or <target> tags (they clash with the relay template)")
     if re.search(r"\(\s*fleetdeck (sender|delivery note)\s*:", message, re.I):
@@ -446,7 +413,7 @@ async def send_to_session(
     suggested = None
     if target:
         try:
-            sid = claude._session_id(target)
+            sid = agent.resolve(target)
             suggested = next((o for o in opts if o["sid"] == sid), None)
         except ValueError:
             suggested = None
@@ -513,11 +480,14 @@ async def send_to_session(
             "So the message is not sent. Tell the user to type it into that window directly."
         )
 
-    who = {"sender": claude._clean_label(sender), "client": claude._clean_label(_client_report(ctx).get("name"))}
-    full = message + claude._sender_line(who["sender"], who["client"]) + claude.REPLY_NOTE
+    agent = registry.for_session(chosen.get("sid"))
+    who = {"sender": agent.clean_label(sender), "client": agent.clean_label(_client_report(ctx).get("name"))}
+    full = agent.envelope(message, who["sender"], who["client"])
     others = await anyio.to_thread.run_sync(lambda: _other_senders(chosen["sid"], who)) if chosen.get("sid") else []
     sent_at = time.time()
-    out = await anyio.to_thread.run_sync(lambda: delivery.deliver(chosen, full, wait_seconds))
+    d = await anyio.to_thread.run_sync(
+        lambda: delivery.deliver(_target(chosen), base.Message(body=full, msg_id=uuid.uuid4().hex), wait_seconds))
+    out = dict(d.extra)
     if out.get("delivered"):
         sid, wname = chosen["sid"], (chosen.get("window_name") or "?").strip()
         watch = notifications._start_watch(f"msg:{sid}:{int(sent_at)}", "send_to_session",
@@ -526,8 +496,9 @@ async def send_to_session(
         if watch:
             out["notify"] = watch
     if out.get("delivered") and wait_reply_seconds > 0:
-        out.update(await anyio.to_thread.run_sync(
-            lambda: claude._wait_reply(chosen["sid"], full, sent_at, min(wait_reply_seconds, 120))))
+        r = await anyio.to_thread.run_sync(lambda: agent.await_reply(
+            chosen["sid"], base.ReplyAnchor(body=full, since=sent_at), timeout=min(wait_reply_seconds, 120)))
+        out.update(r.extra)
         if out.get("reply_status") == "message_not_found" and out.get("stage") == "queued":
             # queued behind the receiver's current work: it reaches the transcript as a message only when dequeued
             out["reply_status"] = "still_working"
@@ -553,11 +524,20 @@ async def send_to_session(
 SENDER_OVERLAP_S = 600  # different senders messaging one window within this many seconds → sender_warning
 
 
+def _target(o: dict) -> base.Session:
+    """A window from _window_options, back as the adapter's Session (what deliver / close take as `target`)."""
+    return base.Session(agent=registry.for_session(o.get("sid")).name, session_id=o.get("sid"),
+                        name=o.get("window_name"), cwd=o.get("window_cwd"), open=True,
+                        status=o.get("window_status") or "unknown", waiting_for=o.get("window_waiting_for"),
+                        host=o.get("host"), pid=o.get("pid"),
+                        extra={k: o[k] for k in ("kind", "open_source") if o.get(k) is not None})
+
+
 def _other_senders(sid: str, who: dict) -> list[dict]:
     """Distinct senders other than `who` that messaged window `sid` recently. Two labels differ when a field both
     have (sender name, client name) differs; a missing field never counts as a difference."""
     seen, out = set(), []
-    for o in claude._recent_senders(sid, SENDER_OVERLAP_S):
+    for o in registry.for_session(sid).recent_senders(sid, SENDER_OVERLAP_S):
         differs = any(o[k] and who[k] and o[k] != who[k] for k in ("sender", "client"))
         key = (o["sender"], o["client"])
         if differs and key not in seen:
@@ -585,7 +565,7 @@ def get_reply(cli_session_id: str, wait_seconds: int = 45) -> dict:
     A window fleetdeck just opened that hasn't registered yet gives reply_status="waiting_for_startup_prompt" with startup_prompt
     (it may be stopped on a Claude Code startup question only the user can answer) instead of a "No transcript" error."""
     try:
-        sid = claude._session_id(cli_session_id)
+        sid = registry.for_session(cli_session_id).resolve(cli_session_id)
     except ValueError:
         sp = _startup_prompt_for(cli_session_id)
         if sp is None:
@@ -615,20 +595,20 @@ def _startup_prompt_for(raw: str) -> dict | None:
     hits = [k for k in opened if k == s or k.startswith(s)]
     if len(hits) != 1:
         return None
-    sp = claude._startup_prompt_view(hits[0], opened[hits[0]])
+    sp = registry.for_session(hits[0]).startup_prompt(hits[0], opened[hits[0]])
     if sp is None:
         return None
     return {"cli_session_id": hits[0], "reply_status": sp.pop("state"), "startup_prompt": sp}
 
 
-def _startup_rows(reg: dict, now: float) -> list[dict]:
+def _startup_rows(reg: set[str], now: float) -> list[dict]:
     """deck_status rows for windows fleetdeck opened in the last STARTUP_PROMPT_WINDOW_S that aren't registered yet."""
     rows = []
     home = str(Path.home())
     for sid, op in state._opened_load().items():
         if sid in reg:
             continue
-        sp = claude._startup_prompt_view(sid, op, now)
+        sp = registry.for_session(sid).startup_prompt(sid, op, now)
         if sp is None:
             continue
         sp.pop("state")
@@ -644,18 +624,8 @@ def _startup_rows(reg: dict, now: float) -> list[dict]:
 def _get_reply(sid: str, wait_seconds: int) -> dict:
     w = min(max(wait_seconds, 0), 55)
     op = state._opened_load().get(sid)
-    f = claude._transcript_when_ready(sid, time.time() + (w if op else 0))
-    if f is None:  # an open window that hasn't written its transcript yet
-        return {"cli_session_id": sid, "reply_status": "still_working" if op else "message_not_found",
-                **({"answering": "first instruction from open_cli_window",
-                    "reply_note": "The window hasn't written its transcript yet. Try get_reply again shortly."} if op else {})}
-    # the last message from another session if there is one; otherwise, for a window opened by open_cli_window, the answer to its first instruction
-    if claude._reply_scan(f).get("found"):
-        return {"cli_session_id": sid, **claude._wait_reply(sid, None, 0.0, w)}
-    if op:
-        return {"cli_session_id": sid, "answering": "first instruction from open_cli_window",
-                **claude._wait_reply(sid, None, 0.0, w, typed=op["prompt"])}
-    return {"cli_session_id": sid, "reply_status": "message_not_found"}
+    r = registry.for_session(sid).last_reply(sid, timeout=w, first_prompt=op["prompt"] if op else None)
+    return dict(r.extra)
 
 
 @mcp.tool()
@@ -677,8 +647,9 @@ async def close_cli_window(ctx: Context, target: str | None = None, target_label
         raise ValueError("Both target (session_id) and target_label are required — values from deck_status or "
                          "list_cli_sessions(open_only=true), picked by the user.")
     opts = await anyio.to_thread.run_sync(_window_options)
+    agent = registry.for_session(target)
     try:
-        sid = claude._session_id(target)
+        sid = agent.resolve(target)
     except ValueError:
         sid = None
     opt = next((o for o in opts if sid and o["sid"] == sid), None)
@@ -687,7 +658,7 @@ async def close_cli_window(ctx: Context, target: str | None = None, target_label
     if not _label_matches(target_label, opt):
         raise ValueError(f"target_label doesn't match that window. The window for this session_id is '{opt['label']}'. "
                          "Call again with exactly this value as target_label.")
-    entry = await anyio.to_thread.run_sync(lambda: claude._registry_entry(opt["sid"]))
+    entry = await anyio.to_thread.run_sync(lambda: agent.registration(opt["sid"]))
     why = policy._close_refusal(opt, entry, force, state._opened_load())
     if why:
         return {"closed": False, "session_id": opt["sid"], "window_name": (opt.get("window_name") or "").strip(), "reason": why}
@@ -725,7 +696,7 @@ async def close_cli_window(ctx: Context, target: str | None = None, target_label
         confirmed = "the client reports the user picked it — the server cannot verify this"
     else:
         raise ValueError("There is no way to have a person confirm closing the window. Ask the user to close it themselves.")
-    out = await anyio.to_thread.run_sync(lambda: claude._close_window(opt, force))
+    out = dict((await anyio.to_thread.run_sync(lambda: agent.close(opt["sid"], force=force, target=_target(opt)))).extra)
     out["confirmed"] = confirmed
     if out.get("closed"):
         removed = grants.delete_session(_grant_root(), opt["sid"])  # a closed window's grants go with it (G12)
@@ -854,7 +825,7 @@ async def grant_action(ctx: Context, target: str, target_label: str, remote: str
                          "list_cli_sessions(open_only=true).")
     opts = await anyio.to_thread.run_sync(_window_options)
     try:
-        sid = claude._session_id(target)
+        sid = registry.for_session(target).resolve(target)
     except ValueError:
         sid = None
     opt = next((o for o in opts if sid and o["sid"] == sid), None)
@@ -864,7 +835,7 @@ async def grant_action(ctx: Context, target: str, target_label: str, remote: str
         raise ValueError(f"target_label doesn't match that window. The window for this session_id is '{opt['label']}'. "
                          "Call again with exactly this value as target_label.")
     sid = opt["sid"]
-    entry = await anyio.to_thread.run_sync(lambda: claude._registry_entry(sid))
+    entry = await anyio.to_thread.run_sync(lambda: registry.for_session(sid).registration(sid))
     if entry is None:
         raise ValueError("The window's registration can't be verified (pid/start time), so no grant is written.")
     opened = state._opened_load().get(sid)
@@ -1051,7 +1022,7 @@ def _approve_grant(rec: dict) -> dict:
     """Runs on Approve (poller thread): re-check the window and the remote, then write the live grant."""
     w, p = rec["window"], rec["params"]
     sid = w["session_id"]
-    if not _same_process(claude._registry_entry(sid), w):
+    if not _same_process(registry.for_session(sid).registration(sid), w):
         return {"ok": False, "reason": "the window closed or changed since the request"}
     if p.get("action") == grants.GIT_MERGE:
         if grants.branch_tip(p["repo"], p["source"]) != p["source_sha"]:
@@ -1084,13 +1055,14 @@ def _approve_close(rec: dict) -> dict:
     w = rec["window"]
     sid = w["session_id"]
     opt = next((o for o in _window_options() if o.get("sid") == sid), None)
-    entry = claude._registry_entry(sid)
+    agent = registry.for_session(sid)
+    entry = agent.registration(sid)
     if opt is None or not _same_process(entry, w):
         return {"ok": False, "reason": "the window closed or changed since the request"}
     why = policy._close_refusal(opt, entry, True, state._opened_load())
     if why:
         return {"ok": False, "reason": why[:200]}
-    out = claude._close_window(opt, True)
+    out = dict(agent.close(sid, force=True, target=_target(opt)).extra)
     if not out.get("closed"):
         return {"ok": False, "reason": str(out.get("reason") or "the window didn't close")[:200], "close": out}
     removed = grants.delete_session(_grant_root(), sid)
@@ -1245,31 +1217,25 @@ def _deck_state(v: dict | None) -> str:
     return "unknown"
 
 
-def _deck_row(sid: str, v: dict | None, f: Path | None, now: float, watched: set[str]) -> dict:
-    scan = claude._deck_scan(f) if f else {}
+def _deck_row(w: base.Session, now: float, watched: set[str]) -> dict:
+    sid, scan = w.session_id, w.extra
+    v = {"window_status": None if w.status == "unknown" else w.status, "window_waiting_for": w.waiting_for} if w.open else None
     at = scan.get("instruction_at")
-    entry = claude._registry_entry(sid) if v else None
     home = str(Path.home())
-    cwd, name = (v or {}).get("window_cwd"), (v or {}).get("window_name")
-    if f and not (cwd and name):  # a closed session: take folder and name from the transcript's first records
-        head = claude._read_head(f, 64 * 1024)
-        cwd = cwd or next((r.get("cwd") for r in head if r.get("cwd")), None)
-        titles = [r.get("customTitle") or r.get("agentName") for r in head if r.get("type") in ("custom-title", "agent-name")]
-        name = name or next((t for t in reversed(titles) if t), None)
     return {
         "session_id": sid,
-        "window_name": name,
-        "host": (v or {}).get("host"),
-        "cwd": cwd.replace(home, "~", 1) if cwd else None,
+        "window_name": w.name,
+        "host": w.host,
+        "cwd": w.cwd.replace(home, "~", 1) if w.cwd else None,
         "state": _deck_state(v),
-        "waiting_for": (v or {}).get("window_waiting_for") if (v or {}).get("window_status") == "waiting" else None,
+        "waiting_for": w.waiting_for if w.open and w.status == "waiting" else None,
         "last_instruction": scan.get("last_instruction"),
         "instruction_from": scan.get("instruction_from"),  # user / fleetdeck / other_session
         "from_session": scan.get("from_session"),
         "instruction_sender": scan.get("instruction_sender"),  # {sender, client} of a fleetdeck message (a label, not verified)
         "since_instruction_s": int(now - at) if at else None,
         "reply_first_line": scan.get("reply_first_line"),
-        "remote_control": bool(entry and entry.get("bridgeSessionId")),
+        "remote_control": bool(scan.get("remote_control")),
         "fleetdeck_watch": sid in watched,
         # only when the last turn was cut off by a refused permission prompt or Esc
         **({"turn_ended": scan["turn_ended"]} if scan.get("turn_ended") else {}),
@@ -1309,37 +1275,27 @@ def deck_status(cwd_contains: str | None = None, include_recent_closed: int = 0)
     Follow up with read_cli_session / get_reply (session_id) or send_to_session."""
     t0 = time.time()
     now = t0
-    reg = claude._open_sessions_registry()
+    agent = registry.get()
+    n_closed = max(0, min(int(include_recent_closed or 0), 20))
+    seen = agent.overview(closed=n_closed)
     with state._watch_lock:
         keys = list(state._watches)
     watched = {k.split(":")[1] for k in keys if k.startswith(("open:", "msg:"))}
-    files: dict[str, Path] = {}
-    for sid in reg:
-        try:
-            files[sid] = claude._resolve_session(sid)
-        except ValueError:
-            pass  # a brand-new window may not have a transcript yet
-    rows = [_deck_row(sid, v, files.get(sid), now, watched) for sid, v in reg.items()]
+    reg = {w.session_id for w in seen if w.open}
+    rows = [_deck_row(w, now, watched) for w in seen if w.open]
     rows += _startup_rows(reg, now)  # opened by fleetdeck, not registered: maybe stopped on a startup question
-    n_closed = max(0, min(int(include_recent_closed or 0), 20))
-    if n_closed:
-        cands = sorted(claude.PROJECTS_DIR.glob("*/*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
-        for f in cands:
-            if len([r for r in rows if r["state"] == "closed"]) >= n_closed:
-                break
-            if claude._UUID.match(f.stem) and f.stem not in reg:
-                rows.append(_deck_row(f.stem, None, f, now, watched))
+    rows += [_deck_row(w, now, watched) for w in seen if not w.open]
     if cwd_contains:
         rows = [r for r in rows if cwd_contains in (r["cwd"] or "") or cwd_contains in os.path.expanduser(r["cwd"] or "")]
     rows.sort(key=lambda r: (_DECK_ORDER[r["state"]], -(r["since_instruction_s"] or 0) if r["state"] == "working" else 0,
                              (r["window_name"] or "")))
     tasks = []
     if state.STATE_DIR.exists():
-        helper_prefixes = (claude._SEND_PROMPT.split("{", 1)[0][:40], claude._LIST_PROMPT[:40])
         for tid in sorted((p.name for p in state.STATE_DIR.iterdir() if p.is_dir()), reverse=True)[:50]:
-            st = claude._status(tid)
-            if st.get("status") != "running" or str(st.get("prompt", "")).startswith(helper_prefixes):
+            t = agent.task_status(base.TaskHandle(tid))
+            if t.status != "running" or t.internal:
                 continue
+            st = t.extra
             tasks.append({"task_id": tid, "started_at": st.get("started_at"), "cwd": st.get("cwd"),
                           "prompt": state._deck_line(st.get("prompt"), 120), "fleetdeck_watch": f"task:{tid}" in keys})
     counts: dict[str, int] = {}
@@ -1765,23 +1721,8 @@ def self_check(ctx: Context | None = None) -> dict:
     If tool results look wrong after a Claude Code update, call this first.
     Also reports, under "client", what the calling MCP client declared (name, protocol version, capabilities such as
     elicitation)."""
-    out: dict = {"cli_version": claude._cli_version(), "known_good_version": claude.KNOWN_GOOD_CLI_VERSION}
-    out["cli_version_changed"] = out["cli_version"] != claude.KNOWN_GOOD_CLI_VERSION
-    cbin, csrc = claude._claude_bin_source()
-    out["claude_binary"] = os.path.isfile(cbin) and os.access(cbin, os.X_OK)
-    out["claude_binary_path"] = {"path": cbin, "from": csrc}
-    out["registry"] = claude._registry_health()
-    files = sorted((f for f in claude.PROJECTS_DIR.glob("*/*.jsonl") if claude._UUID.match(f.stem)),
-                   key=lambda p: p.stat().st_mtime, reverse=True)[:3] if claude.PROJECTS_DIR.exists() else []
-    tchecks = []
-    for f in files:
-        recs, bad = claude._read_tail_counted(f, 1024 * 1024)
-        c = claude._transcript_check(recs, bad)
-        tchecks.append({"session_id": f.stem, **c})
-    worst = "broken" if any(c["status"] == "broken" for c in tchecks) else \
-        "degraded" if any(c["status"] == "degraded" for c in tchecks) else "ok" if tchecks else "broken"
-    out["transcripts"] = {"status": worst, "sampled": tchecks}
-    out["desktop_sessions_dir"] = claude.DESKTOP_SESSIONS_DIR.exists()
+    out: dict = dict(registry.get().health().extra)  # the agent's part: CLI, binary, registry, transcript formats
+    worst = out["transcripts"]["status"]
     out["default_cwd"] = state._default_cwd_info()
     out["server_code"] = state._code_freshness()
     out["client"] = _client_report(ctx)
