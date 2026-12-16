@@ -78,7 +78,7 @@ def test_claude_bin_env(monkeypatch, tmp_path):
     sc = tools.self_check()
     assert sc["claude_binary"] is True and sc["claude_binary_path"] == {"path": str(fake), "from": "FLEETDECK_CLAUDE_BIN"}
     argv = []
-    monkeypatch.setattr(tools.subprocess, "Popen", lambda a, **kw: argv.append(a) or (_ for _ in ()).throw(OSError("stop")))
+    monkeypatch.setattr(terminals.subprocess, "Popen", lambda a, **kw: argv.append(a) or (_ for _ in ()).throw(OSError("stop")))
     with pytest.raises(OSError):
         claude._start("hi", str(HOME), None, None, None, None)
     assert argv[0][0] == str(fake)

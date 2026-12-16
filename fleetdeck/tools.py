@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import subprocess
 import sys
 import time
 import uuid
@@ -1470,11 +1469,8 @@ def open_cli_window(
     nm = _unique_name(nm) if nm else _suggest_name(prompt)
     if placement not in ("tab", "window"):
         raise ValueError('placement must be "tab" or "window"')
-    env = policy._native_env()
-    adapter = terminals._pick_terminal(env)
-    if adapter not in ("tmux", "custom") and not (env.get("WAYLAND_DISPLAY") or env.get("DISPLAY")):
-        raise ValueError("Couldn't find display connection info, so no window can be opened "
-                         "(for headless/SSH use, set FLEETDECK_TERMINAL=tmux)")
+    port = terminals.port(policy._native_env(), placement)
+    adapter = port.adapter
     sid = str(uuid.uuid4())
     cl = [claude._claude_bin(), "--session-id", sid, "--name", nm]
     if permission_mode:
@@ -1493,35 +1489,9 @@ def open_cli_window(
     who = {"sender": claude._clean_label(sender), "client": claude._clean_label(_client_report(ctx).get("name"))}
     first = prompt + claude._first_prompt_envelope(who["sender"], who["client"])
     cl += ["--", first]
-    cl = terminals._shell_wrap(cl)
-    session_env = terminals._session_env()
-    env = terminals._terminal_env(env, session_env)
-    was_running = None if adapter == "custom" else terminals._tab_host_running(adapter)
-    launch = "direct"
-    service = terminals._TERMINAL_DBUS_SERVICE.get(adapter)
-    if service and not was_running and terminals._activate_service(service, env):
-        launch = "dbus-activated"  # the desktop's way: the service process gets its own scope and the session env
-    layout = None
-    if adapter == "custom":
-        term, as_tab = terminals._custom_terminal_argv(os.environ["FLEETDECK_TERMINAL_CMD"], str(wd), nm, cl), False
-    else:
-        # decided from the state *before* any activation: a freshly activated service has no window to add a tab to
-        term, as_tab = terminals._terminal_argv(adapter, str(wd), nm, cl, placement, running=lambda p: bool(was_running))
-        if as_tab and adapter == "ptyxis":
-            layout = terminals._ptyxis_layout(env)  # counted before the new tab exists
-    run_argv = terminals._scope_argv(term, sid, session_env)
-    if run_argv is not term and launch == "direct":
-        launch = "scope"
-    tmux_target = None
-    if adapter == "tmux":  # returns at once; run it to see errors (e.g. a duplicate session name)
-        r = subprocess.run(run_argv, cwd=str(wd), env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
-        if r.returncode != 0:
-            raise ValueError(f"tmux couldn't open the window: {(r.stderr or r.stdout).strip()[:300]}")
-        tmux_target = (r.stdout or "").strip().splitlines()[-1] if (r.stdout or "").strip() else None
-    else:
-        proc = subprocess.Popen(run_argv, cwd=str(wd), env=env, stdin=subprocess.DEVNULL,
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-        terminals._reap_in_background(proc)  # e.g. `ptyxis --tab` exits at once; don't leave it a zombie
+    t = port.open(cl, cwd=str(wd), name=nm, session_id=sid)
+    run_argv, as_tab, was_running, launch, layout, tmux_target = (t["argv"], t["as_tab"], t["was_running"], t["launch"],
+                                                                  t["layout"], t["tmux_target"])
     # no prompt in the log: the first instruction is replaced in the logged argv
     state._log("open_window", sid=sid, at=time.strftime("%Y-%m-%dT%H:%M:%S%z"), cwd=str(wd), name=nm, mode=permission_mode,
                adapter=adapter, as_tab=as_tab, terminal_was_running=was_running, launch=launch, layout=layout,
@@ -1547,7 +1517,7 @@ def open_cli_window(
             opt = next((o for o in _window_options() if o["sid"] == sid), None)
             break
         time.sleep(1)
-    out = {"session_id": sid, "window_name": nm, "cwd": str(wd), "terminal": term[0],
+    out = {"session_id": sid, "window_name": nm, "cwd": str(wd), "terminal": t["terminal"],
            "opened_as": "tab" if as_tab else "window",
            "permission_mode": permission_mode or "(user's usual setting)",
            "terminal_adapter": adapter,

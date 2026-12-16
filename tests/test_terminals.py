@@ -156,10 +156,10 @@ def test_remote_control():
              (notify, "_start_watch"): lambda *a: None, (policy, "_native_env"): lambda: {"WAYLAND_DISPLAY": "wayland-0"},
              (terminals, "_session_env"): lambda: None, (terminals, "_activate_service"): lambda name, env: False}
     saved = {k: getattr(*k) for k in stubs}
-    real_popen = tools.subprocess.Popen
+    real_popen = terminals.subprocess.Popen
     for (mod, k), v in stubs.items():
         setattr(mod, k, v)
-    tools.subprocess.Popen = lambda argv, **kw: launched.append(argv)
+    terminals.subprocess.Popen = lambda argv, **kw: launched.append(argv)
     terminals._terminal_argv.__defaults__ = (stubs[(terminals, "_proc_running")], lambda: False)
     try:
         r = tools.open_cli_window("hi -- --remote-control=evil", cwd=str(TMP), name="rc win", wait_seconds=0,
@@ -178,7 +178,7 @@ def test_remote_control():
     finally:
         for (mod, k), v in saved.items():
             setattr(mod, k, v)
-        tools.subprocess.Popen = real_popen
+        terminals.subprocess.Popen = real_popen
         terminals._terminal_argv.__defaults__ = (terminals._proc_running, terminals._tmux_has_server)
 
 

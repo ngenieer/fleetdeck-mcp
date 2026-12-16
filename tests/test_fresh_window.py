@@ -90,7 +90,7 @@ def test_session_id_accepts_open_window_without_transcript():
 
 def _open(monkeypatch, write_after=None, prompt="Reply with PONG"):
     launched = []
-    real_popen = tools.subprocess.Popen
+    real_popen = terminals.subprocess.Popen
 
     def fake_popen(argv, **kw):
         if "--session-id" not in argv:  # e.g. the pgrep that subprocess.run starts
@@ -101,7 +101,7 @@ def _open(monkeypatch, write_after=None, prompt="Reply with PONG"):
         if write_after is not None:  # … but writes its transcript later
             threading.Timer(write_after, write_transcript, (sid, prompt)).start()
 
-    monkeypatch.setattr(tools.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(terminals.subprocess, "Popen", fake_popen)
     return tools.open_cli_window(prompt, cwd=str(TMP), name="fresh", wait_seconds=3, wait_reply_seconds=3, notify=False)
 
 

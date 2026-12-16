@@ -254,7 +254,7 @@ class AgentError(AdapterError):
 
 class TerminalPort(Protocol):
     """What an adapter may ask of the terminal layer: open this argv in a window named X in folder Y."""
-    def open(self, argv: list[str], *, cwd: str, name: str) -> dict: ...
+    def open(self, argv: list[str], *, cwd: str, name: str, session_id: str) -> dict: ...
 
 
 @runtime_checkable

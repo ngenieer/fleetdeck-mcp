@@ -93,7 +93,7 @@ def launch(monkeypatch):
     monkeypatch.setattr(policy, "_native_env", lambda: {"WAYLAND_DISPLAY": "wayland-0"})
     real_save = state._opened_save
     monkeypatch.setattr(state, "_opened_save", lambda *a, **kw: (saved.append((a, kw)), real_save(*a, **kw)))
-    monkeypatch.setattr(tools.subprocess, "Popen", lambda argv, **kw: launched.append(argv))
+    monkeypatch.setattr(terminals.subprocess, "Popen", lambda argv, **kw: launched.append(argv))
     return SimpleNamespace(launched=launched, saved=saved)
 
 

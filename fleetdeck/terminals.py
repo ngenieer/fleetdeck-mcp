@@ -347,3 +347,58 @@ def _pick_terminal(env: dict) -> str:
         f"none of {', '.join(TERMINAL_ADAPTERS)} is installed." if display else
         "there is no graphical display (DISPLAY/WAYLAND_DISPLAY) and tmux is not installed. Install tmux for "
         "headless/SSH use, or set FLEETDECK_TERMINAL_CMD."))
+
+
+# ── The terminal layer an agent adapter launches through (docs/adapters.md §2, TerminalPort) ───────────────────
+class Port:
+    """Opens one command in a new terminal tab or window. Built by port(), which picks the terminal and refuses when
+    no window can be opened; open() starts the command. What open() returns is the terminal side of the launch:
+    the argv actually started (for the log), the terminal's executable, whether it became a tab, the terminal's state
+    before the launch, how it was started, the Ptyxis tab layout and the tmux target."""
+
+    def __init__(self, adapter: str, env: dict, placement: str):
+        self.adapter, self.env, self.placement = adapter, env, placement
+
+    def open(self, argv: list[str], *, cwd: str, name: str, session_id: str) -> dict:
+        adapter, env = self.adapter, self.env
+        cl = _shell_wrap(argv)
+        session_env = _session_env()
+        env = _terminal_env(env, session_env)
+        was_running = None if adapter == "custom" else _tab_host_running(adapter)
+        launch = "direct"
+        service = _TERMINAL_DBUS_SERVICE.get(adapter)
+        if service and not was_running and _activate_service(service, env):
+            launch = "dbus-activated"  # the desktop's way: the service process gets its own scope and the session env
+        layout = None
+        if adapter == "custom":
+            term, as_tab = _custom_terminal_argv(os.environ["FLEETDECK_TERMINAL_CMD"], cwd, name, cl), False
+        else:
+            # decided from the state *before* any activation: a freshly activated service has no window to add a tab to
+            term, as_tab = _terminal_argv(adapter, cwd, name, cl, self.placement, running=lambda p: bool(was_running))
+            if as_tab and adapter == "ptyxis":
+                layout = _ptyxis_layout(env)  # counted before the new tab exists
+        run_argv = _scope_argv(term, session_id, session_env)
+        if run_argv is not term and launch == "direct":
+            launch = "scope"
+        tmux_target = None
+        if adapter == "tmux":  # returns at once; run it to see errors (e.g. a duplicate session name)
+            r = subprocess.run(run_argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+            if r.returncode != 0:
+                raise ValueError(f"tmux couldn't open the window: {(r.stderr or r.stdout).strip()[:300]}")
+            tmux_target = (r.stdout or "").strip().splitlines()[-1] if (r.stdout or "").strip() else None
+        else:
+            proc = subprocess.Popen(run_argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+            _reap_in_background(proc)  # e.g. `ptyxis --tab` exits at once; don't leave it a zombie
+        return {"argv": run_argv, "terminal": term[0], "as_tab": as_tab, "was_running": was_running, "launch": launch,
+                "layout": layout, "tmux_target": tmux_target}
+
+
+def port(env: dict, placement: str) -> Port:
+    """The terminal to launch in, for env (the user's session environment). Raises ValueError when no window can be
+    opened (no display and not tmux / a custom command)."""
+    adapter = _pick_terminal(env)
+    if adapter not in ("tmux", "custom") and not (env.get("WAYLAND_DISPLAY") or env.get("DISPLAY")):
+        raise ValueError("Couldn't find display connection info, so no window can be opened "
+                         "(for headless/SSH use, set FLEETDECK_TERMINAL=tmux)")
+    return Port(adapter, env, placement)
