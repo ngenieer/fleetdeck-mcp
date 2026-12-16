@@ -1316,7 +1316,7 @@ _MODEL_RE = re.compile(r"^[A-Za-z0-9._\[\]-]{1,64}$")
 
 
 def _unique_name(name: str) -> str:
-    taken = claude._open_window_names()
+    taken = registry.get().open_window_names()
     if name not in taken:
         return name
     n = 2
@@ -1341,7 +1341,7 @@ def suggest_window_setup(prompt: str) -> dict:
       Each item's label is the description to show people (folder · recent session name)."""
     home = str(Path.home())
     words = {w.lower() for w in re.findall(r"[A-Za-z0-9][A-Za-z0-9._-]{2,}", prompt or "")}
-    recent = claude._recent_cwds()
+    recent = registry.get().recent_cwds()
     repos = []
     try:
         base = Path(state._default_cwd())
@@ -1383,7 +1383,7 @@ def suggest_window_setup(prompt: str) -> dict:
         ],
         "folders": folders,
         "suggested_name": sname,
-        "open_window_names": sorted(n for n in claude._open_window_names() if n),
+        "open_window_names": sorted(n for n in registry.get().open_window_names() if n),
     }
 
 
@@ -1596,10 +1596,11 @@ def _config_report() -> dict:
     shell_choice = os.environ.get(state.ENV_PREFIX + "SHELL") or os.environ.get("SHELL") or "bash"
     shell = "none (claude started directly)" if shell_choice.strip().lower() == "none" else terminals._shell_wrap(["claude"])[0]
     shell_from = state._env_source("SHELL") if state._env_source("SHELL") != "default" else ("$SHELL" if os.environ.get("SHELL") else "default")
-    cbin, csrc = claude._claude_bin_source()
+    launch = registry.get().launch_settings()
+    cbin, csrc = launch["bin"]
     return {
-        "remote_control_default": state._setting(claude._remote_control_wanted(None), "REMOTE_CONTROL"),
-        "window_mcp": state._setting(claude._window_mcp_mode(), "WINDOW_MCP"),
+        "remote_control_default": state._setting(launch["remote_control_default"], "REMOTE_CONTROL"),
+        "window_mcp": state._setting(launch["window_mcp"], "WINDOW_MCP"),
         "delivery": state._setting(delivery.mode(), "DELIVERY"),
         "confirm": state._setting(state.CONFIRM_MODE, "CONFIRM"),
         "allowed_roots": state._setting([str(r) for r in policy._allowed_roots()], "ALLOWED_ROOTS"),

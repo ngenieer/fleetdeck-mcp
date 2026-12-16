@@ -2156,6 +2156,20 @@ class ClaudeAdapter:
         only the user can answer), or None."""
         return _startup_prompt_view(session_id, opened, now)
 
+    def open_window_names(self) -> set[str]:
+        """Launch side: names of the windows open now, so a new window's name doesn't clash."""
+        return _open_window_names()
+
+    def recent_cwds(self) -> dict[str, dict]:
+        """Launch side (suggest_window_setup): folders recent sessions used, with the session's name and time."""
+        return _recent_cwds()
+
+    def launch_settings(self) -> dict:
+        """Launch side (self_check's config): the settings a launch uses, as values; the tool layer adds where each
+        came from. bin = (path, where it came from)."""
+        return {"bin": _claude_bin_source(), "remote_control_default": _remote_control_wanted(None),
+                "window_mcp": _window_mcp_mode()}
+
     def launch(self, req: base.LaunchRequest, terminal: base.TerminalPort) -> base.Launch:
         # open_cli_window still builds the claude argv and picks the terminal itself; moving that here is later work
         raise base.AgentUnsupported(self.name, "launch through the adapter interface (use open_cli_window)")
