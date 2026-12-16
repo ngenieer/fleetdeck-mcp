@@ -308,5 +308,16 @@ def test_config_report_keeps_its_keys(monkeypatch):
     assert r["remote_control_default"]["value"] is False and r["window_mcp"]["value"] == "strict"
 
 
+def test_tools_call_no_claude_function_directly():
+    """Every tool reaches the Claude code through the adapter (registry.get / for_session); tools.py doesn't import
+    the Claude module at all."""
+    import ast
+    tree = ast.parse(Path(tools.__file__).read_text())
+    imported = {a.asname or a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) for a in n.names}
+    used = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name)
+            and n.value.id == "claude"}
+    assert "claude" not in imported and not used, sorted(used)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-q"]))

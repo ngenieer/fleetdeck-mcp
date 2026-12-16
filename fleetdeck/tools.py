@@ -16,7 +16,7 @@ from pydantic import Field, create_model
 
 from . import approval_channels, approvals, grants, policy, state, terminals
 from . import notify as notifications
-from .agents import base, claude, delivery, registry
+from .agents import base, delivery, registry
 
 
 class _LoggedFastMCP(FastMCP):
@@ -1469,7 +1469,8 @@ def open_cli_window(
     if placement not in ("tab", "window"):
         raise ValueError('placement must be "tab" or "window"')
     port = terminals.port(policy._native_env(), placement)
-    ln = registry.get().launch(base.LaunchRequest(
+    agent = registry.get()
+    ln = agent.launch(base.LaunchRequest(
         prompt=prompt, cwd=str(wd), name=nm, permission=permission_mode, model=model, placement=placement,
         remote_control=remote_control, sender=sender, client=_client_report(ctx).get("name"),
         extra={"settings": profile, "settings_profile": settings_profile, "mcp_servers": mcp_servers}), port)
@@ -1494,7 +1495,7 @@ def open_cli_window(
     deadline = time.time() + max(0, min(wait_seconds, 50))
     opt = None
     while time.time() < deadline:
-        if sid in claude._open_sessions_registry():
+        if agent.window(sid) is not None:
             opt = next((o for o in _window_options() if o["sid"] == sid), None)
             break
         time.sleep(1)
@@ -1519,16 +1520,16 @@ def open_cli_window(
     if opt:
         out.update({"opened": True, "target_label": opt["label"], "host": opt.get("host")})
         if rc:
-            out["remote_control_registered"] = claude._rc_registered(sid)
+            out["remote_control_registered"] = agent.remote_control_registered(sid)
         if wait_reply_seconds > 0:
-            out.update(claude._wait_reply(sid, None, 0.0, min(wait_reply_seconds, 50), typed=prompt))
+            out.update(agent.await_reply(sid, base.ReplyAnchor(typed=prompt), timeout=min(wait_reply_seconds, 50)).extra)
             if out.get("reply_status") == "message_not_found":
                 out["reply_status"] = "still_working"
                 out["reply_note"] = "The first instruction doesn't appear in the transcript yet. Fetch it shortly with get_reply(session_id)."
     else:
         out.update({"opened": "unknown",
                     "note": "The window registration isn't visible yet. Check with the user that the window appeared, and shortly look for this session_id with list_cli_sessions(open_only=true)."})
-        sp = claude._startup_prompt_view(sid, state._opened_load().get(sid)) if wait_seconds > 0 else None
+        sp = agent.startup_prompt(sid, state._opened_load().get(sid)) if wait_seconds > 0 else None
         if sp:
             out["state"] = sp.pop("state")
             out["startup_prompt"] = sp

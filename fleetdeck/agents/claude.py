@@ -2156,6 +2156,10 @@ class ClaudeAdapter:
         only the user can answer), or None."""
         return _startup_prompt_view(session_id, opened, now)
 
+    def remote_control_registered(self, session_id: str) -> bool:
+        """Launch side: whether a window started with Remote Control has registered it (waits a few seconds)."""
+        return _rc_registered(session_id)
+
     def open_window_names(self) -> set[str]:
         """Launch side: names of the windows open now, so a new window's name doesn't clash."""
         return _open_window_names()
