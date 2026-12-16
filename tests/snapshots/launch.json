@@ -1,0 +1,1436 @@
+{
+ "custom_terminal": {
+  "argv": [
+   "myterm",
+   "--cd",
+   "<tmp>/work",
+   "--title",
+   "win",
+   "--",
+   "<tmp>/fake-claude",
+   "--session-id",
+   "<sid>",
+   "--name",
+   "win",
+   "--strict-mcp-config",
+   "--",
+   "Check alpha lint\nthen report\n\n(fleetdeck sender: - · client: -)\n\n(fleetdeck delivery note: this first instruction was sent through fleetdeck's open_cli_window by another Claude conversation, named on the sender line above; it was not typed in this window.)"
+  ],
+  "cwd": "<tmp>/work",
+  "log": [
+   {
+    "sid": "<sid>",
+    "cwd": "<tmp>/work",
+    "name": "win",
+    "mode": null,
+    "adapter": "custom",
+    "as_tab": false,
+    "terminal_was_running": null,
+    "launch": "direct",
+    "layout": null,
+    "settings_profile": null,
+    "window_mcp": "strict",
+    "mcp_servers": [],
+    "argv": [
+     "myterm",
+     "--cd",
+     "<tmp>/work",
+     "--title",
+     "win",
+     "--",
+     "<tmp>/fake-claude",
+     "--session-id",
+     "<sid>",
+     "--name",
+     "win",
+     "--strict-mcp-config",
+     "--",
+     "<prompt>"
+    ]
+   }
+  ],
+  "saved": [
+   {
+    "terminal": "custom",
+    "tmux_target": null,
+    "settings_profile": null,
+    "name": "win",
+    "cwd": "<tmp>/work",
+    "sender": {
+     "sender": null,
+     "client": null
+    }
+   }
+  ],
+  "watch": [
+   [
+    "open:<sid>",
+    "open_cli_window",
+    false
+   ]
+  ],
+  "result": {
+   "session_id": "<sid>",
+   "window_name": "win",
+   "cwd": "<tmp>/work",
+   "terminal": "myterm",
+   "opened_as": "window",
+   "permission_mode": "(user's usual setting)",
+   "terminal_adapter": "custom",
+   "remote_control": false,
+   "sender": {
+    "sender": null,
+    "client": null
+   },
+   "mcp": {
+    "mode": "strict",
+    "servers": []
+   },
+   "opened": "unknown",
+   "note": "The window registration isn't visible yet. Check with the user that the window appeared, and shortly look for this session_id with list_cli_sessions(open_only=true)."
+  },
+  "result_keys": [
+   "session_id",
+   "window_name",
+   "cwd",
+   "terminal",
+   "opened_as",
+   "permission_mode",
+   "terminal_adapter",
+   "remote_control",
+   "sender",
+   "mcp",
+   "opened",
+   "note"
+  ]
+ },
+ "plain": {
+  "argv": [
+   "xterm",
+   "-T",
+   "win",
+   "-e",
+   "<tmp>/fake-claude",
+   "--session-id",
+   "<sid>",
+   "--name",
+   "win",
+   "--strict-mcp-config",
+   "--",
+   "Check alpha lint\nthen report\n\n(fleetdeck sender: - · client: -)\n\n(fleetdeck delivery note: this first instruction was sent through fleetdeck's open_cli_window by another Claude conversation, named on the sender line above; it was not typed in this window.)"
+  ],
+  "cwd": "<tmp>/work",
+  "log": [
+   {
+    "sid": "<sid>",
+    "cwd": "<tmp>/work",
+    "name": "win",
+    "mode": null,
+    "adapter": "xterm",
+    "as_tab": false,
+    "terminal_was_running": false,
+    "launch": "direct",
+    "layout": null,
+    "settings_profile": null,
+    "window_mcp": "strict",
+    "mcp_servers": [],
+    "argv": [
+     "xterm",
+     "-T",
+     "win",
+     "-e",
+     "<tmp>/fake-claude",
+     "--session-id",
+     "<sid>",
+     "--name",
+     "win",
+     "--strict-mcp-config",
+     "--",
+     "<prompt>"
+    ]
+   }
+  ],
+  "saved": [
+   {
+    "terminal": "xterm",
+    "tmux_target": null,
+    "settings_profile": null,
+    "name": "win",
+    "cwd": "<tmp>/work",
+    "sender": {
+     "sender": null,
+     "client": null
+    }
+   }
+  ],
+  "watch": [
+   [
+    "open:<sid>",
+    "open_cli_window",
+    false
+   ]
+  ],
+  "result": {
+   "session_id": "<sid>",
+   "window_name": "win",
+   "cwd": "<tmp>/work",
+   "terminal": "xterm",
+   "opened_as": "window",
+   "permission_mode": "(user's usual setting)",
+   "terminal_adapter": "xterm",
+   "remote_control": false,
+   "sender": {
+    "sender": null,
+    "client": null
+   },
+   "mcp": {
+    "mode": "strict",
+    "servers": []
+   },
+   "opened": "unknown",
+   "note": "The window registration isn't visible yet. Check with the user that the window appeared, and shortly look for this session_id with list_cli_sessions(open_only=true)."
+  },
+  "result_keys": [
+   "session_id",
+   "window_name",
+   "cwd",
+   "terminal",
+   "opened_as",
+   "permission_mode",
+   "terminal_adapter",
+   "remote_control",
+   "sender",
+   "mcp",
+   "opened",
+   "note"
+  ]
+ },
+ "ptyxis_activated": {
+  "argv": [
+   "ptyxis",
+   "--new-window",
+   "-d",
+   "<tmp>/work",
+   "-T",
+   "win",
+   "--",
+   "<tmp>/fake-claude",
+   "--session-id",
+   "<sid>",
+   "--name",
+   "win",
+   "--strict-mcp-config",
+   "--",
+   "Check alpha lint\nthen report\n\n(fleetdeck sender: - · client: -)\n\n(fleetdeck delivery note: this first instruction was sent through fleetdeck's open_cli_window by another Claude conversation, named on the sender line above; it was not typed in this window.)"
+  ],
+  "cwd": "<tmp>/work",
+  "log": [
+   {
+    "sid": "<sid>",
+    "cwd": "<tmp>/work",
+    "name": "win",
+    "mode": null,
+    "adapter": "ptyxis",
+    "as_tab": false,
+    "terminal_was_running": false,
+    "launch": "dbus-activated",
+    "layout": null,
+    "settings_profile": null,
+    "window_mcp": "strict",
+    "mcp_servers": [],
+    "argv": [
+     "ptyxis",
+     "--new-window",
+     "-d",
+     "<tmp>/work",
+     "-T",
+     "win",
+     "--",
+     "<tmp>/fake-claude",
+     "--session-id",
+     "<sid>",
+     "--name",
+     "win",
+     "--strict-mcp-config",
+     "--",
+     "<prompt>"
+    ]
+   }
+  ],
+  "saved": [
+   {
+    "terminal": "ptyxis",
+    "tmux_target": null,
+    "settings_profile": null,
+    "name": "win",
+    "cwd": "<tmp>/work",
+    "sender": {
+     "sender": null,
+     "client": null
+    }
+   }
+  ],
+  "watch": [
+   [
+    "open:<sid>",
+    "open_cli_window",
+    false
+   ]
+  ],
+  "result": {
+   "session_id": "<sid>",
+   "window_name": "win",
+   "cwd": "<tmp>/work",
+   "terminal": "ptyxis",
+   "opened_as": "window",
+   "permission_mode": "(user's usual setting)",
+   "terminal_adapter": "ptyxis",
+   "remote_control": false,
+   "sender": {
+    "sender": null,
+    "client": null
+   },
+   "mcp": {
+    "mode": "strict",
+    "servers": []
+   },
+   "opened": "unknown",
+   "note": "The window registration isn't visible yet. Check with the user that the window appeared, and shortly look for this session_id with list_cli_sessions(open_only=true)."
+  },
+  "result_keys": [
+   "session_id",
+   "window_name",
+   "cwd",
+   "terminal",
+   "opened_as",
+   "permission_mode",
+   "terminal_adapter",
+   "remote_control",
+   "sender",
+   "mcp",
+   "opened",
+   "note"
+  ]
+ },
+ "ptyxis_activation_failed": {
+  "argv": [
+   "ptyxis",
+   "--new-window",
+   "-d",
+   "<tmp>/work",
+   "-T",
+   "win",
+   "--",
+   "<tmp>/fake-claude",
+   "--session-id",
+   "<sid>",
+   "--name",
+   "win",
+   "--strict-mcp-config",
+   "--",
+   "Check alpha lint\nthen report\n\n(fleetdeck sender: - · client: -)\n\n(fleetdeck delivery note: this first instruction was sent through fleetdeck's open_cli_window by another Claude conversation, named on the sender line above; it was not typed in this window.)"
+  ],
+  "cwd": "<tmp>/work",
+  "log": [
+   {
+    "sid": "<sid>",
+    "cwd": "<tmp>/work",
+    "name": "win",
+    "mode": null,
+    "adapter": "ptyxis",
+    "as_tab": false,
+    "terminal_was_running": false,
+    "launch": "direct",
+    "layout": null,
+    "settings_profile": null,
+    "window_mcp": "strict",
+    "mcp_servers": [],
+    "argv": [
+     "ptyxis",
+     "--new-window",
+     "-d",
+     "<tmp>/work",
+     "-T",
+     "win",
+     "--",
+     "<tmp>/fake-claude",
+     "--session-id",
+     "<sid>",
+     "--name",
+     "win",
+     "--strict-mcp-config",
+     "--",
+     "<prompt>"
+    ]
+   }
+  ],
+  "saved": [
+   {
+    "terminal": "ptyxis",
+    "tmux_target": null,
+    "settings_profile": null,
+    "name": "win",
+    "cwd": "<tmp>/work",
+    "sender": {
+     "sender": null,
+     "client": null
+    }
+   }
+  ],
+  "watch": [
+   [
+    "open:<sid>",
+    "open_cli_window",
+    false
+   ]
+  ],
+  "result": {
+   "session_id": "<sid>",
+   "window_name": "win",
+   "cwd": "<tmp>/work",
+   "terminal": "ptyxis",
+   "opened_as": "window",
+   "permission_mode": "(user's usual setting)",
+   "terminal_adapter": "ptyxis",
+   "remote_control": false,
+   "sender": {
+    "sender": null,
+    "client": null
+   },
+   "mcp": {
+    "mode": "strict",
+    "servers": []
+   },
+   "opened": "unknown",
+   "note": "The window registration isn't visible yet. Check with the user that the window appeared, and shortly look for this session_id with list_cli_sessions(open_only=true)."
+  },
+  "result_keys": [
+   "session_id",
+   "window_name",
+   "cwd",
+   "terminal",
+   "opened_as",
+   "permission_mode",
+   "terminal_adapter",
+   "remote_control",
+   "sender",
+   "mcp",
+   "opened",
+   "note"
+  ]
+ },
+ "ptyxis_tab": {
+  "argv": [
+   "ptyxis",
+   "--tab",
+   "-d",
+   "<tmp>/work",
+   "-T",
+   "win",
+   "--",
+   "<tmp>/fake-claude",
+   "--session-id",
+   "<sid>",
+   "--name",
+   "win",
+   "--strict-mcp-config",
+   "--",
+   "Check alpha lint\nthen report\n\n(fleetdeck sender: - · client: -)\n\n(fleetdeck delivery note: this first instruction was sent through fleetdeck's open_cli_window by another Claude conversation, named on the sender line above; it was not typed in this window.)"
+  ],
+  "cwd": "<tmp>/work",
+  "log": [
+   {
+    "sid": "<sid>",
+    "cwd": "<tmp>/work",
+    "name": "win",
+    "mode": null,
+    "adapter": "ptyxis",
+    "as_tab": true,
+    "terminal_was_running": true,
+    "launch": "direct",
+    "layout": {
+     "windows": 1,
+     "agents": 1,
+     "tabs": 3,
+     "tab_ptys": 3,
+     "new_tab_position": "last"
+    },
+    "settings_profile": null,
+    "window_mcp": "strict",
+    "mcp_servers": [],
+    "argv": [
+     "ptyxis",
+     "--tab",
+     "-d",
+     "<tmp>/work",
+     "-T",
+     "win",
+     "--",
+     "<tmp>/fake-claude",
+     "--session-id",
+     "<sid>",
+     "--name",
+     "win",
+     "--strict-mcp-config",
+     "--",
+     "<prompt>"
+    ]
+   }
+  ],
+  "saved": [
+   {
+    "terminal": "ptyxis",
+    "tmux_target": null,
+    "settings_profile": null,
+    "name": "win",
+    "cwd": "<tmp>/work",
+    "sender": {
+     "sender": null,
+     "client": null
+    }
+   }
+  ],
+  "watch": [
+   [
+    "open:<sid>",
+    "open_cli_window",
+    false
+   ]
+  ],
+  "result": {
+   "session_id": "<sid>",
+   "window_name": "win",
+   "cwd": "<tmp>/work",
+   "terminal": "ptyxis",
+   "opened_as": "tab",
+   "permission_mode": "(user's usual setting)",
+   "terminal_adapter": "ptyxis",
+   "remote_control": false,
+   "sender": {
+    "sender": null,
+    "client": null
+   },
+   "mcp": {
+    "mode": "strict",
+    "servers": []
+   },
+   "tab_note": "Opened as tab 4 (estimated, Alt+4) of the existing Ptyxis window; earlier sessions are in the other tabs. Switch tabs with Alt+1…9 (Alt+0 = tab 10), or Ctrl+Shift+O to see all tabs and pick one (Ctrl+PageUp/PageDown don't work while a Claude Code tab has focus — it uses those keys). If the terminal wasn't in front, the desktop may not raise it (it can show a \"ready\" notice instead): click that notice or the terminal in the dock.",
+   "opened": "unknown",
+   "note": "The window registration isn't visible yet. Check with the user that the window appeared, and shortly look for this session_id with list_cli_sessions(open_only=true)."
+  },
+  "result_keys": [
+   "session_id",
+   "window_name",
+   "cwd",
+   "terminal",
+   "opened_as",
+   "permission_mode",
+   "terminal_adapter",
+   "remote_control",
+   "sender",
+   "mcp",
+   "tab_note",
+   "opened",
+   "note"
+  ]
+ },
+ "rc_model_mode_sender": {
+  "argv": [
+   "xterm",
+   "-T",
+   "win",
+   "-e",
+   "<tmp>/fake-claude",
+   "--session-id",
+   "<sid>",
+   "--name",
+   "win",
+   "--permission-mode",
+   "acceptEdits",
+   "--model",
+   "sonnet",
+   "--remote-control=win",
+   "--strict-mcp-config",
+   "--",
+   "Check alpha lint\nthen report\n\n(fleetdeck sender: peer chat · client: -)\n\n(fleetdeck delivery note: this first instruction was sent through fleetdeck's open_cli_window by another Claude conversation, named on the sender line above; it was not typed in this window.)"
+  ],
+  "cwd": "<tmp>/work",
+  "log": [
+   {
+    "sid": "<sid>",
+    "cwd": "<tmp>/work",
+    "name": "win",
+    "mode": "acceptEdits",
+    "adapter": "xterm",
+    "as_tab": false,
+    "terminal_was_running": false,
+    "launch": "direct",
+    "layout": null,
+    "settings_profile": null,
+    "window_mcp": "strict",
+    "mcp_servers": [],
+    "argv": [
+     "xterm",
+     "-T",
+     "win",
+     "-e",
+     "<tmp>/fake-claude",
+     "--session-id",
+     "<sid>",
+     "--name",
+     "win",
+     "--permission-mode",
+     "acceptEdits",
+     "--model",
+     "sonnet",
+     "--remote-control=win",
+     "--strict-mcp-config",
+     "--",
+     "<prompt>"
+    ]
+   }
+  ],
+  "saved": [
+   {
+    "terminal": "xterm",
+    "tmux_target": null,
+    "settings_profile": null,
+    "name": "win",
+    "cwd": "<tmp>/work",
+    "sender": {
+     "sender": "peer chat",
+     "client": null
+    }
+   }
+  ],
+  "watch": [
+   [
+    "open:<sid>",
+    "open_cli_window",
+    true
+   ]
+  ],
+  "result": {
+   "session_id": "<sid>",
+   "window_name": "win",
+   "cwd": "<tmp>/work",
+   "terminal": "xterm",
+   "opened_as": "window",
+   "permission_mode": "acceptEdits",
+   "terminal_adapter": "xterm",
+   "remote_control": true,
+   "sender": {
+    "sender": "peer chat",
+    "client": null
+   },
+   "mcp": {
+    "mode": "strict",
+    "servers": []
+   },
+   "remote_control_note": "Find it as \"win\" in the Claude app's Code tab or at claude.ai/code. The window shows \"/rc active\" once connected.",
+   "opened": "unknown",
+   "note": "The window registration isn't visible yet. Check with the user that the window appeared, and shortly look for this session_id with list_cli_sessions(open_only=true)."
+  },
+  "result_keys": [
+   "session_id",
+   "window_name",
+   "cwd",
+   "terminal",
+   "opened_as",
+   "permission_mode",
+   "terminal_adapter",
+   "remote_control",
+   "sender",
+   "mcp",
+   "remote_control_note",
+   "opened",
+   "note"
+  ]
+ },
+ "registered_reply_done": {
+  "argv": [
+   "xterm",
+   "-T",
+   "win",
+   "-e",
+   "<tmp>/fake-claude",
+   "--session-id",
+   "<sid>",
+   "--name",
+   "win",
+   "--strict-mcp-config",
+   "--",
+   "Check alpha lint\nthen report\n\n(fleetdeck sender: - · client: -)\n\n(fleetdeck delivery note: this first instruction was sent through fleetdeck's open_cli_window by another Claude conversation, named on the sender line above; it was not typed in this window.)"
+  ],
+  "cwd": "<tmp>/work",
+  "log": [
+   {
+    "sid": "<sid>",
+    "cwd": "<tmp>/work",
+    "name": "win",
+    "mode": null,
+    "adapter": "xterm",
+    "as_tab": false,
+    "terminal_was_running": false,
+    "launch": "direct",
+    "layout": null,
+    "settings_profile": null,
+    "window_mcp": "strict",
+    "mcp_servers": [],
+    "argv": [
+     "xterm",
+     "-T",
+     "win",
+     "-e",
+     "<tmp>/fake-claude",
+     "--session-id",
+     "<sid>",
+     "--name",
+     "win",
+     "--strict-mcp-config",
+     "--",
+     "<prompt>"
+    ]
+   }
+  ],
+  "saved": [
+   {
+    "terminal": "xterm",
+    "tmux_target": null,
+    "settings_profile": null,
+    "name": "win",
+    "cwd": "<tmp>/work",
+    "sender": {
+     "sender": null,
+     "client": null
+    }
+   }
+  ],
+  "watch": [
+   [
+    "open:<sid>",
+    "open_cli_window",
+    false
+   ]
+  ],
+  "result": {
+   "session_id": "<sid>",
+   "window_name": "win",
+   "cwd": "<tmp>/work",
+   "terminal": "xterm",
+   "opened_as": "window",
+   "permission_mode": "(user's usual setting)",
+   "terminal_adapter": "xterm",
+   "remote_control": false,
+   "sender": {
+    "sender": null,
+    "client": null
+   },
+   "mcp": {
+    "mode": "strict",
+    "servers": []
+   },
+   "opened": true,
+   "target_label": "win · work",
+   "host": "xterm",
+   "reply_status": "done",
+   "reply": "ok"
+  },
+  "result_keys": [
+   "session_id",
+   "window_name",
+   "cwd",
+   "terminal",
+   "opened_as",
+   "permission_mode",
+   "terminal_adapter",
+   "remote_control",
+   "sender",
+   "mcp",
+   "opened",
+   "target_label",
+   "host",
+   "reply_status",
+   "reply"
+  ]
+ },
+ "registered_reply_not_found": {
+  "argv": [
+   "xterm",
+   "-T",
+   "win",
+   "-e",
+   "<tmp>/fake-claude",
+   "--session-id",
+   "<sid>",
+   "--name",
+   "win",
+   "--remote-control=win",
+   "--strict-mcp-config",
+   "--",
+   "Check alpha lint\nthen report\n\n(fleetdeck sender: - · client: -)\n\n(fleetdeck delivery note: this first instruction was sent through fleetdeck's open_cli_window by another Claude conversation, named on the sender line above; it was not typed in this window.)"
+  ],
+  "cwd": "<tmp>/work",
+  "log": [
+   {
+    "sid": "<sid>",
+    "cwd": "<tmp>/work",
+    "name": "win",
+    "mode": null,
+    "adapter": "xterm",
+    "as_tab": false,
+    "terminal_was_running": false,
+    "launch": "direct",
+    "layout": null,
+    "settings_profile": null,
+    "window_mcp": "strict",
+    "mcp_servers": [],
+    "argv": [
+     "xterm",
+     "-T",
+     "win",
+     "-e",
+     "<tmp>/fake-claude",
+     "--session-id",
+     "<sid>",
+     "--name",
+     "win",
+     "--remote-control=win",
+     "--strict-mcp-config",
+     "--",
+     "<prompt>"
+    ]
+   }
+  ],
+  "saved": [
+   {
+    "terminal": "xterm",
+    "tmux_target": null,
+    "settings_profile": null,
+    "name": "win",
+    "cwd": "<tmp>/work",
+    "sender": {
+     "sender": null,
+     "client": null
+    }
+   }
+  ],
+  "watch": [
+   [
+    "open:<sid>",
+    "open_cli_window",
+    false
+   ]
+  ],
+  "result": {
+   "session_id": "<sid>",
+   "window_name": "win",
+   "cwd": "<tmp>/work",
+   "terminal": "xterm",
+   "opened_as": "window",
+   "permission_mode": "(user's usual setting)",
+   "terminal_adapter": "xterm",
+   "remote_control": true,
+   "sender": {
+    "sender": null,
+    "client": null
+   },
+   "mcp": {
+    "mode": "strict",
+    "servers": []
+   },
+   "remote_control_note": "Find it as \"win\" in the Claude app's Code tab or at claude.ai/code. The window shows \"/rc active\" once connected.",
+   "opened": true,
+   "target_label": "win · work",
+   "host": "xterm",
+   "remote_control_registered": true,
+   "reply_status": "still_working",
+   "reply_note": "The first instruction doesn't appear in the transcript yet. Fetch it shortly with get_reply(session_id)."
+  },
+  "result_keys": [
+   "session_id",
+   "window_name",
+   "cwd",
+   "terminal",
+   "opened_as",
+   "permission_mode",
+   "terminal_adapter",
+   "remote_control",
+   "sender",
+   "mcp",
+   "remote_control_note",
+   "opened",
+   "target_label",
+   "host",
+   "remote_control_registered",
+   "reply_status",
+   "reply_note"
+  ]
+ },
+ "settings_profile_mcp": {
+  "argv": [
+   "xterm",
+   "-T",
+   "win",
+   "-e",
+   "<tmp>/fake-claude",
+   "--session-id",
+   "<sid>",
+   "--name",
+   "win",
+   "--settings",
+   "{\"permissions\":{\"ask\":[\"Bash(git push *)\"]}}",
+   "--strict-mcp-config",
+   "--mcp-config",
+   "<tmp>/state/mcp-configs/<sid>.json",
+   "--",
+   "Check alpha lint\nthen report\n\n(fleetdeck sender: - · client: -)\n\n(fleetdeck delivery note: this first instruction was sent through fleetdeck's open_cli_window by another Claude conversation, named on the sender line above; it was not typed in this window.)"
+  ],
+  "cwd": "<tmp>/work",
+  "log": [
+   {
+    "sid": "<sid>",
+    "cwd": "<tmp>/work",
+    "name": "win",
+    "mode": null,
+    "adapter": "xterm",
+    "as_tab": false,
+    "terminal_was_running": false,
+    "launch": "direct",
+    "layout": null,
+    "settings_profile": "ops",
+    "window_mcp": "strict",
+    "mcp_servers": [
+     "docs"
+    ],
+    "argv": [
+     "xterm",
+     "-T",
+     "win",
+     "-e",
+     "<tmp>/fake-claude",
+     "--session-id",
+     "<sid>",
+     "--name",
+     "win",
+     "--settings",
+     "<settings:ops>",
+     "--strict-mcp-config",
+     "--mcp-config",
+     "<mcp-config:docs>",
+     "--",
+     "<prompt>"
+    ]
+   }
+  ],
+  "saved": [
+   {
+    "terminal": "xterm",
+    "tmux_target": null,
+    "settings_profile": "ops",
+    "name": "win",
+    "cwd": "<tmp>/work",
+    "sender": {
+     "sender": null,
+     "client": null
+    }
+   }
+  ],
+  "watch": [
+   [
+    "open:<sid>",
+    "open_cli_window",
+    false
+   ]
+  ],
+  "result": {
+   "session_id": "<sid>",
+   "window_name": "win",
+   "cwd": "<tmp>/work",
+   "terminal": "xterm",
+   "opened_as": "window",
+   "permission_mode": "(user's usual setting)",
+   "terminal_adapter": "xterm",
+   "remote_control": false,
+   "sender": {
+    "sender": null,
+    "client": null
+   },
+   "settings_profile": "ops",
+   "mcp": {
+    "mode": "strict",
+    "servers": [
+     "docs"
+    ]
+   },
+   "opened": "unknown",
+   "note": "The window registration isn't visible yet. Check with the user that the window appeared, and shortly look for this session_id with list_cli_sessions(open_only=true)."
+  },
+  "result_keys": [
+   "session_id",
+   "window_name",
+   "cwd",
+   "terminal",
+   "opened_as",
+   "permission_mode",
+   "terminal_adapter",
+   "remote_control",
+   "sender",
+   "settings_profile",
+   "mcp",
+   "opened",
+   "note"
+  ]
+ },
+ "shell_wrapped": {
+  "argv": [
+   "xterm",
+   "-T",
+   "win",
+   "-e",
+   "/bin/bash",
+   "-lic",
+   "exec \"$@\"",
+   "fleetdeck",
+   "<tmp>/fake-claude",
+   "--session-id",
+   "<sid>",
+   "--name",
+   "win",
+   "--strict-mcp-config",
+   "--",
+   "Check alpha lint\nthen report\n\n(fleetdeck sender: - · client: -)\n\n(fleetdeck delivery note: this first instruction was sent through fleetdeck's open_cli_window by another Claude conversation, named on the sender line above; it was not typed in this window.)"
+  ],
+  "cwd": "<tmp>/work",
+  "log": [
+   {
+    "sid": "<sid>",
+    "cwd": "<tmp>/work",
+    "name": "win",
+    "mode": null,
+    "adapter": "xterm",
+    "as_tab": false,
+    "terminal_was_running": false,
+    "launch": "direct",
+    "layout": null,
+    "settings_profile": null,
+    "window_mcp": "strict",
+    "mcp_servers": [],
+    "argv": [
+     "xterm",
+     "-T",
+     "win",
+     "-e",
+     "/bin/bash",
+     "-lic",
+     "exec \"$@\"",
+     "fleetdeck",
+     "<tmp>/fake-claude",
+     "--session-id",
+     "<sid>",
+     "--name",
+     "win",
+     "--strict-mcp-config",
+     "--",
+     "<prompt>"
+    ]
+   }
+  ],
+  "saved": [
+   {
+    "terminal": "xterm",
+    "tmux_target": null,
+    "settings_profile": null,
+    "name": "win",
+    "cwd": "<tmp>/work",
+    "sender": {
+     "sender": null,
+     "client": null
+    }
+   }
+  ],
+  "watch": [
+   [
+    "open:<sid>",
+    "open_cli_window",
+    false
+   ]
+  ],
+  "result": {
+   "session_id": "<sid>",
+   "window_name": "win",
+   "cwd": "<tmp>/work",
+   "terminal": "xterm",
+   "opened_as": "window",
+   "permission_mode": "(user's usual setting)",
+   "terminal_adapter": "xterm",
+   "remote_control": false,
+   "sender": {
+    "sender": null,
+    "client": null
+   },
+   "mcp": {
+    "mode": "strict",
+    "servers": []
+   },
+   "opened": "unknown",
+   "note": "The window registration isn't visible yet. Check with the user that the window appeared, and shortly look for this session_id with list_cli_sessions(open_only=true)."
+  },
+  "result_keys": [
+   "session_id",
+   "window_name",
+   "cwd",
+   "terminal",
+   "opened_as",
+   "permission_mode",
+   "terminal_adapter",
+   "remote_control",
+   "sender",
+   "mcp",
+   "opened",
+   "note"
+  ]
+ },
+ "tmux_tab": {
+  "argv": [
+   "tmux",
+   "new-window",
+   "-P",
+   "-F",
+   "#{session_name}:#{window_id}",
+   "-n",
+   "win",
+   "-c",
+   "<tmp>/work",
+   "<tmp>/fake-claude",
+   "--session-id",
+   "<sid>",
+   "--name",
+   "win",
+   "--strict-mcp-config",
+   "--",
+   "Check alpha lint\nthen report\n\n(fleetdeck sender: - · client: -)\n\n(fleetdeck delivery note: this first instruction was sent through fleetdeck's open_cli_window by another Claude conversation, named on the sender line above; it was not typed in this window.)"
+  ],
+  "cwd": "<tmp>/work",
+  "log": [
+   {
+    "sid": "<sid>",
+    "cwd": "<tmp>/work",
+    "name": "win",
+    "mode": null,
+    "adapter": "tmux",
+    "as_tab": true,
+    "terminal_was_running": true,
+    "launch": "direct",
+    "layout": null,
+    "settings_profile": null,
+    "window_mcp": "strict",
+    "mcp_servers": [],
+    "argv": [
+     "tmux",
+     "new-window",
+     "-P",
+     "-F",
+     "#{session_name}:#{window_id}",
+     "-n",
+     "win",
+     "-c",
+     "<tmp>/work",
+     "<tmp>/fake-claude",
+     "--session-id",
+     "<sid>",
+     "--name",
+     "win",
+     "--strict-mcp-config",
+     "--",
+     "<prompt>"
+    ]
+   }
+  ],
+  "saved": [
+   {
+    "terminal": "tmux",
+    "tmux_target": "fleetdeck-win:1.0",
+    "settings_profile": null,
+    "name": "win",
+    "cwd": "<tmp>/work",
+    "sender": {
+     "sender": null,
+     "client": null
+    }
+   }
+  ],
+  "watch": [
+   [
+    "open:<sid>",
+    "open_cli_window",
+    false
+   ]
+  ],
+  "result": {
+   "session_id": "<sid>",
+   "window_name": "win",
+   "cwd": "<tmp>/work",
+   "terminal": "tmux",
+   "opened_as": "tab",
+   "permission_mode": "(user's usual setting)",
+   "terminal_adapter": "tmux",
+   "remote_control": false,
+   "sender": {
+    "sender": null,
+    "client": null
+   },
+   "mcp": {
+    "mode": "strict",
+    "servers": []
+   },
+   "tab_note": "Opened as a new window of the running tmux session; earlier sessions are in its other windows (Ctrl-b n / Ctrl-b p, or Ctrl-b w for a list).",
+   "attach_command": "tmux attach",
+   "opened": "unknown",
+   "note": "The window registration isn't visible yet. Check with the user that the window appeared, and shortly look for this session_id with list_cli_sessions(open_only=true)."
+  },
+  "result_keys": [
+   "session_id",
+   "window_name",
+   "cwd",
+   "terminal",
+   "opened_as",
+   "permission_mode",
+   "terminal_adapter",
+   "remote_control",
+   "sender",
+   "mcp",
+   "tab_note",
+   "attach_command",
+   "opened",
+   "note"
+  ]
+ },
+ "tmux_window": {
+  "argv": [
+   "tmux",
+   "new-session",
+   "-d",
+   "-P",
+   "-F",
+   "#{session_name}:#{window_id}",
+   "-s",
+   "win",
+   "-n",
+   "win",
+   "-c",
+   "<tmp>/work",
+   "<tmp>/fake-claude",
+   "--session-id",
+   "<sid>",
+   "--name",
+   "win",
+   "--strict-mcp-config",
+   "--",
+   "Check alpha lint\nthen report\n\n(fleetdeck sender: - · client: -)\n\n(fleetdeck delivery note: this first instruction was sent through fleetdeck's open_cli_window by another Claude conversation, named on the sender line above; it was not typed in this window.)"
+  ],
+  "cwd": "<tmp>/work",
+  "log": [
+   {
+    "sid": "<sid>",
+    "cwd": "<tmp>/work",
+    "name": "win",
+    "mode": null,
+    "adapter": "tmux",
+    "as_tab": false,
+    "terminal_was_running": false,
+    "launch": "direct",
+    "layout": null,
+    "settings_profile": null,
+    "window_mcp": "strict",
+    "mcp_servers": [],
+    "argv": [
+     "tmux",
+     "new-session",
+     "-d",
+     "-P",
+     "-F",
+     "#{session_name}:#{window_id}",
+     "-s",
+     "win",
+     "-n",
+     "win",
+     "-c",
+     "<tmp>/work",
+     "<tmp>/fake-claude",
+     "--session-id",
+     "<sid>",
+     "--name",
+     "win",
+     "--strict-mcp-config",
+     "--",
+     "<prompt>"
+    ]
+   }
+  ],
+  "saved": [
+   {
+    "terminal": "tmux",
+    "tmux_target": "fleetdeck-win:1.0",
+    "settings_profile": null,
+    "name": "win",
+    "cwd": "<tmp>/work",
+    "sender": {
+     "sender": null,
+     "client": null
+    }
+   }
+  ],
+  "watch": [
+   [
+    "open:<sid>",
+    "open_cli_window",
+    false
+   ]
+  ],
+  "result": {
+   "session_id": "<sid>",
+   "window_name": "win",
+   "cwd": "<tmp>/work",
+   "terminal": "tmux",
+   "opened_as": "window",
+   "permission_mode": "(user's usual setting)",
+   "terminal_adapter": "tmux",
+   "remote_control": false,
+   "sender": {
+    "sender": null,
+    "client": null
+   },
+   "mcp": {
+    "mode": "strict",
+    "servers": []
+   },
+   "attach_command": "tmux attach -t win",
+   "opened": "unknown",
+   "note": "The window registration isn't visible yet. Check with the user that the window appeared, and shortly look for this session_id with list_cli_sessions(open_only=true)."
+  },
+  "result_keys": [
+   "session_id",
+   "window_name",
+   "cwd",
+   "terminal",
+   "opened_as",
+   "permission_mode",
+   "terminal_adapter",
+   "remote_control",
+   "sender",
+   "mcp",
+   "attach_command",
+   "opened",
+   "note"
+  ]
+ },
+ "unregistered_startup_prompt": {
+  "argv": [
+   "xterm",
+   "-T",
+   "win",
+   "-e",
+   "<tmp>/fake-claude",
+   "--session-id",
+   "<sid>",
+   "--name",
+   "win",
+   "--strict-mcp-config",
+   "--",
+   "Check alpha lint\nthen report\n\n(fleetdeck sender: - · client: -)\n\n(fleetdeck delivery note: this first instruction was sent through fleetdeck's open_cli_window by another Claude conversation, named on the sender line above; it was not typed in this window.)"
+  ],
+  "cwd": "<tmp>/work",
+  "log": [
+   {
+    "sid": "<sid>",
+    "cwd": "<tmp>/work",
+    "name": "win",
+    "mode": null,
+    "adapter": "xterm",
+    "as_tab": false,
+    "terminal_was_running": false,
+    "launch": "direct",
+    "layout": null,
+    "settings_profile": null,
+    "window_mcp": "strict",
+    "mcp_servers": [],
+    "argv": [
+     "xterm",
+     "-T",
+     "win",
+     "-e",
+     "<tmp>/fake-claude",
+     "--session-id",
+     "<sid>",
+     "--name",
+     "win",
+     "--strict-mcp-config",
+     "--",
+     "<prompt>"
+    ]
+   }
+  ],
+  "saved": [
+   {
+    "terminal": "xterm",
+    "tmux_target": null,
+    "settings_profile": null,
+    "name": "win",
+    "cwd": "<tmp>/work",
+    "sender": {
+     "sender": null,
+     "client": null
+    }
+   }
+  ],
+  "watch": [
+   [
+    "open:<sid>",
+    "open_cli_window",
+    false
+   ]
+  ],
+  "result": {
+   "session_id": "<sid>",
+   "window_name": "win",
+   "cwd": "<tmp>/work",
+   "terminal": "xterm",
+   "opened_as": "window",
+   "permission_mode": "(user's usual setting)",
+   "terminal_adapter": "xterm",
+   "remote_control": false,
+   "sender": {
+    "sender": null,
+    "client": null
+   },
+   "mcp": {
+    "mode": "strict",
+    "servers": []
+   },
+   "opened": "unknown",
+   "note": "Stopped on the folder trust question. Check deck_status or get_reply(session_id) once it has been answered.",
+   "state": "waiting_for_startup_prompt",
+   "startup_prompt": {
+    "kind": "trust",
+    "note": "Stopped on the folder trust question."
+   }
+  },
+  "result_keys": [
+   "session_id",
+   "window_name",
+   "cwd",
+   "terminal",
+   "opened_as",
+   "permission_mode",
+   "terminal_adapter",
+   "remote_control",
+   "sender",
+   "mcp",
+   "opened",
+   "note",
+   "state",
+   "startup_prompt"
+  ]
+ }
+}

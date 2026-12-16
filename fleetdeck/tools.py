@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import json
 import os
 import re
-import subprocess
 import sys
 import time
 import uuid
@@ -18,7 +16,7 @@ from pydantic import Field, create_model
 
 from . import approval_channels, approvals, grants, policy, state, terminals
 from . import notify as notifications
-from .agents import base, claude, delivery, registry
+from .agents import base, delivery, registry
 
 
 class _LoggedFastMCP(FastMCP):
@@ -1316,7 +1314,7 @@ _MODEL_RE = re.compile(r"^[A-Za-z0-9._\[\]-]{1,64}$")
 
 
 def _unique_name(name: str) -> str:
-    taken = claude._open_window_names()
+    taken = registry.get().open_window_names()
     if name not in taken:
         return name
     n = 2
@@ -1341,7 +1339,7 @@ def suggest_window_setup(prompt: str) -> dict:
       Each item's label is the description to show people (folder · recent session name)."""
     home = str(Path.home())
     words = {w.lower() for w in re.findall(r"[A-Za-z0-9][A-Za-z0-9._-]{2,}", prompt or "")}
-    recent = claude._recent_cwds()
+    recent = registry.get().recent_cwds()
     repos = []
     try:
         base = Path(state._default_cwd())
@@ -1383,7 +1381,7 @@ def suggest_window_setup(prompt: str) -> dict:
         ],
         "folders": folders,
         "suggested_name": sname,
-        "open_window_names": sorted(n for n in claude._open_window_names() if n),
+        "open_window_names": sorted(n for n in registry.get().open_window_names() if n),
     }
 
 
@@ -1470,65 +1468,19 @@ def open_cli_window(
     nm = _unique_name(nm) if nm else _suggest_name(prompt)
     if placement not in ("tab", "window"):
         raise ValueError('placement must be "tab" or "window"')
-    env = policy._native_env()
-    adapter = terminals._pick_terminal(env)
-    if adapter not in ("tmux", "custom") and not (env.get("WAYLAND_DISPLAY") or env.get("DISPLAY")):
-        raise ValueError("Couldn't find display connection info, so no window can be opened "
-                         "(for headless/SSH use, set FLEETDECK_TERMINAL=tmux)")
-    sid = str(uuid.uuid4())
-    cl = [claude._claude_bin(), "--session-id", sid, "--name", nm]
-    if permission_mode:
-        cl += ["--permission-mode", permission_mode]
-    if model:
-        cl += ["--model", model]
-    rc = claude._remote_control_wanted(remote_control)
-    if rc:
-        cl.append(f"--remote-control={nm}")  # "=" form: the name is optional for this flag, so never leave it to parsing
-    settings_arg = None
-    if profile is not None:
-        settings_arg = json.dumps(profile, separators=(",", ":"))  # inline JSON, one argument, no file written
-        cl += ["--settings", settings_arg]
-    mcp_args, mcp_file = claude._window_mcp_args(sid, mcp_servers)  # default: --strict-mcp-config (no .mcp.json questions)
-    cl += mcp_args
-    who = {"sender": claude._clean_label(sender), "client": claude._clean_label(_client_report(ctx).get("name"))}
-    first = prompt + claude._first_prompt_envelope(who["sender"], who["client"])
-    cl += ["--", first]
-    cl = terminals._shell_wrap(cl)
-    session_env = terminals._session_env()
-    env = terminals._terminal_env(env, session_env)
-    was_running = None if adapter == "custom" else terminals._tab_host_running(adapter)
-    launch = "direct"
-    service = terminals._TERMINAL_DBUS_SERVICE.get(adapter)
-    if service and not was_running and terminals._activate_service(service, env):
-        launch = "dbus-activated"  # the desktop's way: the service process gets its own scope and the session env
-    layout = None
-    if adapter == "custom":
-        term, as_tab = terminals._custom_terminal_argv(os.environ["FLEETDECK_TERMINAL_CMD"], str(wd), nm, cl), False
-    else:
-        # decided from the state *before* any activation: a freshly activated service has no window to add a tab to
-        term, as_tab = terminals._terminal_argv(adapter, str(wd), nm, cl, placement, running=lambda p: bool(was_running))
-        if as_tab and adapter == "ptyxis":
-            layout = terminals._ptyxis_layout(env)  # counted before the new tab exists
-    run_argv = terminals._scope_argv(term, sid, session_env)
-    if run_argv is not term and launch == "direct":
-        launch = "scope"
-    tmux_target = None
-    if adapter == "tmux":  # returns at once; run it to see errors (e.g. a duplicate session name)
-        r = subprocess.run(run_argv, cwd=str(wd), env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
-        if r.returncode != 0:
-            raise ValueError(f"tmux couldn't open the window: {(r.stderr or r.stdout).strip()[:300]}")
-        tmux_target = (r.stdout or "").strip().splitlines()[-1] if (r.stdout or "").strip() else None
-    else:
-        proc = subprocess.Popen(run_argv, cwd=str(wd), env=env, stdin=subprocess.DEVNULL,
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-        terminals._reap_in_background(proc)  # e.g. `ptyxis --tab` exits at once; don't leave it a zombie
-    # no prompt in the log: the first instruction is replaced in the logged argv
+    port = terminals.port(policy._native_env(), placement)
+    agent = registry.get()
+    ln = agent.launch(base.LaunchRequest(
+        prompt=prompt, cwd=str(wd), name=nm, permission=permission_mode, model=model, placement=placement,
+        remote_control=remote_control, sender=sender, client=_client_report(ctx).get("name"),
+        extra={"settings": profile, "settings_profile": settings_profile, "mcp_servers": mcp_servers}), port)
+    sid, adapter, t = ln.session_id, ln.terminal_adapter, ln.extra["terminal"]
+    rc, who = ln.extra["remote_control"], ln.extra["sender"]
+    as_tab, layout, tmux_target = t["as_tab"], t["layout"], t["tmux_target"]
     state._log("open_window", sid=sid, at=time.strftime("%Y-%m-%dT%H:%M:%S%z"), cwd=str(wd), name=nm, mode=permission_mode,
-               adapter=adapter, as_tab=as_tab, terminal_was_running=was_running, launch=launch, layout=layout,
-               settings_profile=settings_profile, window_mcp=claude._window_mcp_mode(), mcp_servers=sorted(mcp_servers),
-               argv=["<prompt>" if a == first else f"<settings:{settings_profile}>" if a == settings_arg
-                     else f"<mcp-config:{','.join(sorted(mcp_servers))}>" if mcp_file and a == str(mcp_file) else a
-                     for a in run_argv])
+               adapter=adapter, as_tab=as_tab, terminal_was_running=t["was_running"], launch=t["launch"], layout=layout,
+               settings_profile=settings_profile, window_mcp=ln.extra["window_mcp"], mcp_servers=ln.extra["mcp_servers"],
+               argv=ln.argv)
     tab_note = terminals._tab_note(adapter, layout) if as_tab else None
     launched = time.time()
     watch = notifications._start_watch(f"open:{sid}", "open_cli_window",
@@ -1543,11 +1495,11 @@ def open_cli_window(
     deadline = time.time() + max(0, min(wait_seconds, 50))
     opt = None
     while time.time() < deadline:
-        if sid in claude._open_sessions_registry():
+        if agent.window(sid) is not None:
             opt = next((o for o in _window_options() if o["sid"] == sid), None)
             break
         time.sleep(1)
-    out = {"session_id": sid, "window_name": nm, "cwd": str(wd), "terminal": term[0],
+    out = {"session_id": sid, "window_name": nm, "cwd": str(wd), "terminal": t["terminal"],
            "opened_as": "tab" if as_tab else "window",
            "permission_mode": permission_mode or "(user's usual setting)",
            "terminal_adapter": adapter,
@@ -1555,7 +1507,7 @@ def open_cli_window(
            "sender": who}
     if settings_profile:
         out["settings_profile"] = settings_profile
-    out["mcp"] = {"mode": claude._window_mcp_mode(), "servers": sorted(mcp_servers)}
+    out["mcp"] = {"mode": ln.extra["window_mcp"], "servers": ln.extra["mcp_servers"]}
     if rc:
         out["remote_control_note"] = (f'Find it as "{nm}" in the Claude app\'s Code tab or at claude.ai/code. '
                                       "The window shows \"/rc active\" once connected.")
@@ -1568,16 +1520,16 @@ def open_cli_window(
     if opt:
         out.update({"opened": True, "target_label": opt["label"], "host": opt.get("host")})
         if rc:
-            out["remote_control_registered"] = claude._rc_registered(sid)
+            out["remote_control_registered"] = agent.remote_control_registered(sid)
         if wait_reply_seconds > 0:
-            out.update(claude._wait_reply(sid, None, 0.0, min(wait_reply_seconds, 50), typed=prompt))
+            out.update(agent.await_reply(sid, base.ReplyAnchor(typed=prompt), timeout=min(wait_reply_seconds, 50)).extra)
             if out.get("reply_status") == "message_not_found":
                 out["reply_status"] = "still_working"
                 out["reply_note"] = "The first instruction doesn't appear in the transcript yet. Fetch it shortly with get_reply(session_id)."
     else:
         out.update({"opened": "unknown",
                     "note": "The window registration isn't visible yet. Check with the user that the window appeared, and shortly look for this session_id with list_cli_sessions(open_only=true)."})
-        sp = claude._startup_prompt_view(sid, state._opened_load().get(sid)) if wait_seconds > 0 else None
+        sp = agent.startup_prompt(sid, state._opened_load().get(sid)) if wait_seconds > 0 else None
         if sp:
             out["state"] = sp.pop("state")
             out["startup_prompt"] = sp
@@ -1596,10 +1548,11 @@ def _config_report() -> dict:
     shell_choice = os.environ.get(state.ENV_PREFIX + "SHELL") or os.environ.get("SHELL") or "bash"
     shell = "none (claude started directly)" if shell_choice.strip().lower() == "none" else terminals._shell_wrap(["claude"])[0]
     shell_from = state._env_source("SHELL") if state._env_source("SHELL") != "default" else ("$SHELL" if os.environ.get("SHELL") else "default")
-    cbin, csrc = claude._claude_bin_source()
+    launch = registry.get().launch_settings()
+    cbin, csrc = launch["bin"]
     return {
-        "remote_control_default": state._setting(claude._remote_control_wanted(None), "REMOTE_CONTROL"),
-        "window_mcp": state._setting(claude._window_mcp_mode(), "WINDOW_MCP"),
+        "remote_control_default": state._setting(launch["remote_control_default"], "REMOTE_CONTROL"),
+        "window_mcp": state._setting(launch["window_mcp"], "WINDOW_MCP"),
         "delivery": state._setting(delivery.mode(), "DELIVERY"),
         "confirm": state._setting(state.CONFIRM_MODE, "CONFIRM"),
         "allowed_roots": state._setting([str(r) for r in policy._allowed_roots()], "ALLOWED_ROOTS"),

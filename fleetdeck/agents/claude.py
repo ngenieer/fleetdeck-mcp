@@ -2156,9 +2156,62 @@ class ClaudeAdapter:
         only the user can answer), or None."""
         return _startup_prompt_view(session_id, opened, now)
 
+    def remote_control_registered(self, session_id: str) -> bool:
+        """Launch side: whether a window started with Remote Control has registered it (waits a few seconds)."""
+        return _rc_registered(session_id)
+
+    def open_window_names(self) -> set[str]:
+        """Launch side: names of the windows open now, so a new window's name doesn't clash."""
+        return _open_window_names()
+
+    def recent_cwds(self) -> dict[str, dict]:
+        """Launch side (suggest_window_setup): folders recent sessions used, with the session's name and time."""
+        return _recent_cwds()
+
+    def launch_settings(self) -> dict:
+        """Launch side (self_check's config): the settings a launch uses, as values; the tool layer adds where each
+        came from. bin = (path, where it came from)."""
+        return {"bin": _claude_bin_source(), "remote_control_default": _remote_control_wanted(None),
+                "window_mcp": _window_mcp_mode()}
+
     def launch(self, req: base.LaunchRequest, terminal: base.TerminalPort) -> base.Launch:
-        # open_cli_window still builds the claude argv and picks the terminal itself; moving that here is later work
-        raise base.AgentUnsupported(self.name, "launch through the adapter interface (use open_cli_window)")
+        """Start interactive claude with the first instruction in a new terminal tab or window (open_cli_window).
+        req.cwd is policy-checked and req.name unique; req.permission is Claude's mode string (step 3 maps levels).
+        req.extra: settings (a settings profile's checked settings, passed inline with --settings), settings_profile
+        (its name, for the log), mcp_servers (the profile's servers for the window). The first instruction gets
+        fleetdeck's sender line and delivery note. Launch.argv is the started command with the prompt, the settings
+        and the MCP config file replaced, for the log."""
+        if isinstance(req.permission, base.PermissionLevel):
+            raise base.AgentUnsupported(self.name, f"abstract permission level {req.permission.value} (comes with step 3)")
+        settings, profile_name = req.extra.get("settings"), req.extra.get("settings_profile")
+        mcp_servers = req.extra.get("mcp_servers") or {}
+        sid = str(uuid.uuid4())
+        cl = [_claude_bin(), "--session-id", sid, "--name", req.name]
+        if req.permission:
+            cl += ["--permission-mode", req.permission]
+        if req.model:
+            cl += ["--model", req.model]
+        rc = _remote_control_wanted(req.remote_control)
+        if rc:
+            cl.append(f"--remote-control={req.name}")  # "=" form: the name is optional for this flag, so never leave it to parsing
+        settings_arg = None
+        if settings is not None:
+            settings_arg = json.dumps(settings, separators=(",", ":"))  # inline JSON, one argument, no file written
+            cl += ["--settings", settings_arg]
+        mcp_args, mcp_file = _window_mcp_args(sid, mcp_servers)  # default: --strict-mcp-config (no .mcp.json questions)
+        cl += mcp_args
+        who = {"sender": _clean_label(req.sender), "client": _clean_label(req.client)}
+        first = req.prompt + _first_prompt_envelope(who["sender"], who["client"])
+        cl += ["--", first]
+        t = terminal.open(cl, cwd=req.cwd, name=req.name, session_id=sid)
+        # no prompt in the log: the first instruction is replaced in the logged argv
+        log_argv = ["<prompt>" if a == first else f"<settings:{profile_name}>" if a == settings_arg
+                    else f"<mcp-config:{','.join(sorted(mcp_servers))}>" if mcp_file and a == str(mcp_file) else a
+                    for a in t["argv"]]
+        return base.Launch(session_id=sid, argv=log_argv, terminal_adapter=t["adapter"],
+                           opened_as="tab" if t["as_tab"] else "window",
+                           extra={"terminal": t, "remote_control": rc, "sender": who, "window_mcp": _window_mcp_mode(),
+                                  "mcp_servers": sorted(mcp_servers)})
 
     def run(self, req: base.RunRequest) -> base.TaskHandle:
         perm = req.permission.value if isinstance(req.permission, base.PermissionLevel) else req.permission

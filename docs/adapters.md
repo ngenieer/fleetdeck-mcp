@@ -98,8 +98,8 @@ noted (the tool layer does user-facing truncation).
 | `Delivery` | `delivered: bool`, `stage: delivered\|queued\|held\|not_seen`, `via` (adapter-defined path id, e.g. `"socket"`, `"helper"`, `"tmux"`), `fallback_reason`, `confirm_ms`, `held_for_approval`, `notes: list[str]` |
 | `ReplyAnchor` | `body` (peer message text) **or** `typed` (a human-typed instruction prefix), `since` |
 | `Reply` | `status: done\|still_working\|waiting_for_user\|message_not_found`, `text`, `message_at`, `ended_by`, `waiting_for` |
-| `LaunchRequest` | `prompt`, `cwd` (resolved, policy-checked), `name`, `permission: PermissionLevel`, `model`, `placement`, `remote_control` (adapter may ignore → reported in `Launch.ignored`) |
-| `Launch` | `session_id`, `argv` (for logs), `terminal_adapter`, `opened_as`, `ignored: list[str]` |
+| `LaunchRequest` | `prompt`, `cwd` (resolved, policy-checked), `name`, `permission: PermissionLevel`, `model`, `placement`, `remote_control` (adapter may ignore → reported in `Launch.ignored`; `None` = adapter default), `sender`, `client` (first-prompt envelope), `extra: dict` (adapter-specific options) |
+| `Launch` | `session_id` (chosen by the adapter), `argv` (for logs: prompt and settings replaced), `terminal_adapter`, `opened_as`, `ignored: list[str]`, `extra: dict` |
 | `Close` | `closed: bool`, `method` (e.g. `"SIGTERM"`, `"SIGTERM → SIGKILL (force)"`), `exit_ms`, `transcript_kept`, `registry`, `terminal`, `resume` (command to continue the session) |
 | `RunRequest` | `prompt`, `cwd`, `permission`, `allowed_tools` (already policy-checked), `resume_session_id`, `model` |
 | `TaskHandle` / `TaskStatus` | `task_id`; `status: running\|done\|failed\|cancelled\|lost`, `result`, `error`, `session_id`, `cost_usd`, `duration_s` |
@@ -379,7 +379,7 @@ Each step keeps all tool names, arguments and result keys, and the full test sui
      `target_status_before`, `state_hint`); turning every result into a common shape and back would change results.
      That routing is left to step 4 (results get an `agent` key there anyway). `delivery.py` likewise still calls
      `claude.deliver()` with the window dict.
-   - `launch` raises `AgentUnsupported`: `open_cli_window` still builds the claude argv and picks the terminal
+   - `launch` raised `AgentUnsupported` (moved later, see step 4 "Launch"): `open_cli_window` still built the claude argv and picked the terminal
      itself; moving that into the adapter is separate work. `run` takes Claude's mode string; a `PermissionLevel` is
      refused until step 3. `PermissionLevel.read_only` has no Claude mode chosen for it, so it isn't in
      `capabilities().permission_levels`.
@@ -398,8 +398,8 @@ Each step keeps all tool names, arguments and result keys, and the full test sui
    key and `agent=` argument wait for a second adapter; `launch` moves separately; step 3 comes later (`run` still
    takes Claude's mode string). What was built and where it differs from the plan above:
    - `registry.for_session(id)` picks the adapter for a session (always Claude today); the tools call it, or
-     `registry.get()` where there is no session yet. `tools.py` calls `claude.*` directly only on the launch side
-     (`open_cli_window`, `suggest_window_setup`, the settings report) — moved with `launch`.
+     `registry.get()` where there is no session yet. The launch side (`open_cli_window`, `suggest_window_setup`, the
+     settings report) moved separately, see "Launch" below; `tools.py` no longer imports the Claude module.
    - `extra`: `Transcript`, `Delivery`, `Reply`, `TaskStatus`, `Close`, `Toolset` and `Health` got an `extra` dict
      (`Session` had one). The Claude adapter puts its **whole** native result there, not only the keys the common
      shape lacks, so the tools can return it with the keys in their old order; the common fields are the
@@ -422,6 +422,30 @@ Each step keeps all tool names, arguments and result keys, and the full test sui
      held / queued, helper delivery, busy window, get_reply without a transcript, deck rows for waiting / closed /
      no-transcript windows and running tasks, close refusal, task errors, watch events, self_check). Each commit's
      new tests also passed on the commit before it.
+   **Launch (2026-12-16, branch `feat/adapter-launch`)**, snapshot byte-identical; owner decisions of 12-16 (selection
+   card): the terminal code goes to `terminals.py`, `LaunchRequest` gets `sender` / `client` and an `extra` for
+   Claude-only options, `permission` stays Claude's mode string until step 3.
+   - `terminals.port(env, placement)` picks the terminal and refuses when no window can be opened; `Port.open(argv,
+     cwd=, name=, session_id=)` is the `TerminalPort`: shell wrap, session environment, D-Bus activation, tab or window
+     (decided from the terminal's state before activation), the Ptyxis tab count, the systemd scope (named after the
+     session id, hence the extra `session_id` argument), tmux or Popen. It returns the terminal side of the launch
+     (`adapter`, started `argv`, `terminal`, `as_tab`, `was_running`, `launch`, `layout`, `tmux_target`).
+   - `ClaudeAdapter.launch(req, port)` chooses the session id and builds the claude command; `req.extra` carries
+     `settings` (the checked profile, passed inline with `--settings`), `settings_profile` (its name, for the log) and
+     `mcp_servers`; `req.remote_control=None` means the adapter's default. `Launch.argv` is the started command with the
+     prompt, the settings and the MCP config file replaced (what the log records); `Launch.extra` has the port's
+     result, `remote_control`, `sender`, `window_mcp`, `mcp_servers`. A `PermissionLevel` is refused until step 3.
+   - The tool layer still checks the input, the folder policy and the name, logs, starts the completion watch, saves
+     the opened-window record, waits for the window (`window()`) and builds the result in its old key order. Added to
+     `ClaudeAdapter`: `open_window_names`, `recent_cwds`, `launch_settings` (self_check's config),
+     `remote_control_registered`; the first answer comes from `await_reply(ReplyAnchor(typed=prompt))`.
+   - Tests: `tests/test_adapter_launch.py` — the started command, its folder, the log entry and the result for 13 cases
+     (plain, Remote Control + model + mode + sender, settings profile + MCP servers, shell wrap, custom terminal, tmux
+     tab / window, Ptyxis tab / activated / activation failed, registered with and without the first answer, stopped on
+     a startup question) against `tests/snapshots/launch.json`, recorded before the move; probe order; refused calls
+     start and log nothing; patches on `claude.<name>` and `terminals.<name>` still reach the tools; `tools.py` has no
+     `claude` import. Test patches of `Popen` moved from `tools.subprocess` to `terminals.subprocess` (the same module
+     object, so nothing changed in what they stub).
 5. **Conformance suite** (`fleetdeck.testing`) running against the Claude adapter with its fake environment.
 6. **Codex adapter, read-only first** (only if D1 says go): `run`/`resume`/`read` + format guard. Later, as separate
    decisions: `launch` with an owned app-server for delivery, then the tmux fallback for its own windows behind

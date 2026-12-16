@@ -134,7 +134,7 @@ def launch(monkeypatch):
 
         def wait(self):
             return 0
-    monkeypatch.setattr(tools.subprocess, "Popen", FakeProc)
+    monkeypatch.setattr(terminals.subprocess, "Popen", FakeProc)
     return rec
 
 
