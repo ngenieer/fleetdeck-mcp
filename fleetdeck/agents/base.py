@@ -137,16 +137,21 @@ class LaunchRequest:
     permission: PermissionLevel | str | None = None
     model: str | None = None
     placement: str | None = None
-    remote_control: bool = False
+    remote_control: bool | None = None  # None = the adapter's default (Claude: FLEETDECK_REMOTE_CONTROL)
+    sender: str | None = None           # the first-prompt envelope's sender line: who sent it, which MCP client
+    client: str | None = None
+    extra: dict = field(default_factory=dict)  # adapter-specific options (Claude: settings, settings_profile, mcp_servers)
 
 
 @dataclass(frozen=True)
 class Launch:
-    session_id: str
-    argv: list[str]
+    session_id: str                  # chosen by the adapter
+    argv: list[str]                  # the command started, for logs: the prompt and settings replaced by placeholders
     terminal_adapter: str
     opened_as: str
     ignored: list[str] = field(default_factory=list)
+    extra: dict = field(default_factory=dict)  # Claude: terminal (TerminalPort.open's result), remote_control, sender,
+                                               # window_mcp, mcp_servers
 
 
 @dataclass(frozen=True)

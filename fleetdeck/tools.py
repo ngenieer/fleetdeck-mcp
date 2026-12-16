@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import re
 import sys
@@ -1470,35 +1469,17 @@ def open_cli_window(
     if placement not in ("tab", "window"):
         raise ValueError('placement must be "tab" or "window"')
     port = terminals.port(policy._native_env(), placement)
-    adapter = port.adapter
-    sid = str(uuid.uuid4())
-    cl = [claude._claude_bin(), "--session-id", sid, "--name", nm]
-    if permission_mode:
-        cl += ["--permission-mode", permission_mode]
-    if model:
-        cl += ["--model", model]
-    rc = claude._remote_control_wanted(remote_control)
-    if rc:
-        cl.append(f"--remote-control={nm}")  # "=" form: the name is optional for this flag, so never leave it to parsing
-    settings_arg = None
-    if profile is not None:
-        settings_arg = json.dumps(profile, separators=(",", ":"))  # inline JSON, one argument, no file written
-        cl += ["--settings", settings_arg]
-    mcp_args, mcp_file = claude._window_mcp_args(sid, mcp_servers)  # default: --strict-mcp-config (no .mcp.json questions)
-    cl += mcp_args
-    who = {"sender": claude._clean_label(sender), "client": claude._clean_label(_client_report(ctx).get("name"))}
-    first = prompt + claude._first_prompt_envelope(who["sender"], who["client"])
-    cl += ["--", first]
-    t = port.open(cl, cwd=str(wd), name=nm, session_id=sid)
-    run_argv, as_tab, was_running, launch, layout, tmux_target = (t["argv"], t["as_tab"], t["was_running"], t["launch"],
-                                                                  t["layout"], t["tmux_target"])
-    # no prompt in the log: the first instruction is replaced in the logged argv
+    ln = registry.get().launch(base.LaunchRequest(
+        prompt=prompt, cwd=str(wd), name=nm, permission=permission_mode, model=model, placement=placement,
+        remote_control=remote_control, sender=sender, client=_client_report(ctx).get("name"),
+        extra={"settings": profile, "settings_profile": settings_profile, "mcp_servers": mcp_servers}), port)
+    sid, adapter, t = ln.session_id, ln.terminal_adapter, ln.extra["terminal"]
+    rc, who = ln.extra["remote_control"], ln.extra["sender"]
+    as_tab, layout, tmux_target = t["as_tab"], t["layout"], t["tmux_target"]
     state._log("open_window", sid=sid, at=time.strftime("%Y-%m-%dT%H:%M:%S%z"), cwd=str(wd), name=nm, mode=permission_mode,
-               adapter=adapter, as_tab=as_tab, terminal_was_running=was_running, launch=launch, layout=layout,
-               settings_profile=settings_profile, window_mcp=claude._window_mcp_mode(), mcp_servers=sorted(mcp_servers),
-               argv=["<prompt>" if a == first else f"<settings:{settings_profile}>" if a == settings_arg
-                     else f"<mcp-config:{','.join(sorted(mcp_servers))}>" if mcp_file and a == str(mcp_file) else a
-                     for a in run_argv])
+               adapter=adapter, as_tab=as_tab, terminal_was_running=t["was_running"], launch=t["launch"], layout=layout,
+               settings_profile=settings_profile, window_mcp=ln.extra["window_mcp"], mcp_servers=ln.extra["mcp_servers"],
+               argv=ln.argv)
     tab_note = terminals._tab_note(adapter, layout) if as_tab else None
     launched = time.time()
     watch = notifications._start_watch(f"open:{sid}", "open_cli_window",
@@ -1525,7 +1506,7 @@ def open_cli_window(
            "sender": who}
     if settings_profile:
         out["settings_profile"] = settings_profile
-    out["mcp"] = {"mode": claude._window_mcp_mode(), "servers": sorted(mcp_servers)}
+    out["mcp"] = {"mode": ln.extra["window_mcp"], "servers": ln.extra["mcp_servers"]}
     if rc:
         out["remote_control_note"] = (f'Find it as "{nm}" in the Claude app\'s Code tab or at claude.ai/code. '
                                       "The window shows \"/rc active\" once connected.")

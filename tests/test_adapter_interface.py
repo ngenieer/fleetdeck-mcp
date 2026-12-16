@@ -165,9 +165,37 @@ def test_run_refuses_abstract_permission_until_step_3():
         A.run(base.RunRequest(prompt="hi", cwd=str(TMP), permission=base.PermissionLevel.EDIT))
 
 
-def test_launch_is_not_wired_through_the_interface_yet():
-    with pytest.raises(base.AgentUnsupported, match="open_cli_window"):
-        A.launch(base.LaunchRequest(prompt="hi", cwd=str(TMP), name="x"), terminal=None)
+class FakePort:
+    """A TerminalPort that starts nothing and reports a tab."""
+    def __init__(self):
+        self.calls = []
+
+    def open(self, argv, *, cwd, name, session_id):
+        self.calls.append((list(argv), cwd, name, session_id))
+        return {"adapter": "fake", "argv": ["fake-term", "--", *argv], "terminal": "fake-term", "as_tab": True,
+                "was_running": True, "launch": "direct", "layout": None, "tmux_target": None}
+
+
+def test_launch_builds_the_claude_command_and_opens_it_through_the_port():
+    port = FakePort()
+    ln = A.launch(base.LaunchRequest(prompt="hi", cwd=str(TMP), name="x", permission="plan", model="sonnet",
+                                     remote_control=True, sender="peer", client="cli",
+                                     extra={"settings": {"a": 1}, "settings_profile": "ops"}), port)
+    argv, cwd, name, sid = port.calls[0]
+    assert uuid.UUID(ln.session_id) and sid == ln.session_id and (cwd, name) == (str(TMP), "x")
+    assert argv[1:5] == ["--session-id", sid, "--name", "x"]
+    assert ["--permission-mode", "plan"] == argv[5:7] and ["--model", "sonnet"] == argv[7:9]
+    assert "--remote-control=x" in argv and argv[argv.index("--settings") + 1] == '{"a":1}'
+    assert argv[-2] == "--" and argv[-1].startswith("hi") and "(fleetdeck sender: peer · client: cli)" in argv[-1]
+    assert ln.argv[0] == "fake-term" and ln.argv[-1] == "<prompt>" and "<settings:ops>" in ln.argv, "prompt and settings kept out of the log argv"
+    assert (ln.terminal_adapter, ln.opened_as) == ("fake", "tab")
+    assert ln.extra["remote_control"] is True and ln.extra["sender"] == {"sender": "peer", "client": "cli"}
+    assert ln.extra["terminal"]["launch"] == "direct" and ln.extra["window_mcp"] == "strict"
+
+
+def test_launch_refuses_abstract_permission_until_step_3():
+    with pytest.raises(base.AgentUnsupported, match="step 3"):
+        A.launch(base.LaunchRequest(prompt="hi", cwd=str(TMP), name="x", permission=base.PermissionLevel.EDIT), FakePort())
 
 
 def test_deliver_and_close_need_an_open_window():

@@ -390,7 +390,7 @@ class Port:
             proc = subprocess.Popen(run_argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
             _reap_in_background(proc)  # e.g. `ptyxis --tab` exits at once; don't leave it a zombie
-        return {"argv": run_argv, "terminal": term[0], "as_tab": as_tab, "was_running": was_running, "launch": launch,
+        return {"adapter": adapter, "argv": run_argv, "terminal": term[0], "as_tab": as_tab, "was_running": was_running, "launch": launch,
                 "layout": layout, "tmux_target": tmux_target}
 
 
