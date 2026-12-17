@@ -407,8 +407,9 @@ Needs: this branch merged, `uv sync` (installs `fleetdeck-grant-hook`), the MCP 
 approval to install the profile.
 
 1. Install the profile: copy `examples/settings-profiles/grant.json` to `~/.config/fleetdeck/settings-profiles/`
-   (0600). Its hook path is `$HOME/Projects/fleetdeck-mcp/.venv/bin/fleetdeck-grant-hook`; `self_check` →
-   `grants.hook_program` shows the installed path. Check `config.settings_profiles.value.profiles` lists `grant`.
+   (0600). Its hook path assumes the repo is at `~/Projects/fleetdeck-mcp`
+   (`$HOME/Projects/fleetdeck-mcp/.venv/bin/fleetdeck-grant-hook`); if yours is elsewhere, change it in your copy to
+   what `self_check` → `grants.hook_program` shows ([examples/settings-profiles/README.md](../examples/settings-profiles/README.md)). Check `config.settings_profiles.value.profiles` lists `grant`.
 2. In the Claude app, set `grant_action` to **always ask** (needs approval).
 3. Test repository (owner runs, or approves): in `~/Projects/fleetdeck-hooktest`, create `remote.git` with
    `git init --bare -b main remote.git` and `other.git` the same way, a work repo `work/` (`git init -b main`, one
