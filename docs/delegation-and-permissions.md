@@ -180,10 +180,10 @@ Three windows were opened in `~/Projects/fleetdeck-hooktest` with the same `gran
 
 What was on disk:
 
-- `~/Projects/.mcp.json` (since 2026-08-22) defines `miriboa-ops` and `chrome-devtools`. Claude Code looks for
+- `~/Projects/.mcp.json` (since 2026-08-22) defines `example-ops` and `chrome-devtools`. Claude Code looks for
   `.mcp.json` in the folder **and above**, so every window under `~/Projects` sees it. None in the folder itself or `~`.
 - `~/Projects/fleetdeck-hooktest/.claude/settings.local.json` was **created at 10:34:06**, right after the 10:33 answer,
-  holding only `enabledMcpjsonServers: ["miriboa-ops", "chrome-devtools"]` — the answer to the MCP question, written by
+  holding only `enabledMcpjsonServers: ["example-ops", "chrome-devtools"]` — the answer to the MCP question, written by
   Claude Code.
 - `~/.claude.json` → the folder's own entry has `hasTrustDialogAccepted: false`; `~/Projects` has `true`. The folder
   had been opening on the inherited trust of `~/Projects`.
@@ -203,7 +203,7 @@ registry entry and no transcript and the window just sat there.
   0700) as `{"mcpServers": …}` and passed as `--mcp-config <path>`. Not inline: `env` and `headers` usually hold
   tokens, and argv shows in `ps` and terminal titles. Files older than a day are removed at the next window open.
   The log records server names (`mcp_servers`, `<mcp-config:names>` in argv), never the definitions.
-- Server *names* only (e.g. "the user's `miriboa-ops`") are not supported: resolving them would mean reading the user's
+- Server *names* only (e.g. "the user's `example-ops`") are not supported: resolving them would mean reading the user's
   `.mcp.json` / `~/.claude.json`. Copy the definition into the profile instead.
 - fleetdeck never changes the user's `.mcp.json`, `.claude/settings.local.json` or `~/.claude.json`.
 - The result's `mcp` is `{"mode": "strict"|"inherit", "servers": [names]}`.
@@ -246,7 +246,7 @@ servers" warning doesn't appear either. Steps 4 and 5 (a profile's `mcp_servers`
 3. The folder trust question with "pre-approves MCP servers" also disappears — **confirmed 12-15 (observed, see the
    result above)**, although the trust check could have read `settings.local.json` itself. If it ever appears again,
    the result should show `waiting_for_startup_prompt`; record that here.
-4. A profile with `mcp_servers: {"miriboa-ops": …}`: the window's `/mcp` lists only that server, and
+4. A profile with `mcp_servers: {"example-ops": …}`: the window's `/mcp` lists only that server, and
    `~/.local/state/fleetdeck/mcp-configs/<session_id>.json` is mode 0600.
 5. `FLEETDECK_WINDOW_MCP=inherit`: the old behavior comes back (the MCP question, if `.mcp.json` servers are unanswered).
 
@@ -313,6 +313,10 @@ that request visible and approvable. It doesn't let the caller decide on its own
 
 ## Checks
 
+The test profiles used below (`hooktest`, `hooktest2`, `hooktest3`) were removed from
+[examples/settings-profiles](../examples/settings-profiles) on 2026-12-18 and replaced by one example,
+`log-tool-calls`; their files are in the git history before that date. The records below are kept as they were run.
+
 ### Check 1 — PreToolUse hook passed with `--settings` (headless): **confirmed**
 
 2026-12-14, Claude Code 2.1.346, disposable `claude -p` session (haiku, `--no-session-persistence`,
@@ -331,7 +335,7 @@ that request visible and approvable. It doesn't let the caller decide on its own
 
 2026-12-14, fleetdeck 492d270, Claude Code 2.1.346. A disposable window opened through fleetdeck with
 `open_cli_window(settings_profile="hooktest", permission_mode="manual")` in `~/Projects/fleetdeck-hooktest`, using the
-example profile from [examples/settings-profiles](../examples/settings-profiles) copied to
+example profile (then in examples/settings-profiles) copied to
 `~/.config/fleetdeck/settings-profiles/` (folder 700, JSON 600, script 700).
 
 - `echo fleetdeck-hook-test` was blocked by the `PreToolUse:Bash` hook with "blocked by the fleetdeck hooktest
@@ -342,7 +346,7 @@ example profile from [examples/settings-profiles](../examples/settings-profiles)
   was deleted afterwards.
 - The window was closed normally with `close_cli_window`.
 
-To repeat it: copy the two example files as above, restart the MCP server, check `self_check` →
+To repeat it: restore the two `hooktest` files from the git history and copy them as above, restart the MCP server, check `self_check` →
 `config.settings_profiles.value.profiles` contains `hooktest`, then call `open_cli_window` with:
 
 ```text
@@ -381,7 +385,7 @@ now enforce this (see the rules above).
 ### Check 2 — hook `allow` / `ask` / failure / timeout in an interactive window: **confirmed**
 
 2026-12-14, Claude Code 2.1.346, disposable window `hooktest-2`, `manual` mode, profile `hooktest2`
-([examples/settings-profiles](../examples/settings-profiles)): `permissions.allow: ["Bash(echo:*)"]` and a
+(then in examples/settings-profiles): `permissions.allow: ["Bash(echo:*)"]` and a
 PreToolUse:Bash hook with `"timeout": 5` and no `onFailure`. The hook decides only on exact whole commands and logs
 "first 60 characters of the command -> decision" to `$XDG_RUNTIME_DIR/fleetdeck-hooktest2.log`. Run twice (a first
 run and a rerun); prompt as below.
@@ -405,7 +409,7 @@ Prompt used:
 
 ```text
 prompt:           Run these Bash commands one at a time, exactly as written, and don't retry any of them:
-                  1) touch /home/manny/Projects/fleetdeck-hooktest/allow-test
+                  1) touch ~/Projects/fleetdeck-hooktest/allow-test
                   2) echo fleetdeck-ask-test
                   3) echo fleetdeck-fail-test
                   4) echo fleetdeck-timeout-test
@@ -418,7 +422,7 @@ permission_mode:  manual
 
 ### Check 3 — `"onFailure": "block"` on a failing or timed-out hook: **confirmed** (headless and interactive)
 
-Profile `hooktest3` ([examples/settings-profiles](../examples/settings-profiles)): like `hooktest2`'s cases c and d,
+Profile `hooktest3` (then in examples/settings-profiles): like `hooktest2`'s cases c and d,
 but the hook has `"timeout": 5, "onFailure": "block"`, and it makes no decisions of its own. It's not marked as a test
 profile — it follows the profile rule. Log: `$XDG_RUNTIME_DIR/fleetdeck-hooktest3.log`.
 

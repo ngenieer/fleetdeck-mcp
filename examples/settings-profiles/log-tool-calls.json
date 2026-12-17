@@ -1,7 +1,4 @@
 {
-  "permissions": {
-    "allow": ["Bash(echo:*)"]
-  },
   "hooks": {
     "PreToolUse": [
       {
@@ -9,12 +6,17 @@
         "hooks": [
           {
             "type": "command",
-            "command": "\"$HOME/.config/fleetdeck/settings-profiles/hooktest3-hook.sh\"",
+            "command": "\"$HOME/.config/fleetdeck/settings-profiles/log-tool-calls-hook.sh\"",
             "timeout": 5,
             "onFailure": "block"
           }
         ]
       }
+    ]
+  },
+  "permissions": {
+    "deny": [
+      "Bash(rm -rf *)"
     ]
   }
 }

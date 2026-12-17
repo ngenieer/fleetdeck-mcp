@@ -2,3 +2,6 @@
 __pycache__/
 *.pyc
 tests/snapshots/*.actual.json
+.pytest_cache/
+.ruff_cache/
+.claude/

@@ -56,7 +56,7 @@ def test_good_profile_loads_unchanged():
     assert policy._load_settings_profile("good") == data
 
 
-@pytest.mark.parametrize("name, test", [("hooktest", True), ("hooktest2", True), ("hooktest3", False)])
+@pytest.mark.parametrize("name, test", [("log-tool-calls", False)])
 def test_example_profiles_are_accepted(name, test):
     shutil.copy(REPO / f"examples/settings-profiles/{name}.json", PROFILES / f"{name}.json")
     (PROFILES / f"{name}.json").chmod(0o600)
