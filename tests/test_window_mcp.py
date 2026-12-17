@@ -41,7 +41,7 @@ ENV = dict(os.environ)  # restored by conftest while this file's tests run
 _REAL_OPENED_SAVE = state._opened_save
 PROMPT = "first instruction"
 SECRET = "tok-very-secret-123"
-SERVERS = {"miriboa-ops": {"command": "/opt/ops/server", "args": ["--stdio"], "env": {"OPS_TOKEN": SECRET}},
+SERVERS = {"example-ops": {"command": "/opt/ops/server", "args": ["--stdio"], "env": {"OPS_TOKEN": SECRET}},
            "docs": {"type": "http", "url": "https://example.invalid/mcp", "headers": {"Authorization": "Bearer " + SECRET}}}
 
 
@@ -74,7 +74,7 @@ def test_profile_without_mcp_servers_has_none():
 
 
 @pytest.mark.parametrize("servers, why", [
-    (["miriboa-ops"], "must be an object"),
+    (["example-ops"], "must be an object"),
     ({"bad name!": {"command": "x"}}, "server name"),
     ({"a": "x"}, "mcp_servers.a must be an object"),
     ({"a": {"args": []}}, "command must be a non-empty string"),
@@ -176,9 +176,9 @@ def test_profile_servers_go_through_a_private_file(launch):
     assert stat.S_IMODE(path.stat().st_mode) == 0o600 and stat.S_IMODE(path.parent.stat().st_mode) == 0o700
     assert "mcp_servers" not in json.loads(argv[argv.index("--settings") + 1]), "not passed as a Claude Code setting"
     assert not any(SECRET in a for a in argv), "no secret in argv"
-    assert r["mcp"] == {"mode": "strict", "servers": ["docs", "miriboa-ops"]}
+    assert r["mcp"] == {"mode": "strict", "servers": ["docs", "example-ops"]}
     log = next(kw for e, kw in launch["log"] if e == "open_window")
-    assert log["mcp_servers"] == ["docs", "miriboa-ops"] and "<mcp-config:docs,miriboa-ops>" in log["argv"]
+    assert log["mcp_servers"] == ["docs", "example-ops"] and "<mcp-config:docs,example-ops>" in log["argv"]
     assert SECRET not in json.dumps(log) and str(path) not in log["argv"]
 
 
@@ -233,7 +233,7 @@ def test_not_reported_when_closed_or_old(opened, monkeypatch):
 @pytest.mark.parametrize("screen, kind", [
     ("Do you trust the files in this folder?\n⚠ This folder pre-approves MCP servers.", "folder_trust"),
     ("Quick safety check: Is this a project you created or one you trust?", "folder_trust"),
-    ("New MCP server found in .mcp.json: miriboa-ops", "mcp_servers"),
+    ("New MCP server found in .mcp.json: example-ops", "mcp_servers"),
     ("> hello\n✻ Working…", None),
 ])
 def test_screen_text_names_the_question(screen, kind):
