@@ -1,6 +1,6 @@
 # fleetdeck
 
-**fleetdeck — session control for Claude Code (unofficial).** Formerly `claude-cli-mcp`.
+**fleetdeck — session control for Claude Code (unofficial).** 
 
 An MCP server that lets an MCP client such as Claude Desktop hand work to Claude Code on the same machine and **get the final answer back**.
 Under the hood it runs `claude -p <prompt> --output-format json` (it uses your Claude Code CLI login, e.g. a Max subscription — no API key).
