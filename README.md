@@ -14,6 +14,8 @@ What's planned, undecided or put off: [ROADMAP.md](ROADMAP.md).
 
 **What it is.** You talk the work through with one AI; Claude Code receives a refined instruction, not your first draft. fleetdeck is not a hub where agents talk among themselves. It lets *one* conversation outside Claude Code — a regular chat in Claude Desktop, or any other MCP client — direct several local Claude Code sessions. Nothing is installed in the receiving sessions: messages go through the session-to-session inbox socket that Claude Code already has built in.
 
+https://github.com/user-attachments/assets/f106d03a-de27-47b6-9b5d-ad4d46ddba33
+
 ### How this differs from the Code tab and Remote Control
 
 The Claude app's Code tab and Remote Control let you step *into* one Claude Code session and drive it directly, from your phone or the web. fleetdeck works from the other side: from a single conversation it looks across your local sessions, hands out work and collects the results. The two work well together — e.g. open a window with fleetdeck using `remote_control=true`, then follow that window on your phone.
