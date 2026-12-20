@@ -5,6 +5,8 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-21
+
 ### Added
 
 - `FLEETDECK_PLACEMENT` (`tab`, the default, or `window`): where `open_cli_window` opens when the call omits
