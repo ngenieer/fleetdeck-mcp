@@ -27,3 +27,7 @@ command is `$HOME/Projects/fleetdeck-mcp/.venv/bin/fleetdeck-grant-hook`. If you
 `"command"` in your copy to the real path before using the profile. `self_check` → `grants.hook_program` shows where
 `fleetdeck-grant-hook` is installed; use that path. With a wrong path the hook fails, and because the profile sets
 `"onFailure": "block"`, every Bash command in that window is blocked (safe, but nothing runs).
+
+Installed from PyPI: `uvx fleetdeck-mcp` runs from a cache folder whose path can change, so for grants install it at a
+stable path instead (`uv tool install fleetdeck-mcp` puts `fleetdeck-grant-hook` in `~/.local/bin`, or `pip install
+fleetdeck-mcp` in a virtual environment) and point `"command"` there.

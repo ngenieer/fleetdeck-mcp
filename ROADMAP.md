@@ -76,8 +76,9 @@ The first two items were moved to the top of this table on 12-20, after the repo
 | Item | Status | Background |
 |---|---|---|
 | Make the repository public | done (12-18, owner decision) | owner decision 12-18: the commit history is not rewritten; only commits from now on use the GitHub noreply address |
-| Publish to PyPI as `fleetdeck-mcp` (the name was free when the project was renamed — check again before publishing) | decision needed | [NOTES.md, renamed to fleetdeck](NOTES.md#12-11--renamed-to-fleetdeck) |
-| Relax the `mcp==1.30.0` pin to a range, after CI tests new `mcp` versions | decision needed | [README: Environment variables](README.md#environment-variables) (the pin is noted at the end of that section) |
+| Publish to PyPI as `fleetdeck-mcp` (the name was free when the project was renamed — check again before publishing) | decision needed — name free as of 12-20, publish with v0.1.0 (branch `release/v0.1.0`) | [NOTES.md, renamed to fleetdeck](NOTES.md#12-11--renamed-to-fleetdeck) |
+| Relax the `mcp==1.30.0` pin to a range, after CI tests new `mcp` versions | pinned >=1.30,<2 for v0.1.0 | [README: Environment variables](README.md#environment-variables) (the pin is noted at the end of that section) |
+| Support mcp 2.x (FastMCP subclass in tools.py likely affected) | todo | 1.30.0 is the last 1.x release; v0.1.0 requires `mcp<2` |
 
 ## 7. Optional
 
