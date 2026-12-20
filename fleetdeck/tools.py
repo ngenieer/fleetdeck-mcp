@@ -20,8 +20,10 @@ from .agents import base, delivery, registry
 
 
 class _LoggedFastMCP(FastMCP):
-    """Log every tool call before argument validation: tool name, raw arguments, errors.
-    (On 12-10 a Desktop call failed with no argument log — this records what actually arrived.)"""
+    """Log every tool call before argument validation: tool name, arguments, errors.
+    (On 12-10 a Desktop call failed with no argument log — this records what actually arrived.)
+    FLEETDECK_LOG_ARGS decides how much of the arguments: full (raw, default) / redact (prompts, messages and other
+    long text as length + short hash) / off (argument names only) — policy._logged_args."""
 
     _caps_logged = False
 
@@ -33,7 +35,7 @@ class _LoggedFastMCP(FastMCP):
                 type(self)._caps_logged = True
             except Exception as e:
                 state._log("client_caps_error", error=str(e))
-        state._log("call", tool=name, args=arguments)
+        state._log("call", tool=name, **policy._logged_args(arguments))
         try:
             out = await super().call_tool(name, arguments)
         except Exception as e:
@@ -98,7 +100,9 @@ def run_task(
       Non-interactive mode can't show approval prompts, so tools that aren't allowed are denied.
     - allowed_tools: extra tool rules to allow, e.g. ["Bash(git log:*)", "Edit"]. Unscoped shells such as "Bash",
       "Bash(*)" or "Bash(python:*)" and filesystem-wide writes such as "Edit(//**)" are refused by default.
-    - resume_session_id: pass a previous result's session_id to continue that conversation.
+    - resume_session_id: pass a previous result's session_id to continue that conversation. It can name any Claude
+      Code session on this machine, not only ones inside the allowed roots — unless the server sets
+      FLEETDECK_SESSION_SCOPE=allowed_roots, which refuses a session whose working folder is outside them.
     - notify: when the server has notifications configured, it pushes a notice when the task ends (default true;
       false = no notice for this task). The result then has a "notify" key.
     Server policy: cwd must be inside the allowed roots (default: home; symlinks/.. are resolved first), and
@@ -106,6 +110,7 @@ def run_task(
     """
     wd = policy._check_cwd(cwd)
     policy._check_allowed_tools(allowed_tools)
+    _check_session_scope(resume_session_id)
     agent = registry.get()
     task_id = agent.run(base.RunRequest(prompt=prompt, cwd=str(wd), permission=permission_mode,
                                         allowed_tools=allowed_tools, resume_session_id=resume_session_id,
@@ -166,8 +171,11 @@ def list_cli_sessions(
     - active_recently=true means the transcript grew within the last 2 minutes.
     Pass the session_id as cli_session_id to read_cli_session or cli_session_tools, or continue it with run_task(resume_session_id=...).
     Avoid continuing a session with open=true, though: its transcript would mix with the open window's.
+    When the server sets FLEETDECK_SESSION_SCOPE=allowed_roots, only sessions whose working folder is inside the
+    allowed roots are listed (the same holds for every tool that reads, lists or messages sessions).
     """
-    rows = registry.get().sessions(open_only=open_only, limit=max(1, min(limit, 50)), cwd_contains=cwd_contains)
+    rows = registry.get().sessions(open_only=open_only, limit=max(1, min(limit, 50)), cwd_contains=cwd_contains,
+                                   keep=_scope_keep())
     if not rows:
         return []
     labels = {o["sid"]: o["label"] for o in _window_options() if o["sid"]}
@@ -200,6 +208,7 @@ def read_cli_session(
     sender name (or its MCP client is known) the item also has sender = {sender, client} — a label, not verified. A first instruction from open_cli_window is recorded as typed
     (role=user) and then also has from="fleetdeck", via="open_cli_window" and sender.
     """
+    _check_session_scope(cli_session_id)
     last_n = max(1, min(last_n, 200))
     cap = max(200, min(max_chars_per_item, 8000))
     t = registry.for_session(cli_session_id).read(cli_session_id, last=last_n, include_tools=include_tool_output,
@@ -219,6 +228,7 @@ def cli_session_tools(cli_session_id: str, include_tool_names: bool = False) -> 
     - recorded_at: when this information was last recorded. Connection state may have changed since.
     cli_session_id: a session_id from list_cli_sessions (local_... is accepted too).
     """
+    _check_session_scope(cli_session_id)
     ts = registry.for_session(cli_session_id).toolset(cli_session_id)
     servers: dict[str, list[str]] = {}
     builtin: list[str] = []
@@ -246,6 +256,29 @@ def cli_session_tools(cli_session_id: str, include_tool_names: bool = False) -> 
         ],
         "pending_mcp_servers": ts.pending,
     }
+
+
+def _scope_keep():
+    """The adapter's keep(cwd) filter for FLEETDECK_SESSION_SCOPE: None when every session may be seen."""
+    return None if policy._session_scope() == "all" else policy._in_allowed_roots
+
+
+def _check_session_scope(raw: str | None) -> None:
+    """Refuse a session outside FLEETDECK_SESSION_SCOPE (nothing to do when the scope is "all"). An id that matches
+    no session at all is left to the tool's own lookup, which reports it the usual way."""
+    if not raw or policy._session_scope() == "all":
+        return
+    agent = registry.for_session(raw)
+    try:
+        cwd = agent.session_cwd(raw)
+    except ValueError:
+        return
+    if not policy._in_allowed_roots(cwd):
+        try:
+            sid = agent.resolve(raw)
+        except ValueError:
+            sid = raw
+        raise ValueError(policy._session_scope_error(sid))
 
 
 def _window_options() -> list[dict]:
@@ -404,9 +437,10 @@ async def send_to_session(
     if re.search(r"\(\s*fleetdeck (sender|delivery note)\s*:", message, re.I):
         raise ValueError("message can't contain '(fleetdeck sender: …)' or '(fleetdeck delivery note: …)' — the server adds those itself")
 
-    opts = await anyio.to_thread.run_sync(_window_options)
-    if not opts:
+    every = await anyio.to_thread.run_sync(_window_options)
+    if not every:
         raise ValueError("No Claude Code window is open.")
+    opts = [o for o in every if policy._session_in_scope(o.get("window_cwd"))]  # FLEETDECK_SESSION_SCOPE
 
     suggested = None
     if target:
@@ -414,11 +448,16 @@ async def send_to_session(
             sid = agent.resolve(target)
             suggested = next((o for o in opts if o["sid"] == sid), None)
         except ValueError:
-            suggested = None
+            sid, suggested = None, None
+        if suggested is None and sid and any(o["sid"] == sid for o in every):
+            raise ValueError(policy._session_scope_error(sid))
         if suggested is None:
             raise ValueError(f"The suggested window is not an open window: {target!r}. Pick a session_id from list_cli_sessions(open_only=true) or leave target empty.")
         if expect_cwd and expect_cwd not in (suggested.get("window_cwd") or ""):
             raise ValueError(f"The suggested window's working folder ({suggested.get('window_cwd')}) doesn't contain '{expect_cwd}'. It is probably a different window.")
+    if not opts:
+        raise ValueError("No open Claude Code window is inside the session scope (FLEETDECK_SESSION_SCOPE=allowed_roots: "
+                         "only windows whose working folder is inside the allowed roots can receive messages).")
 
     if policy._form_elicitation_supported(ctx):
         labels = [o["label"] for o in opts]
@@ -561,7 +600,9 @@ def get_reply(cli_session_id: str, wait_seconds: int = 45) -> dict:
     latest_reply (first 300 characters), latest_reply_at, latest_done}. reply_status and reply still describe the
     answered message; reply_note says so. Use read_cli_session for the full flow.
     A window fleetdeck just opened that hasn't registered yet gives reply_status="waiting_for_startup_prompt" with startup_prompt
-    (it may be stopped on a Claude Code startup question only the user can answer) instead of a "No transcript" error."""
+    (it may be stopped on a Claude Code startup question only the user can answer) instead of a "No transcript" error.
+    With FLEETDECK_SESSION_SCOPE=allowed_roots, a window whose working folder is outside the allowed roots is refused."""
+    _check_session_scope(cli_session_id)
     try:
         sid = registry.for_session(cli_session_id).resolve(cli_session_id)
     except ValueError:
@@ -593,6 +634,8 @@ def _startup_prompt_for(raw: str) -> dict | None:
     hits = [k for k in opened if k == s or k.startswith(s)]
     if len(hits) != 1:
         return None
+    if not policy._session_in_scope(opened[hits[0]].get("cwd")):
+        raise ValueError(policy._session_scope_error(hits[0]))
     sp = registry.for_session(hits[0]).startup_prompt(hits[0], opened[hits[0]])
     if sp is None:
         return None
@@ -604,7 +647,7 @@ def _startup_rows(reg: set[str], now: float) -> list[dict]:
     rows = []
     home = str(Path.home())
     for sid, op in state._opened_load().items():
-        if sid in reg:
+        if sid in reg or not policy._session_in_scope(op.get("cwd")):
             continue
         sp = registry.for_session(sid).startup_prompt(sid, op, now)
         if sp is None:
@@ -1270,12 +1313,14 @@ def deck_status(cwd_contains: str | None = None, include_recent_closed: int = 0)
     approval request for that window — pending, or decided in the last 10 minutes; only the server sees the answer).
     - cwd_contains: only windows whose folder contains this text.
     - include_recent_closed: also list this many recently active sessions that are no longer open (max 20).
+    With FLEETDECK_SESSION_SCOPE=allowed_roots, only windows, sessions and tasks whose working folder is inside the
+    allowed roots are shown.
     Follow up with read_cli_session / get_reply (session_id) or send_to_session."""
     t0 = time.time()
     now = t0
     agent = registry.get()
     n_closed = max(0, min(int(include_recent_closed or 0), 20))
-    seen = agent.overview(closed=n_closed)
+    seen = agent.overview(closed=n_closed, keep=_scope_keep())
     with state._watch_lock:
         keys = list(state._watches)
     watched = {k.split(":")[1] for k in keys if k.startswith(("open:", "msg:"))}
@@ -1294,6 +1339,8 @@ def deck_status(cwd_contains: str | None = None, include_recent_closed: int = 0)
             if t.status != "running" or t.internal:
                 continue
             st = t.extra
+            if not policy._session_in_scope(st.get("cwd")):
+                continue
             tasks.append({"task_id": tid, "started_at": st.get("started_at"), "cwd": st.get("cwd"),
                           "prompt": state._deck_line(st.get("prompt"), 120), "fleetdeck_watch": f"task:{tid}" in keys})
     counts: dict[str, int] = {}
@@ -1556,6 +1603,8 @@ def _config_report() -> dict:
         "delivery": state._setting(delivery.mode(), "DELIVERY"),
         "confirm": state._setting(state.CONFIRM_MODE, "CONFIRM"),
         "allowed_roots": state._setting([str(r) for r in policy._allowed_roots()], "ALLOWED_ROOTS"),
+        "session_scope": _mode_setting(policy._session_scope(), "SESSION_SCOPE", policy.SESSION_SCOPES),
+        "log_args": _mode_setting(policy._log_args_mode(), "LOG_ARGS", policy.LOG_ARGS_MODES),
         "default_cwd": state._setting(state._default_cwd(), "CWD"),
         "terminal": {"value": terminal,
                      "from": state._env_source("TERMINAL_CMD") if state._env_source("TERMINAL_CMD") != "default" else state._env_source("TERMINAL")},
@@ -1575,6 +1624,15 @@ def _config_report() -> dict:
             "secrets": {state.ENV_PREFIX + k: ("set" if os.environ.get(state.ENV_PREFIX + k) else "not set") for k in state._SECRET_ENV},
         },
     }
+
+
+def _mode_setting(value: str, suffix: str, known: tuple) -> dict:
+    """state._setting, plus a note when the variable holds an unknown value (and so fell back to the stricter mode)."""
+    out = state._setting(value, suffix)
+    raw = os.environ.get(state.ENV_PREFIX + suffix, "").strip().lower()
+    if raw and raw not in known:
+        out["note"] = f"unknown value (not one of {', '.join(known)}): treated as {value}"
+    return out
 
 
 def _client_report(ctx: Context | None) -> dict:

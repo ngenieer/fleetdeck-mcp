@@ -53,6 +53,80 @@ def _check_cwd(cwd: str | None) -> Path:
     return p
 
 
+# Which sessions the reading/listing tools may see (FLEETDECK_SESSION_SCOPE): "all" (default — every session on the
+# machine, as before) or "allowed_roots" (only sessions whose working folder resolves inside the allowed roots).
+SESSION_SCOPES = ("all", "allowed_roots")
+
+
+def _session_scope() -> str:
+    """FLEETDECK_SESSION_SCOPE. An unknown value counts as "allowed_roots": a typo must not widen what can be read."""
+    v = os.environ.get("FLEETDECK_SESSION_SCOPE", "all").strip().lower() or "all"
+    return v if v in SESSION_SCOPES else "allowed_roots"
+
+
+def _in_allowed_roots(cwd: str | None) -> bool:
+    """Whether folder `cwd` (as a session recorded it; '~' allowed) resolves inside an allowed root. An unknown
+    folder (None/empty) is outside."""
+    if not cwd:
+        return False
+    try:
+        p = Path(os.path.expanduser(cwd)).resolve()
+    except (OSError, RuntimeError):
+        return False
+    return any(p == r or r in p.parents for r in _allowed_roots())
+
+
+def _session_in_scope(cwd: str | None) -> bool:
+    return _session_scope() == "all" or _in_allowed_roots(cwd)
+
+
+def _session_scope_error(session_id: str | None) -> str:
+    """The refusal for a session outside the scope. The session's folder is not named (it is what the scope hides)."""
+    sid = (session_id or "?")[:8]
+    return (f"Session {sid}… is outside the session scope: its working folder is not inside the allowed roots "
+            "(FLEETDECK_SESSION_SCOPE=allowed_roots on this server, so sessions elsewhere can't be read, messaged or "
+            "resumed). Pick a session from list_cli_sessions or deck_status.")
+
+
+# What the server log keeps of each tool call's arguments (FLEETDECK_LOG_ARGS): "full" (default — the raw arguments,
+# as before), "redact" (long text arguments such as prompts and messages are replaced by their length and a short
+# hash) or "off" (only the argument names).
+LOG_ARGS_MODES = ("full", "redact", "off")
+_REDACT_KEYS = {"prompt", "message"}  # always reduced in "redact" mode, whatever their length
+_REDACT_MIN_CHARS = 120               # any other string argument this long is reduced too
+
+
+def _log_args_mode() -> str:
+    """FLEETDECK_LOG_ARGS. An unknown value counts as "redact": a typo must not put prompts in the log."""
+    v = os.environ.get("FLEETDECK_LOG_ARGS", "full").strip().lower() or "full"
+    return v if v in LOG_ARGS_MODES else "redact"
+
+
+def _redact_text(s: str) -> str:
+    import hashlib
+    return f"<redacted: {len(s)} chars, sha256 {hashlib.sha256(s.encode('utf-8', 'replace')).hexdigest()[:12]}>"
+
+
+def _redact_value(v, key: str | None = None):
+    if isinstance(v, str):
+        return _redact_text(v) if (key in _REDACT_KEYS or len(v) >= _REDACT_MIN_CHARS) else v
+    if isinstance(v, dict):
+        return {k: _redact_value(x, k) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [_redact_value(x) for x in v]
+    return v
+
+
+def _logged_args(arguments) -> dict:
+    """The fields of the "call" log line for these tool arguments, per FLEETDECK_LOG_ARGS."""
+    mode = _log_args_mode()
+    if mode == "full":
+        return {"args": arguments}
+    if mode == "off":
+        return {"arg_names": sorted(arguments) if isinstance(arguments, dict) else []}
+    return {"args": _redact_value(arguments)}
+
+
 # Shells and interpreters: a Bash rule that is just one of these (optionally with an "execute this string" flag
 # such as -c / -e) lets the agent run any command or code — as broad as an unrestricted Bash rule.
 # "bash scripts/build.sh:*" or "python -m pytest:*" name a fixed script/module and stay allowed.

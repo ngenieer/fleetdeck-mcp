@@ -1971,10 +1971,11 @@ def _window_opt(sid: str) -> dict:
     return {"sid": sid, **v}
 
 
-def _list_rows(open_only: bool, limit: int, cwd_contains: str | None) -> list[base.Session]:
+def _list_rows(open_only: bool, limit: int, cwd_contains: str | None, keep=None) -> list[base.Session]:
     """list_cli_sessions' rows: transcripts (open windows first, then newest), each a Session whose extra is the row
     the tool returns; plus, while the ListAgents fallback is fresh and the registry can't be read, open windows that
-    couldn't be paired with a transcript (session_id None)."""
+    couldn't be paired with a transcript (session_id None). keep(cwd) → False leaves a session out before it counts
+    toward `limit` (the session scope); unpaired fallback windows have no known folder and are left out with it."""
     if not PROJECTS_DIR.exists():
         return []
     opened = _open_sessions()
@@ -1987,12 +1988,14 @@ def _list_rows(open_only: bool, limit: int, cwd_contains: str | None) -> list[ba
         s = _summary(f, opened)
         if cwd_contains and cwd_contains not in ((s["cwd"] or "") + (s.get("window_cwd") or "")):
             continue
+        if keep is not None and not keep(s.get("cwd") or s.get("window_cwd")):
+            continue
         out.append(base.Session(agent="claude", session_id=f.stem, name=s.get("window_name"), cwd=s.get("cwd"),
                                 open=bool(s.get("open")), host=s.get("host"), last_prompt=s.get("last_prompt"),
                                 extra=s))
         if len(out) >= limit:
             break
-    if _FALLBACK_CACHE["at"] and time.time() - _FALLBACK_CACHE["at"] < 30 and not _open_sessions_registry():
+    if keep is None and _FALLBACK_CACHE["at"] and time.time() - _FALLBACK_CACHE["at"] < 30 and not _open_sessions_registry():
         for u in _FALLBACK_CACHE["unmatched"]:
             row = {"session_id": None, "open": True, **u,
                    "note": "Window found through the official list because the registry format couldn't be read. It couldn't be paired with a transcript, so there is no session_id"}
@@ -2076,9 +2079,11 @@ class ClaudeAdapter:
                                              last_activity=f.stat().st_mtime, last_prompt=s.get("last_prompt")))
         return sessions[:max(0, limit)]
 
-    def sessions(self, *, open_only: bool, limit: int, cwd_contains: str | None = None) -> list[base.Session]:
-        """Step 4 (list_cli_sessions): every session with a transcript, open windows first; extra = the listed row."""
-        return _list_rows(open_only, limit, cwd_contains)
+    def sessions(self, *, open_only: bool, limit: int, cwd_contains: str | None = None,
+                 keep=None) -> list[base.Session]:
+        """Step 4 (list_cli_sessions): every session with a transcript, open windows first; extra = the listed row.
+        keep(cwd) → False leaves a session out (the session scope) before it counts toward `limit`."""
+        return _list_rows(open_only, limit, cwd_contains, keep)
 
     def read(self, session_id: str, *, last: int, include_tools: bool, max_chars: int = 8000) -> base.Transcript:
         try:
@@ -2110,6 +2115,22 @@ class ClaudeAdapter:
         """Step 4: the full session id for an id or its 8+ leading characters (also an open window that hasn't written
         its transcript yet). Raises ValueError with the usual "No transcript for session …" text."""
         return _session_id(session_id)
+
+    def session_cwd(self, session_id: str) -> str | None:
+        """The working folder a session recorded (the first `cwd` in its transcript; for an open window or one
+        fleetdeck opened that has no transcript yet, the registry's or open_cli_window's folder), or None when none
+        is known. Raises ValueError like resolve() when the id matches no session at all."""
+        try:
+            f = _resolve_session(session_id)
+        except ValueError:
+            f = None
+        if f is not None:
+            cwd = next((r.get("cwd") for r in _read_head(f, 128 * 1024) if r.get("cwd")), None)
+            if cwd:
+                return cwd
+        sid = f.stem if f is not None else _session_id(session_id)
+        return ((_open_sessions_registry().get(sid) or {}).get("window_cwd")
+                or (state._opened_load().get(sid) or {}).get("cwd"))
 
     # the message envelope (step 4): how a fleetdeck message and its sender label are written into this agent's input
     def message_problem(self, body: str) -> str | None:
@@ -2288,10 +2309,11 @@ class ClaudeAdapter:
         """Step 4 (completion watch): what a task was started with (prompt, cwd, started_ts, …)."""
         return json.loads((_task_dir(handle.task_id) / "meta.json").read_text())
 
-    def overview(self, *, closed: int = 0) -> list[base.Session]:
+    def overview(self, *, closed: int = 0, keep=None) -> list[base.Session]:
         """Step 4 (deck_status): every registered open window, then up to `closed` recently active sessions that are no
         longer open. extra = what the window was last asked and answered (last_instruction, instruction_from,
-        from_session, instruction_sender, instruction_at, reply_first_line, turn_ended) and remote_control."""
+        from_session, instruction_sender, instruction_at, reply_first_line, turn_ended) and remote_control.
+        keep(cwd) → False leaves a session out (the session scope); left-out closed sessions don't count toward `closed`."""
         reg = _open_sessions_registry()
         out = []
         for sid, v in reg.items():
@@ -2299,14 +2321,19 @@ class ClaudeAdapter:
                 f = _resolve_session(sid)
             except ValueError:
                 f = None  # a brand-new window may not have a transcript yet
-            out.append(_overview_row(sid, v, f))
+            row = _overview_row(sid, v, f)
+            if keep is None or keep(row.cwd):
+                out.append(row)
         if closed > 0:
             n = 0
             for f in sorted(PROJECTS_DIR.glob("*/*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True):
                 if n >= closed:
                     break
                 if _UUID.match(f.stem) and f.stem not in reg:
-                    out.append(_overview_row(f.stem, None, f))
+                    row = _overview_row(f.stem, None, f)
+                    if keep is not None and not keep(row.cwd):
+                        continue
+                    out.append(row)
                     n += 1
         return out
 
