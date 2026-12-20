@@ -5,6 +5,8 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-20
+
 ### Added
 
 - `fleetdeck-mcp --stdio` serves over stdio even when stdin is a terminal. `--version` and `--help` were added too.

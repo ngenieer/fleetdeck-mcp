@@ -1835,9 +1835,10 @@ def _terminal_hint() -> str:
 fleetdeck-mcp {_version()} is an MCP server. Your MCP client starts it and talks to it over stdin/stdout,
 so you don't run it by hand: register it with your client instead.
 
-  Claude Code:     claude mcp add fleetdeck -- uvx fleetdeck-mcp
   Claude Desktop:  in ~/.config/Claude/claude_desktop_config.json, add
                    "mcpServers": {{"fleetdeck": {{"command": "<absolute path to uvx>", "args": ["fleetdeck-mcp"]}}}}
+  Claude Code:     claude mcp add fleetdeck -- uvx fleetdeck-mcp
+                   (note: Claude Code starts one server per session)
 
 Self-check: {check}
 
