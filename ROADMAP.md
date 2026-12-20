@@ -9,7 +9,7 @@ Status:
 - **todo** — agreed, not started.
 - **decision needed** — waiting for the owner to choose.
 - **deferred** — consciously put off; revisit later.
-- **done** — finished (see the last section).
+- **done** — finished (see the last sections).
 
 ## 1. Small cleanup
 
@@ -75,10 +75,11 @@ The first two items were moved to the top of this table on 12-20, after the repo
 
 | Item | Status | Background |
 |---|---|---|
-| Make the repository public | done (12-18, owner decision) | owner decision 12-18: the commit history is not rewritten; only commits from now on use the GitHub noreply address |
-| Publish to PyPI as `fleetdeck-mcp` (the name was free when the project was renamed — check again before publishing) | decision needed — name free as of 12-20, publish with v0.1.0 (branch `release/v0.1.0`) | [NOTES.md, renamed to fleetdeck](NOTES.md#12-11--renamed-to-fleetdeck) |
-| Relax the `mcp==1.30.0` pin to a range, after CI tests new `mcp` versions | pinned >=1.30,<2 for v0.1.0 | [README: Environment variables](README.md#environment-variables) (the pin is noted at the end of that section) |
-| Support mcp 2.x (FastMCP subclass in tools.py likely affected) | todo | 1.30.0 is the last 1.x release; v0.1.0 requires `mcp<2` |
+| Make the repository public | done (12-18, owner decision; public since 12-18) | owner decision 12-18: the commit history is not rewritten; only commits from now on use the GitHub noreply address |
+| Publish to PyPI as `fleetdeck-mcp` | done (0.1.0 and 0.1.1 on 12-20; from 0.1.1 on through `release.yml` on a `vX.Y.Z` tag) | [README: Releasing](README.md#releasing), [NOTES.md, renamed to fleetdeck](NOTES.md#12-11--renamed-to-fleetdeck) |
+| Relax the `mcp==1.30.0` pin to a range | done (12-20, v0.1.0: `mcp>=1.30,<2`; 2.x is the next item) | [README: Environment variables](README.md#environment-variables) (the pin is noted at the end of that section) |
+| Support mcp 2.x (FastMCP subclass in tools.py likely affected) | todo | 1.30.0 is the last 1.x release; fleetdeck requires `mcp<2` |
+| `release.yml` also creates the GitHub Release for the tag, with the tag's CHANGELOG section as its body | todo | proposed 12-21; today the Release page is made by hand, if at all |
 
 ## 7. Optional
 
@@ -143,3 +144,14 @@ Checked 12-12. Where each kind of Claude conversation runs, and whether it can r
 - (12-15) `close_cli_window` right after a reply ends: a completion watch whose answer is already done no longer blocks the close (branch `fix/close-after-reply`); tool counts in the docs updated to 15
 - (12-16) `cancel_task` checks the task's process start time before signalling, so a reused pid is never signalled (branch `fix/cancel-pid-reuse`)
 - (12-16) `send_to_session(sender=…)`: which conversation sent a message, shown in the window's transcript, `read_cli_session`, `get_reply` and `deck_status`; `sender_warning` for two senders on one window within 10 minutes (branch `feat/sender-label`)
+
+## 11. Done (12-20 – 12-21)
+
+- (12-20) Session read scope (`FLEETDECK_SESSION_SCOPE`) and tool-call log redaction (`FLEETDECK_LOG_ARGS`, default `redact`) — details in [§5](#5-hardening) (branches `feat/read-scope-log-redact`, `feat/log-args-default-redact`)
+- (12-20) One Ctrl+C / SIGTERM ends the server at once, without a traceback, by the signal's default action (branch `fix/clean-ctrl-c-exit`)
+- (12-20) Run in a terminal, `fleetdeck-mcp` prints how to register it with a client and a one-line self-check, then exits; `--stdio` serves anyway, `--version` and `--help` added
+- (12-20) Published to PyPI: 0.1.0 and 0.1.1
+- (12-20) Trusted Publishing workflow: `.github/workflows/release.yml` tests, builds and publishes on a `vX.Y.Z` tag (OIDC, no stored token)
+- (12-20) Ptyxis: windows fleetdeck opens show their tab bar (`--tab-with-profile= --new-window`; relies on undocumented Ptyxis behaviour) (branch `fix/ptyxis-tabbar`)
+- (12-21) `FLEETDECK_PLACEMENT` (`tab` / `window`): `open_cli_window`'s placement when the call omits it; also the way around the Ptyxis fix if it breaks again (branch `release/v0.1.2`)
+- (12-21) GitHub Actions on Node.js 24 releases, pinned by SHA: checkout v7.0.1, setup-uv v10.4.2, upload-artifact v7.0.2, download-artifact v8.0.2 (branch `release/v0.1.2`)
