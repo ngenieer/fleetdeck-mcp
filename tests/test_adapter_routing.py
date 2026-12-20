@@ -277,7 +277,9 @@ def test_deck_rows_open_waiting_closed_and_no_transcript(monkeypatch):
     transcript(gone, extra=[{"type": "custom-title", "customTitle": "old one"}])
     d = tools.deck_status(include_recent_closed=5)
     rows = {r["session_id"]: r for r in d["windows"]}
-    assert list(rows[a]) == DECK_KEYS and rows[a]["state"] == "waiting_for_approval"
+    assert list(rows[a]) == [*DECK_KEYS, "approve_in_window"] and rows[a]["state"] == "waiting_for_approval"
+    assert rows[a]["approve_in_window"]["remote_control"] is True and "Code tab" in rows[a]["approve_in_window"]["note"]
+    assert "approve_in_window" not in rows[fresh] and "approve_in_window" not in rows[gone]
     assert rows[a]["waiting_for"] == "permission prompt" and rows[a]["remote_control"] is True
     assert rows[a]["last_instruction"] == "deploy it" and rows[a]["instruction_from"] == "user"
     assert rows[fresh]["state"] == "idle" and rows[fresh]["last_instruction"] is None
