@@ -67,7 +67,11 @@ def test_every_adapter():
 
     A = terminals._terminal_argv
     check("ptyxis tab", A("ptyxis", WD, TITLE, CMD, "tab", running=yes)[0][:6] == ["ptyxis", "--tab", "-d", WD, "-T", TITLE])
-    check("ptyxis window", A("ptyxis", WD, TITLE, CMD, "tab", running=no)[0][1] == "--new-window")
+    # a plain `--new-window -- CMD` window keeps its tab bar hidden when tabs are added later (Ptyxis 50, 12-20)
+    for place, run in (("tab", no), ("window", yes)):
+        check(f"ptyxis {place} window: regular window with a tab bar",
+              A("ptyxis", WD, TITLE, CMD, place, running=run)[0][:7]
+              == ["ptyxis", "--tab-with-profile=", "--new-window", "-d", WD, "-T", TITLE])
     check("gnome-terminal tab", A("gnome-terminal", WD, TITLE, CMD, "tab", running=yes)[0][:4]
           == ["gnome-terminal", "--tab", f"--working-directory={WD}", f"--title={TITLE}"])
     check("konsole tab / window", A("konsole", WD, TITLE, CMD, "tab", running=yes)[0][:2] == ["konsole", "--new-tab"]

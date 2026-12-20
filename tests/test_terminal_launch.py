@@ -207,8 +207,9 @@ def test_ptyxis_not_running_is_started_through_dbus(launch):
     r = _open()
     assert launch["activated"] and launch["activated"][0][0] == "org.gnome.Ptyxis"
     argv, kw = launch["popen"][-1]
-    assert argv[:3] == ["systemd-run", "--user", "--scope"] and argv[argv.index("ptyxis") + 1] == "--new-window", \
-        "a freshly activated service has no window: open a window, not a tab"
+    i = argv.index("ptyxis")
+    assert argv[:3] == ["systemd-run", "--user", "--scope"] and argv[i + 1:i + 3] == ["--tab-with-profile=", "--new-window"], \
+        "a freshly activated service has no window: open a (regular, tab-bar-showing) window, not a tab"
     assert r["opened_as"] == "window" and r["terminal"] == "ptyxis" and "tab_note" not in r
     env = kw["env"]
     assert env["LANG"] == "ko_KR.UTF-8" and "VIRTUAL_ENV" not in env and "FLEETDECK_X" not in env and env["PATH"] == "/usr/bin"

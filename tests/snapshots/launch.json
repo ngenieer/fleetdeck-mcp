@@ -208,6 +208,7 @@
  "ptyxis_activated": {
   "argv": [
    "ptyxis",
+   "--tab-with-profile=",
    "--new-window",
    "-d",
    "<tmp>/work",
@@ -240,6 +241,7 @@
     "mcp_servers": [],
     "argv": [
      "ptyxis",
+     "--tab-with-profile=",
      "--new-window",
      "-d",
      "<tmp>/work",
@@ -315,6 +317,7 @@
  "ptyxis_activation_failed": {
   "argv": [
    "ptyxis",
+   "--tab-with-profile=",
    "--new-window",
    "-d",
    "<tmp>/work",
@@ -347,6 +350,7 @@
     "mcp_servers": [],
     "argv": [
      "ptyxis",
+     "--tab-with-profile=",
      "--new-window",
      "-d",
      "<tmp>/work",

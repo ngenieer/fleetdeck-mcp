@@ -83,7 +83,12 @@ def _terminal_argv(adapter: str, wd: str, title: str, cmd: list[str], placement:
     tab_proc = _TERMINAL_TAB_PROC.get(adapter)
     as_tab = placement == "tab" and bool(tab_proc) and running(tab_proc)
     if adapter == "ptyxis":
-        return ["ptyxis", "--tab" if as_tab else "--new-window", "-d", wd, "-T", title, "--", *cmd], as_tab
+        # A new window is opened as "--tab-with-profile= --new-window", not plain "--new-window": Ptyxis 50 makes
+        # `--new-window -- CMD` a command window whose tab bar stays hidden even after more tabs are added to it, so
+        # later fleetdeck tabs looked like they replaced the earlier one (seen 12-20). The profile option makes it a
+        # regular window; an empty profile UUID means the default profile.
+        place = ["--tab"] if as_tab else ["--tab-with-profile=", "--new-window"]
+        return ["ptyxis", *place, "-d", wd, "-T", title, "--", *cmd], as_tab
     if adapter == "gnome-terminal":
         return (["gnome-terminal", "--tab" if as_tab else "--window", f"--working-directory={wd}",
                  f"--title={title}", "--", *cmd], as_tab)
