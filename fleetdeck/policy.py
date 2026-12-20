@@ -9,14 +9,12 @@ import json
 import os
 import re
 import shlex
-import shutil
-import subprocess
 import time
 from pathlib import Path
 
 from mcp.server.fastmcp import Context
 
-from . import state
+from . import dialogs, state
 
 # bypassPermissions is left out on purpose: in non-interactive mode it would open every tool without approval.
 ALLOWED_MODES = {"acceptEdits", "auto", "manual", "dontAsk", "plan"}
@@ -562,52 +560,39 @@ def _native_env() -> dict:
 
 
 def _native_dialog_available() -> bool:
+    """A desktop dialog program (dialogs.pick: FLEETDECK_DESKTOP_DIALOG, else zenity → kdialog → yad) and a display."""
     env = _native_env()
-    return bool(shutil.which("zenity")) and bool(env.get("WAYLAND_DISPLAY") or env.get("DISPLAY"))
+    return bool(dialogs.pick()) and bool(env.get("WAYLAND_DISPLAY") or env.get("DISPLAY"))
 
 
 def _native_choose(opts: list[dict], suggested: dict | None, message: str) -> tuple[str, dict | None]:
     """Let the user pick the receiving window in a desktop dialog. → ("accept"|"cancel"|"timeout"|"error", chosen window)"""
-    import html
+    prog = dialogs.pick()
+    if prog is None:
+        return "error", None
     preview = message if len(message) <= 400 else message[:400] + " …"
     home = str(Path.home())
-    cmd = ["zenity", "--list", "--radiolist",
-           "--title=Claude: send a message to another Claude Code window",
-           "--text=" + "Claude wants to send the message below to another window. <b>Pick the receiving window and press 'Send'</b>.\n\n"
-                       f"<tt>{html.escape(preview)}</tt>",  # the suggested window is preselected in the list, so it isn't repeated here
-           "--column=Pick", "--column=Window name", "--column=App", "--column=Working folder",
-           "--column=Recent input (typed / received)", "--column=Status", "--column=key",
-           "--print-column=7", "--hide-column=7", "--width=1150", "--height=460",
-           "--ok-label=Send", "--cancel-label=Don't send", f"--timeout={state.NATIVE_TIMEOUT}"]
-    for i, o in enumerate(opts):
-        cmd += ["TRUE" if suggested is not None and o is suggested else "FALSE",
-                (o.get("window_name") or "(no name)").strip(), o.get("host") or "?",
-                (o.get("window_cwd") or "?").replace(home, "~"),
-                o.get("recent_display") or "",
-                {"busy": "working", "waiting": "awaiting confirmation",
-                 "shell": "background work"}.get(o.get("window_status") or "", "idle"),
-                str(i)]  # hidden column: the item's index
+    rows = []
+    for o in opts:
+        rows.append((suggested is not None and o is suggested,
+                     [(o.get("window_name") or "(no name)").strip(), o.get("host") or "?",
+                      (o.get("window_cwd") or "?").replace(home, "~"), o.get("recent_display") or "",
+                      {"busy": "working", "waiting": "awaiting confirmation",
+                       "shell": "background work"}.get(o.get("window_status") or "", "idle")]))
+    # the suggested window is preselected in the list, so it isn't repeated in the text
+    cmd = dialogs.list_cmd(prog, "Claude: send a message to another Claude Code window",
+                           "Claude wants to send the message below to another window.",
+                           ["Window name", "App", "Working folder", "Recent input (typed / received)", "Status"], rows,
+                           "Send", "Don't send", state.NATIVE_TIMEOUT, emphasis="Pick the receiving window and press 'Send'.",
+                           quote=preview)
     t0 = time.monotonic()
-    try:
-        r = subprocess.run(cmd, env=_native_env(), capture_output=True, text=True, timeout=state.NATIVE_TIMEOUT + 10)
-    except (OSError, subprocess.TimeoutExpired) as e:
-        state._log("native_dialog_error", error=str(e))
-        return "error", None
-    elapsed = time.monotonic() - t0
-    state._log("native_dialog", rc=r.returncode, elapsed_s=round(elapsed, 1), out=r.stdout.strip()[:20])
-    if r.returncode != 0:
-        # With --timeout set, zenity 4.2.1 returns 5 (timeout) even for "Don't send" (observed 12-10).
-        # So decide by elapsed time rather than exit code: if it ended before the time limit, a person closed it.
-        if r.returncode in (1, 5) and elapsed < state.NATIVE_TIMEOUT - 1:
-            return "cancel", None
-        if r.returncode == 5:
-            return "timeout", None
-        if r.returncode == 1:
-            return "cancel", None
-        state._log("native_dialog_error", rc=r.returncode, stderr=r.stderr[-300:])
-        return "error", None
-    picked = r.stdout.strip().split("|")[0]
-    chosen = opts[int(picked)] if picked.isdigit() and int(picked) < len(opts) else None
+    action, out, rc = dialogs.run(prog, cmd, _native_env(), state.NATIVE_TIMEOUT)
+    state._log("native_dialog", program=prog, rc=rc, answer=action, elapsed_s=round(time.monotonic() - t0, 1),
+               out=out.strip()[:20])
+    if action != "accept":
+        return action, None
+    i = dialogs.picked_row(out)
+    chosen = opts[i] if i is not None and i < len(opts) else None
     return ("accept", chosen) if chosen else ("cancel", None)
 
 
@@ -669,19 +654,13 @@ def _close_refusal(opt: dict, entry: dict | None, force: bool, opened: dict) -> 
 
 
 def _native_confirm(title: str, text: str, ok: str, cancel: str) -> str:
-    """Yes/no desktop dialog. → "accept" | "cancel" | "timeout" | "error" (same timing rules as _native_choose)."""
-    import html
-    cmd = ["zenity", "--question", f"--title={title}", "--text=" + html.escape(text), f"--ok-label={ok}",
-           f"--cancel-label={cancel}", "--width=520", f"--timeout={state.NATIVE_TIMEOUT}"]
-    t0 = time.monotonic()
-    try:
-        r = subprocess.run(cmd, env=_native_env(), capture_output=True, text=True, timeout=state.NATIVE_TIMEOUT + 10)
-    except (OSError, subprocess.TimeoutExpired) as e:
-        state._log("native_dialog_error", error=str(e))
+    """Yes/no desktop dialog (dialogs.pick). → "accept" | "cancel" | "timeout" | "error" (dialogs.answer evens out the
+    programs' exit codes and timeouts)."""
+    prog = dialogs.pick()
+    if prog is None:
         return "error"
-    elapsed = time.monotonic() - t0
-    if r.returncode == 0:
-        return "accept"
-    if r.returncode in (1, 5):
-        return "cancel" if elapsed < state.NATIVE_TIMEOUT - 1 else "timeout"
-    return "error"
+    cmd = dialogs.question_cmd(prog, title, text, ok, cancel, state.NATIVE_TIMEOUT)
+    action, _, rc = dialogs.run(prog, cmd, _native_env(), state.NATIVE_TIMEOUT)
+    if action == "error":
+        state._log("native_dialog_error", program=prog, rc=rc)
+    return action

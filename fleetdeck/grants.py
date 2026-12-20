@@ -7,9 +7,10 @@ opened with a grant profile — allows a matching command once and deletes the g
 - `git merge <source>` into the branch the window is on, compared on repository, current branch (`into`) and the
   source's tip commit pinned at the request (docs/grant-action.md §12).
 
-Standard library only, and nothing from the rest of the package: the hook starts for every Bash call in such a
-window, so it must start fast and must not depend on the server's settings (the window's environment has no
-FLEETDECK_* variables)."""
+Standard library only, and nothing from the rest of the package except fleetdeck.audit (standard library only too,
+no settings): the hook starts for every Bash call in such a window, so it must start fast and must not depend on the
+server's settings (the window's environment has no FLEETDECK_* variables). The hook's allow (grant used) and deny
+decisions also go to the approval audit record (fleetdeck/audit.py)."""
 
 from __future__ import annotations
 
@@ -24,6 +25,8 @@ import sys
 import time
 import uuid
 from pathlib import Path
+
+from fleetdeck import audit
 
 GRANT_TTL = 600  # seconds (owner decision G10)
 GIT_PUSH = "git_push"
@@ -749,6 +752,11 @@ def hook_main(argv: list[str] | None = None, stdin=None, stdout=None) -> int:
                          "action": d.get("action", GIT_PUSH), "remote": d.get("remote"), "branch": d.get("branch"),
                          **({"source": d.get("source"), "into": d.get("into")} if d.get("action") == GIT_MERGE else {}),
                          "reason": d["reason"]})
+        if d["decision"] in ("allow", "deny"):
+            audit.append(root, {"event": "grant_used" if d["decision"] == "allow" else "grant_denied",
+                                "kind": "grant", "action": d.get("action", GIT_PUSH),
+                                "window": {"session_id": sid, "cwd": data.get("cwd")}, "grant_id": d.get("grant_id"),
+                                "target": {k: d.get(k) for k in ("remote", "branch", "source", "into")}})
         out.write(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": d["decision"],
                                                      "permissionDecisionReason": d["reason"]}}) + "\n")
         return 0

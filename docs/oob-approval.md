@@ -230,7 +230,13 @@ so a stray Enter doesn't approve; its own timeout is the time left until the req
 
 ## 7a. The desktop dialog channel
 
-- Program: `zenity` (as for the window-choice dialog). Not installed → the channel is unavailable.
+- Program: `zenity`, `kdialog` or `yad` (as for the window-choice dialog; `fleetdeck/dialogs.py`): the first installed in
+  that order, or the one `FLEETDECK_DESKTOP_DIALOG` names (then only that one). None installed → the channel is
+  unavailable. `self_check` → `approval.desktop.program` / `program_setting`. Exit codes are evened out: Approve = 0
+  for all; Deny or closed = zenity 1, kdialog 1/2, yad 1/252; timed out = zenity 5, yad 70 (→ the request expires on
+  its own time). kdialog has no timeout option, so the dialog stays until the watcher closes it at expiry or when
+  another channel answers. Added 12-21 (ROADMAP §5); kdialog and yad are checked with fakes only, not on a real
+  desktop.
 - Environment: the MCP client may start the server without `WAYLAND_DISPLAY` / `DISPLAY` / `DBUS_SESSION_BUS_ADDRESS`
   (observed 2026-12-15: the server started by the Desktop app has none of them). As for the window-choice dialog, the
   server fills them in from the user session (`$XDG_RUNTIME_DIR/wayland-*`, `/tmp/.X11-unix/X0`, `$XDG_RUNTIME_DIR/bus`;
@@ -335,6 +341,24 @@ The tool waits up to `FLEETDECK_APPROVAL_WAIT` seconds (default 45, max 55) and 
 Later: `deck_status` rows and `get_reply` carry `approval: {request_id, kind, status, match_code, expires_in_s |
 decided_via, detail}` while a request for that window is pending or was decided in the last 10 minutes (D7). The
 window is not told about a Deny (D8).
+
+### 11a. Audit record (built 12-21)
+
+Every request and its outcome is also appended to `<state>/audit/approvals.jsonl` (folder 0700, file 0600;
+`fleetdeck/audit.py`), kept across restarts and the one-day sweep of request records:
+
+| `event` | Written by | Fields besides `at`/`ts` |
+|---|---|---|
+| `requested` | `ApprovalService.create`; `grant_action` in client-approval / elicitation mode | `request_id`, `kind`, `action` (`git_push` / `git_merge` / `close_window_force`), `window` {session_id, window_name, cwd}, `sender` {sender, client}, `target` {remote, branch \| source, into}, `channels` reached |
+| `decided` | every path out of pending (`ApprovalService._finish`, no channel reached, startup orphans) | the same, plus `outcome` (`approved` / `denied` / `timeout` / `approved_not_done` / `expired`), `channel` (`phone` / `desktop` / `client-approval` / `elicitation`, when one decided), `reason` (`restart`, `replaced`, `channel_error`, … or why an approved action wasn't done), `grant_id` |
+| `grant_used` / `grant_denied` | the grant hook (allow with a grant / deny) | `window` {session_id, cwd}, `action`, `target`, `grant_id` |
+| `grant_unused` | the server, when an approved grant ran out unused | as `decided`, without `outcome` |
+
+`sender` is the label the requesting conversation passes as `grant_action(sender=…)` / `close_cli_window(sender=…)`
+plus the MCP client name — not verified. Every entry passes a field whitelist: no token, chat id, remote URL, match
+code, nonce, message text or command text. Past 256 KB the file is renamed to `approvals.jsonl.1` (replacing the older
+one). A failed write is logged and never changes an outcome. `self_check → approval.audit` shows the file and a
+summary of the last 5 entries (there is no separate tool).
 
 ## 12. Threat model
 

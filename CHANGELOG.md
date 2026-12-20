@@ -15,6 +15,23 @@ and the project uses [Semantic Versioning](https://semver.org/).
   telling the client to ask the user to approve, deny or answer in that window (or in the Claude app's Code tab when Remote Control is on),
   with the window's host, name, folder, Remote Control flag and, for Ptyxis / GNOME Terminal / tmux, how to find the
   tab. fleetdeck still never sends an approval itself.
+- Approval audit record: `grant_action` and `close_cli_window(force=true)` requests and their outcomes (approved,
+  denied, timeout, expired, approved but not done; the deciding channel: phone, desktop, client-approval or
+  elicitation), and the grant hook's allow/deny, are appended to `<state>/audit/approvals.jsonl` (0600). Each entry has
+  the time, request id, action, target window (session id, name, folder), the asking conversation's label and the
+  channel — never a token, chat id, remote URL, match code or message text. Rotated to `.1` past 256 KB.
+  `self_check` → `approval.audit` shows the file and the last 5 entries.
+- Desktop dialogs without zenity: the window-choice, close-confirmation and approval dialogs use the first installed of
+  `zenity`, `kdialog` (KDE) and `yad`, or the one `FLEETDECK_DESKTOP_DIALOG` names (`auto` by default; an unknown
+  value counts as `auto`). Exit codes and timeouts are evened out per program (kdialog has no timeout: fleetdeck ends
+  it at the deadline). `self_check` shows the program in use (`approval.desktop.program`) and the setting
+  (`config.desktop_dialog`).
+- `grant_action` and `close_cli_window` take an optional `sender` label (as `send_to_session`), recorded in the audit
+  record with the client name.
+
+### Changed
+
+- `self_check` `known_good_version` is now 2.1.353 (the format checks passed on that Claude Code version, 12-21).
 
 ### Removed
 
