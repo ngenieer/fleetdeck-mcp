@@ -1817,7 +1817,6 @@
       "format": "ok: last confirmed on 2.1.345"
      }
     },
-    "socket_delivery": "moved to delivery (inbox-socket details: delivery.socket); this pointer will be removed",
     "state_dir_writable": true,
     "status": "ok",
     "effects": {

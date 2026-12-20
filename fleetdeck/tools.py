@@ -1762,7 +1762,6 @@ def self_check(ctx: Context | None = None) -> dict:
         out["delivery"] = delivery.health()
     except Exception as e:  # noqa: BLE001 — informational only
         out["delivery"] = {"status": f"check failed ({type(e).__name__})"}
-    out["socket_delivery"] = "moved to delivery (inbox-socket details: delivery.socket); this pointer will be removed"
     try:
         state.STATE_DIR.mkdir(parents=True, exist_ok=True)
         (state.STATE_DIR / ".w").write_text("x")

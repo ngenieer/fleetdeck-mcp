@@ -221,9 +221,10 @@ id; and `msg_id`, `held_for_approval` (neutral already). Tests check that `tools
 helpers and goes through `delivery.deliver`.
 
 **Compatibility** (owner asked for a judgment): results are read by models, not programs, so the two result keys
-were renamed without aliases (README notes the old names). `self_check` keeps a one-line pointer at
-`socket_delivery` ("moved to delivery …") for a release, since older notes and conversations name it; the full
-structure isn't duplicated. `FLEETDECK_DELIVERY=socket` keeps working indefinitely (one line of code; users set it in
+were renamed without aliases (README notes the old names). `self_check` kept a one-line pointer at
+`socket_delivery` ("moved to delivery …") for a release, since older notes and conversations named it; the full
+structure wasn't duplicated. The pointer was removed after the 0.1.x releases (2026-12-21, branch
+`feat/hardening-1`); only `delivery` remains. `FLEETDECK_DELIVERY=socket` keeps working indefinitely (one line of code; users set it in
 their client config).
 
 **Adding an official transport now**: a new branch in `claude._deliver` (and a health part in

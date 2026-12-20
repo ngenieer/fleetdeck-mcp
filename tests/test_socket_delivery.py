@@ -295,7 +295,7 @@ def test_self_check():
           and sc["windows"][0]["version"] == "2.1.345" and "send_to_session" in d["affects"])
     check("effects take the adapter's neutral summary", full["effects"]["send_to_session"] == d["summary"]
           and "fallback" in d["summary"])
-    check("the old section name points to the new one", "moved to delivery" in full["socket_delivery"])
+    check("the old section name is gone (pointer removed after 0.1.x)", "socket_delivery" not in full)
     registry(peerProtocol=2)
     d = tools.self_check()["delivery"]
     check("self_check flags windows that will use the helper", d["socket"]["socket_usable"] == 0 and "unavailable" in d["status"]
