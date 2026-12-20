@@ -1,0 +1,31 @@
+# Changelog
+
+All notable changes to this project are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and the project uses [Semantic Versioning](https://semver.org/).
+
+## [0.1.0] - unreleased
+
+First public release on PyPI as `fleetdeck-mcp` (Linux only, alpha).
+
+### Added
+
+- MCP server (`fleetdeck-mcp`) that lets one conversation direct several local Claude Code sessions: `run_task` /
+  `get_task` / `cancel_task`, `list_cli_sessions`, `read_cli_session`, `send_to_session` (via Claude Code's inbox
+  socket, helper session as fallback), `get_reply`, `open_cli_window`, `close_cli_window`, `deck_status`, `self_check`
+  and more.
+- Terminal adapters: Ptyxis, GNOME Terminal, Konsole, kitty, WezTerm, Alacritty, foot, xterm, tmux and a custom template;
+  optional Remote Control for new windows.
+- Settings profiles for opened windows; windows start with `--strict-mcp-config` and get MCP servers only from their profile.
+- Security policy: allowed roots, refused broad `allowed_tools` rules, no bypass mode.
+- One-time grants (`grant_action`: `git_push`, `git_merge`) with out-of-band owner approval (desktop dialog, Telegram
+  bot) and the `fleetdeck-grant-hook` entry point.
+- Completion notifications (desktop, ntfy, Telegram, webhook).
+- Sender labels for `send_to_session` messages and for `open_cli_window`'s first instruction.
+- `FLEETDECK_SESSION_SCOPE` to limit which sessions can be read, and `FLEETDECK_LOG_ARGS` (default `redact`) for
+  tool-call logging.
+- Agent adapter interface (`fleetdeck/agents/`) with the Claude Code adapter.
+
+### Changed
+
+- Renamed from `claude-cli-mcp` to fleetdeck; old `CLAUDE_CLI_MCP_*` variables and `server.py` still work for now.
+- Dependency `mcp` relaxed from `==1.30.0` to `>=1.30,<2`.

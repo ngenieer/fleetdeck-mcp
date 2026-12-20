@@ -5,3 +5,6 @@ tests/snapshots/*.actual.json
 .pytest_cache/
 .ruff_cache/
 .claude/
+dist/
+build/
+*.egg-info/

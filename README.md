@@ -262,7 +262,20 @@ The other tools (`run_task`, `get_task`, `list_cli_sessions`, `read_cli_session`
 
 ### Get the server
 
-Run straight from GitHub with `uvx` (nothing to clone):
+fleetdeck is on PyPI as **`fleetdeck-mcp`** (not `fleetdeck`, which is an unrelated package). Run it with `uvx` (nothing to install by hand):
+
+```sh
+uvx fleetdeck-mcp
+```
+
+Or install it with pip (into a virtual environment, or with `pipx install fleetdeck-mcp`):
+
+```sh
+pip install fleetdeck-mcp
+fleetdeck-mcp
+```
+
+The latest unreleased code, straight from GitHub:
 
 ```sh
 uvx --from git+https://github.com/ngenieer/fleetdeck-mcp fleetdeck-mcp
@@ -286,7 +299,7 @@ Edit `~/.config/Claude/claude_desktop_config.json`:
   "mcpServers": {
     "fleetdeck": {
       "command": "<path-to-uvx>",
-      "args": ["--from", "git+https://github.com/ngenieer/fleetdeck-mcp", "fleetdeck-mcp"],
+      "args": ["fleetdeck-mcp"],
       "env": {
         "FLEETDECK_CWD": "<your-projects-folder>"
       }
@@ -295,7 +308,7 @@ Edit `~/.config/Claude/claude_desktop_config.json`:
 }
 ```
 
-Or, from a local checkout:
+If you installed it with pip, set `"command"` to the absolute path of the `fleetdeck-mcp` executable (`which fleetdeck-mcp`) and leave out `"args"`. Or, from a local checkout:
 
 ```json
 {
@@ -313,7 +326,7 @@ Use absolute paths for `command` (find them with `which uv` / `which uvx`, e.g. 
 ### Register with Claude Code
 
 ```sh
-claude mcp add fleetdeck -- uvx --from git+https://github.com/ngenieer/fleetdeck-mcp fleetdeck-mcp
+claude mcp add fleetdeck -- uvx fleetdeck-mcp
 # or from a local checkout:
 claude mcp add fleetdeck -- uv run --directory <path-to-repo> fleetdeck-mcp
 ```
@@ -365,7 +378,7 @@ Add `--scope user` to make it available in every project, and `-e NAME=value` to
 | `FLEETDECK_WEBHOOK_TOKEN` | — | Sent as `Authorization: Bearer <token>` (optional). |
 | `FLEETDECK_NO_FALLBACK` | unset | If set, never use the `ListAgents` fallback when the registry format is broken (used by the tests). |
 
-Dependencies are pinned to `mcp==1.30.0` (`uv.lock`).
+The `mcp` dependency is `>=1.30,<2` (`uv.lock` pins the tested version); `mcp` 2.x is not supported yet.
 
 ## License
 
