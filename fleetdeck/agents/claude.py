@@ -1884,7 +1884,7 @@ def _rc_registered(sid: str, wait: float = 8.0) -> bool:
         time.sleep(0.5)
 
 
-KNOWN_GOOD_CLI_VERSION = "2.1.345"  # Claude Code version against which the transcript/registry formats were last verified
+KNOWN_GOOD_CLI_VERSION = "2.1.353"  # Claude Code version against which the transcript/registry formats were last verified (12-21: self_check format checks ok)
 
 
 def _cli_version() -> str | None:

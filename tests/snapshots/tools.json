@@ -1589,8 +1589,8 @@
   "isError": false,
   "content": [
    {
-    "cli_version": "2.1.345",
-    "known_good_version": "2.1.345",
+    "cli_version": "2.1.353",
+    "known_good_version": "2.1.353",
     "cli_version_changed": false,
     "claude_binary": true,
     "claude_binary_path": {
@@ -1832,7 +1832,7 @@
       "windows": [
        {
         "window_name": "background window",
-        "version": "2.1.345",
+        "version": "2.1.353",
         "peer_protocol": 1,
         "socket_ok": true,
         "listening": true
@@ -1840,7 +1840,7 @@
       ],
       "last_confirmed": {
        "at": "<time>",
-       "version": "2.1.345"
+       "version": "2.1.353"
       },
       "recent": {
        "confirmed": 1,
@@ -1848,7 +1848,7 @@
        "write_failed": 0,
        "held": 0
       },
-      "format": "ok: last confirmed on 2.1.345"
+      "format": "ok: last confirmed on 2.1.353"
      }
     },
     "state_dir_writable": true,

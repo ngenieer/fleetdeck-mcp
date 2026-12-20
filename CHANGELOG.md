@@ -29,6 +29,10 @@ and the project uses [Semantic Versioning](https://semver.org/).
 - `grant_action` and `close_cli_window` take an optional `sender` label (as `send_to_session`), recorded in the audit
   record with the client name.
 
+### Changed
+
+- `self_check` `known_good_version` is now 2.1.353 (the format checks passed on that Claude Code version, 12-21).
+
 ### Removed
 
 - `self_check.socket_delivery`, the one-line pointer to the `delivery` section kept since the rename (12-15), now
