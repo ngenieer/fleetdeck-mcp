@@ -288,7 +288,10 @@ git clone https://github.com/ngenieer/fleetdeck-mcp <path-to-repo>
 uv run --directory <path-to-repo> fleetdeck-mcp
 ```
 
-The server speaks MCP over stdio, so normally your MCP client starts it — see below. Started by hand, it just waits for input.
+The server speaks MCP over stdio, so normally your MCP client starts it — see below. Started by hand in a terminal,
+it sits there waiting for input, and that is normal. If you press Enter you get an "Invalid JSON" error from the MCP
+SDK, because a blank line isn't an MCP message. Press Ctrl+C once to stop it. Tasks it started and windows it opened
+keep running.
 
 ### Register with Claude Desktop (Linux)
 

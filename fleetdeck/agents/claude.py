@@ -149,12 +149,15 @@ def _start(prompt: str, cwd: str | None, permission_mode: str | None,
     # in _procs (returncode set), so _is_running keeps trusting the Popen object rather than a pid that could be
     # reused; the result itself is in stdout.json, written by the task, so reaping loses nothing.
     terminals._reap_in_background(p)
-    (d / "meta.json").write_text(json.dumps({
+    # temp name + rename: a server stopped mid-write (Ctrl+C ends it at once) leaves no half-written meta.json
+    tmp = d / "meta.json.tmp"
+    tmp.write_text(json.dumps({
         "pid": p.pid, "proc_start": proc_start, "cwd": cwd, "prompt": prompt,
         "started_at": datetime.now().isoformat(timespec="seconds"),
         "started_ts": time.time(), "permission_mode": permission_mode,
         "allowed_tools": allowed_tools, "resume_session_id": resume_session_id,
     }, ensure_ascii=False, indent=1))
+    os.replace(tmp, d / "meta.json")
     return task_id
 
 

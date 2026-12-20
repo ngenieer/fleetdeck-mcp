@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import signal
 import sys
 import time
 import uuid
@@ -1792,8 +1793,28 @@ def _startup_check() -> None:
         state._log("startup_self_check_error", error=f"{type(e).__name__}: {e}")
 
 
+def _die_by_signal(signum: int, _frame=None) -> None:
+    """End the process at once on SIGINT/SIGTERM, without a traceback, and the conventional way: by that signal's
+    default action, so a parent shell sees "killed by SIGINT" (status 130/143) and stops a script or loop as it should.
+
+    A graceful shutdown can't work here: the MCP SDK reads stdin with anyio.wrap_file, i.e. in a non-daemon AnyIO
+    worker thread blocked in readline(). Cancelling waits for that read and interpreter exit joins that thread, so
+    Ctrl+C had to be pressed again and printed two tracebacks. Nothing is lost by skipping the cleanup: run_task
+    children run in their own session and write their own results, opened windows are separate processes, and state
+    files are written to a temporary name and renamed into place."""
+    signal.signal(signum, signal.SIG_DFL)
+    os.kill(os.getpid(), signum)
+    os._exit(128 + signum)  # only if the signal somehow didn't end the process
+
+
 def main() -> None:
-    """Console entry point (`fleetdeck-mcp`): run the startup self-check in the background and serve over stdio."""
+    """Console entry point (`fleetdeck-mcp`): run the startup self-check in the background and serve over stdio.
+    Ctrl+C or SIGTERM ends it at once (_die_by_signal); stdin closing (the client went away) ends it normally."""
     import threading
+    for sig in (signal.SIGINT, signal.SIGTERM):  # before mcp.run(): asyncio keeps a handler that isn't the default
+        signal.signal(sig, _die_by_signal)
     threading.Thread(target=_startup_check, daemon=True).start()
-    mcp.run()
+    try:
+        mcp.run()
+    except KeyboardInterrupt:  # a Ctrl+C that came before the handler was installed
+        _die_by_signal(signal.SIGINT)

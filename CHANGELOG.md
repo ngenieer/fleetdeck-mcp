@@ -3,6 +3,16 @@
 All notable changes to this project are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- Stopping a server started by hand (`uvx fleetdeck-mcp`) needed several Ctrl+C presses and printed two
+  `KeyboardInterrupt` tracebacks, because the MCP SDK reads stdin in a non-daemon worker thread. Now one Ctrl+C or
+  SIGTERM ends it at once with no traceback: it dies by that signal, so shells show 130 / 143. stdin closing still
+  exits with 0. Running `run_task` processes and opened windows are left running, as before. A task's `meta.json` is
+  now written to a temporary file and renamed into place, so an interrupted write can't leave it half-written.
+
 ## [0.1.0] - 2026-12-20
 
 First public release on PyPI as `fleetdeck-mcp` (Linux only, alpha).
