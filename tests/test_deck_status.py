@@ -129,7 +129,10 @@ def test_approval_hint_says_where_to_approve():
     assert "never sends the approval" in h["note"]
     hr = w["needs ok rc"]["approve_in_window"]
     assert hr["remote_control"] is True and "Code tab" in hr["note"]
-    assert "approve_in_window" not in w["asks"] and "approve_in_window" not in w["busy"]
+    hq = w["asks"]["approve_in_window"]
+    assert hq["window_name"] == "asks" and "answer it in" in hq["note"] and "permission prompt" not in hq["note"]
+    assert "never answers on the user's behalf" in hq["note"] and "Code tab" not in hq["note"]
+    assert "approve_in_window" not in w["busy"]
 
 
 def test_no_tool_output_and_short_reply():

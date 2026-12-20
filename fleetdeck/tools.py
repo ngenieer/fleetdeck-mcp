@@ -1288,16 +1288,22 @@ def _deck_row(w: base.Session, now: float, watched: set[str]) -> dict:
 
 
 def _approve_here(state_: str, name: str | None, host: str | None, cwd: str | None, rc: bool) -> dict:
-    """{"approve_in_window": …} for a window stopped on a permission prompt: tell the user to answer it in that window
+    """{"approve_in_window": …} for a window stopped on a permission prompt or a question (waiting_for_approval /
+    waiting_for_user): tell the user to answer it in that window
     (or, with Remote Control, in the Claude app's Code tab), and where the window is. fleetdeck never approves itself."""
-    if state_ != "waiting_for_approval":
+    if state_ not in ("waiting_for_approval", "waiting_for_user"):
         return {}
     label = f'"{name}"' if name else "that window"
     where = f"the terminal window/tab {label}" + (f" ({host})" if host else "")
-    note = f"Stopped on a permission prompt. Ask the user to approve or deny it in {where}"
+    if state_ == "waiting_for_approval":
+        note = f"Stopped on a permission prompt. Ask the user to approve or deny it in {where}"
+    else:
+        note = f"Waiting for the user's answer (a question or choice in the window). Ask the user to answer it in {where}"
     if rc:
         note += f', or from the Claude app\'s Code tab / claude.ai/code, where Remote Control lists it as {label}'
-    note += ". fleetdeck never sends the approval itself; don't send it with send_to_session."
+    note += (". fleetdeck never sends the approval itself; don't send it with send_to_session."
+             if state_ == "waiting_for_approval" else
+             ". fleetdeck never answers on the user's behalf; don't send an approval or choice with send_to_session.")
     hint = {"note": note, "host": host, "window_name": name,
             "cwd": cwd.replace(str(Path.home()), "~", 1) if cwd else None, "remote_control": rc}
     h = (host or "").lower()
@@ -1335,8 +1341,8 @@ def deck_status(cwd_contains: str | None = None, include_recent_closed: int = 0)
     the sending conversation's label {sender, client}, not verified), since_instruction_s, reply_first_line
     (first line of the latest answer, ≤120 chars; no tool output), remote_control, fleetdeck_watch (a completion notice is pending); when present: turn_ended, grant, approval (a phone
     approval request for that window — pending, or decided in the last 10 minutes; only the server sees the answer),
-    approve_in_window (only for waiting_for_approval: {note, host, window_name, cwd, remote_control, find_tab?} — tell
-    the user to approve or deny in that window, or in the Claude app's Code tab when Remote Control is on; fleetdeck
+    approve_in_window (only for waiting_for_approval / waiting_for_user: {note, host, window_name, cwd, remote_control,
+    find_tab?} — tell the user to approve, deny or answer in that window, or in the Claude app's Code tab when Remote Control is on; fleetdeck
     never approves on the user's behalf, so never send an approval with send_to_session).
     - cwd_contains: only windows whose folder contains this text.
     - include_recent_closed: also list this many recently active sessions that are no longer open (max 20).
