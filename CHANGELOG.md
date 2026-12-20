@@ -13,6 +13,12 @@ and the project uses [Semantic Versioning](https://semver.org/).
   `placement` now defaults to null (meaning "use the server setting") instead of `"tab"`. If the Ptyxis tab-bar fix
   below breaks with a later Ptyxis, `FLEETDECK_PLACEMENT=window` is the way around it.
 
+### Changed
+
+- CI and release workflows: GitHub Actions moved to releases that run on Node.js 24, pinned by commit SHA
+  (checkout v7.0.1, setup-uv v10.4.2, upload-artifact v7.0.2, download-artifact v8.0.2). CI's checkout no longer
+  keeps the token in the git config (`persist-credentials: false`, as the release workflow already did).
+
 ### Fixed
 
 - Ptyxis: a window fleetdeck opened (when no Ptyxis window existed, or with `placement="window"`) never showed a tab
