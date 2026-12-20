@@ -40,7 +40,7 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.sdist]
 # Source, tests, user docs and examples only; dev notes (CLAUDE.md, NOTES.md, ROADMAP.md), CI config and uv.lock stay in the repository.
-only-include = ["fleetdeck_mcp.py", "server.py", "fleetdeck", "tests", "docs", "examples", "README.md", "CHANGELOG.md", "LICENSE", "pyproject.toml"]
+only-include = ["fleetdeck_mcp.py", "server.py", "fleetdeck", "scripts", "tests", "docs", "examples", "README.md", "CHANGELOG.md", "LICENSE", "pyproject.toml"]
 
 [tool.hatch.build.targets.wheel]
 only-include = ["fleetdeck_mcp.py", "fleetdeck"]
