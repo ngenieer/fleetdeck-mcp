@@ -88,9 +88,9 @@ def _session_scope_error(session_id: str | None) -> str:
             "resumed). Pick a session from list_cli_sessions or deck_status.")
 
 
-# What the server log keeps of each tool call's arguments (FLEETDECK_LOG_ARGS): "full" (default — the raw arguments,
-# as before), "redact" (long text arguments such as prompts and messages are replaced by their length and a short
-# hash) or "off" (only the argument names).
+# What the server log keeps of each tool call's arguments (FLEETDECK_LOG_ARGS): "redact" (default — long text
+# arguments such as prompts and messages are replaced by their length and a short hash), "full" (the raw arguments;
+# only when set explicitly — the default until 12-20) or "off" (only the argument names).
 LOG_ARGS_MODES = ("full", "redact", "off")
 _REDACT_KEYS = {"prompt", "message"}  # always reduced in "redact" mode, whatever their length
 _REDACT_MIN_CHARS = 120               # any other string argument this long is reduced too
@@ -98,7 +98,7 @@ _REDACT_MIN_CHARS = 120               # any other string argument this long is r
 
 def _log_args_mode() -> str:
     """FLEETDECK_LOG_ARGS. An unknown value counts as "redact": a typo must not put prompts in the log."""
-    v = os.environ.get("FLEETDECK_LOG_ARGS", "full").strip().lower() or "full"
+    v = os.environ.get("FLEETDECK_LOG_ARGS", "redact").strip().lower() or "redact"
     return v if v in LOG_ARGS_MODES else "redact"
 
 

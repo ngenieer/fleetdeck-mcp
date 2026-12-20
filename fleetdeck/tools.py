@@ -22,8 +22,8 @@ from .agents import base, delivery, registry
 class _LoggedFastMCP(FastMCP):
     """Log every tool call before argument validation: tool name, arguments, errors.
     (On 12-10 a Desktop call failed with no argument log — this records what actually arrived.)
-    FLEETDECK_LOG_ARGS decides how much of the arguments: full (raw, default) / redact (prompts, messages and other
-    long text as length + short hash) / off (argument names only) — policy._logged_args."""
+    FLEETDECK_LOG_ARGS decides how much of the arguments: redact (default: prompts, messages and other
+    long text as length + short hash) / full (raw, only when set explicitly) / off (argument names only) — policy._logged_args."""
 
     _caps_logged = False
 

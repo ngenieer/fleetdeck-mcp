@@ -1,5 +1,6 @@
-"""FLEETDECK_LOG_ARGS (ROADMAP §5): what the server log keeps of each tool call's arguments — full (raw, the default),
-redact (prompts, messages and other long text as length + short hash) or off (argument names only). self_check's
+"""FLEETDECK_LOG_ARGS (ROADMAP §5): what the server log keeps of each tool call's arguments — redact (prompts, messages and
+other long text as length + short hash; the default since 12-20), full (raw, only when set explicitly) or off
+(argument names only). self_check's
 config shows the mode and where it came from.
 
     uv run pytest tests/test_log_args.py
@@ -51,12 +52,20 @@ def calls(monkeypatch):
     return call
 
 
-def test_default_is_full_raw_arguments(calls):
+def test_unset_means_redact(calls):
     rec = calls(None)
-    assert rec == {"tool": "suggest_window_setup", "args": {"prompt": SECRET}}
+    assert SECRET not in json.dumps(rec)
+    want = f"<redacted: {len(SECRET)} chars, sha256 {hashlib.sha256(SECRET.encode()).hexdigest()[:12]}>"
+    assert rec == {"tool": "suggest_window_setup", "args": {"prompt": want}}
 
 
-def test_full(calls):
+@pytest.mark.parametrize("raw", ["", "   "])
+def test_empty_value_means_redact(raw, monkeypatch):
+    monkeypatch.setenv("FLEETDECK_LOG_ARGS", raw)
+    assert policy._log_args_mode() == "redact"
+
+
+def test_full_only_when_set_explicitly(calls):
     assert calls("full")["args"] == {"prompt": SECRET}
 
 
@@ -101,13 +110,13 @@ def test_call_error_still_logged_without_arguments(calls, monkeypatch):
 
 
 @pytest.mark.parametrize("mode,from_", [(None, "default"), ("redact", "FLEETDECK_LOG_ARGS"),
-                                        ("off", "FLEETDECK_LOG_ARGS")])
+                                        ("full", "FLEETDECK_LOG_ARGS"), ("off", "FLEETDECK_LOG_ARGS")])
 def test_self_check_reports_log_args(mode, from_, monkeypatch):
     if mode:
         monkeypatch.setenv("FLEETDECK_LOG_ARGS", mode)
     else:
         monkeypatch.delenv("FLEETDECK_LOG_ARGS", raising=False)
-    assert tools.self_check()["config"]["log_args"] == {"value": mode or "full", "from": from_}
+    assert tools.self_check()["config"]["log_args"] == {"value": mode or "redact", "from": from_}
 
 
 def test_self_check_notes_an_unknown_value(monkeypatch):

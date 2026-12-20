@@ -1698,7 +1698,7 @@
       "from": "default"
      },
      "log_args": {
-      "value": "full",
+      "value": "redact",
       "from": "default"
      },
      "default_cwd": {
