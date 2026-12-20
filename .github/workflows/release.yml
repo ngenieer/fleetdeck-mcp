@@ -1,6 +1,7 @@
 name: Release
 
-# Pushing a vX.Y.Z tag tests, builds and publishes to PyPI through Trusted Publishing (OIDC; no tokens or secrets).
+# Pushing a vX.Y.Z tag tests, builds and publishes to PyPI through Trusted Publishing (OIDC; no tokens or secrets),
+# then creates the GitHub Release from the CHANGELOG.
 # PyPI trusted publisher: owner ngenieer, repository fleetdeck-mcp, workflow release.yml, environment pypi.
 
 on:
@@ -61,3 +62,29 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
       - name: Publish to PyPI (trusted publishing)
         run: uv publish --trusted-publishing always
+
+  # Only after the PyPI upload succeeded: the GitHub Release for the tag, its body = the version's CHANGELOG section
+  # plus a PyPI link (scripts/release_notes.py). No assets. If a release for the tag already exists, only its body is
+  # updated. Uses the run's own token only.
+  github-release:
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Create or update the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          notes="$RUNNER_TEMP/release-notes.md"
+          python3 scripts/release_notes.py "$TAG" > "$notes"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --notes-file "$notes"
+          else
+            gh release create "$TAG" --title "fleetdeck $TAG" --notes-file "$notes" --verify-tag
+          fi

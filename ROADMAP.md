@@ -79,7 +79,7 @@ The first two items were moved to the top of this table on 12-20, after the repo
 | Publish to PyPI as `fleetdeck-mcp` | done (0.1.0 and 0.1.1 on 12-20; from 0.1.1 on through `release.yml` on a `vX.Y.Z` tag) | [README: Releasing](README.md#releasing), [NOTES.md, renamed to fleetdeck](NOTES.md#12-11--renamed-to-fleetdeck) |
 | Relax the `mcp==1.30.0` pin to a range | done (12-20, v0.1.0: `mcp>=1.30,<2`; 2.x is the next item) | [README: Environment variables](README.md#environment-variables) (the pin is noted at the end of that section) |
 | Support mcp 2.x (FastMCP subclass in tools.py likely affected) | todo | 1.30.0 is the last 1.x release; fleetdeck requires `mcp<2` |
-| `release.yml` also creates the GitHub Release for the tag, with the tag's CHANGELOG section as its body | todo | proposed 12-21; today the Release page is made by hand, if at all |
+| `release.yml` also creates the GitHub Release for the tag, with the tag's CHANGELOG section as its body. Built: job `github-release` (`needs: publish`, `contents: write` only, the run's own token) runs `scripts/release_notes.py` and creates the release, or updates the body of an existing one; same shape as the v0.1.1 / v0.1.2 releases made by hand on 12-21. First real run with the next tag | done (12-21, branch `feat/release-github-release`) | [README: Releasing](README.md#releasing) |
 
 ## 7. Optional
 
@@ -155,3 +155,5 @@ Checked 12-12. Where each kind of Claude conversation runs, and whether it can r
 - (12-20) Ptyxis: windows fleetdeck opens show their tab bar (`--tab-with-profile= --new-window`; relies on undocumented Ptyxis behaviour) (branch `fix/ptyxis-tabbar`)
 - (12-21) `FLEETDECK_PLACEMENT` (`tab` / `window`): `open_cli_window`'s placement when the call omits it; also the way around the Ptyxis fix if it breaks again (branch `release/v0.1.2`)
 - (12-21) GitHub Actions on Node.js 24 releases, pinned by SHA: checkout v7.0.1, setup-uv v10.4.2, upload-artifact v7.0.2, download-artifact v8.0.2 (branch `release/v0.1.2`)
+- (12-21) Released 0.1.2 (PyPI); GitHub Releases for v0.1.1 and v0.1.2 made by hand from the CHANGELOG
+- (12-21) `release.yml` creates the GitHub Release after the PyPI upload (job `github-release`, `scripts/release_notes.py`) — see [§6](#6-release) (branch `feat/release-github-release`)

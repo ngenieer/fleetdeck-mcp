@@ -479,6 +479,14 @@ For maintainers. Releases are published to PyPI by `.github/workflows/release.ym
 4. GitHub Actions checks that the tag matches the `pyproject.toml` version, runs ruff and the tests, builds with
    `uv build` and uploads to PyPI with `uv publish`. If the `pypi` environment requires approval, approve the
    waiting deployment in the run's page.
+5. Once the upload has succeeded, the `github-release` job creates the GitHub Release `fleetdeck vX.Y.Z` for the tag:
+   the version's `CHANGELOG.md` section as its body, plus a PyPI link line, no attached files
+   (`scripts/release_notes.py`). If a release for the tag already exists, only its body is updated. If the job fails,
+   create it by hand:
+
+   ```sh
+   python3 scripts/release_notes.py X.Y.Z > notes.md && gh release create vX.Y.Z --verify-tag --title "fleetdeck vX.Y.Z" --notes-file notes.md
+   ```
 
 PyPI trusted publisher settings (must match the workflow):
 

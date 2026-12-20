@@ -5,6 +5,13 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- The release workflow also creates the GitHub Release for the tag, after the PyPI upload succeeds (job
+  `github-release`, `contents: write` only, the run's own token). Its body is the version's CHANGELOG section plus a
+  PyPI link line, built by `scripts/release_notes.py`, which fails when the section is missing or empty. A release
+  that already exists for the tag gets its body updated instead. No files are attached.
+
 ## [0.1.2] - 2026-12-21
 
 ### Added
