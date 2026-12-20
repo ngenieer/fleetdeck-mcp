@@ -1440,7 +1440,7 @@ def open_cli_window(
     name: str | None = None,
     permission_mode: str | None = None,
     model: str | None = None,
-    placement: str = "tab",
+    placement: str | None = None,
     wait_seconds: int = 20,
     wait_reply_seconds: int = 40,
     notify: bool = True,
@@ -1470,8 +1470,9 @@ def open_cli_window(
     - permission_mode: one of acceptEdits, auto, manual, dontAsk, plan, or omit (the user's usual setting).
       Modes that skip all permission checks are not accepted.
     - model: (optional) e.g. sonnet, opus.
-    - placement: "tab" (default) = a new tab in the most recently used terminal window (observed 12-10: it attaches to the active
+    - placement: "tab" = a new tab in the most recently used terminal window (observed 12-10: it attaches to the active
       Ptyxis window; you can't choose which window). A new window if no terminal window exists. "window" = always a new window.
+      Omit it to use the server's setting (FLEETDECK_PLACEMENT, default "tab"; self_check's config.placement shows it).
       Terminals without tabs (kitty, alacritty, foot, xterm) always open a window. With tmux (no display needed — for
       headless/SSH machines), "tab" = a new tmux window in the running server, otherwise a new detached tmux session;
       the result's attach_command says how to view it.
@@ -1514,7 +1515,9 @@ def open_cli_window(
     mcp_servers = policy._profile_mcp_servers(settings_profile) if settings_profile else {}
     nm = state._norm(name or "")[:_NAME_MAX] if name else ""
     nm = _unique_name(nm) if nm else _suggest_name(prompt)
-    if placement not in ("tab", "window"):
+    if placement is None:  # not given in the call: the server's FLEETDECK_PLACEMENT (default "tab")
+        placement = policy._placement()
+    elif placement not in policy.PLACEMENTS:
         raise ValueError('placement must be "tab" or "window"')
     port = terminals.port(policy._native_env(), placement)
     agent = registry.get()
@@ -1606,6 +1609,7 @@ def _config_report() -> dict:
         "allowed_roots": state._setting([str(r) for r in policy._allowed_roots()], "ALLOWED_ROOTS"),
         "session_scope": _mode_setting(policy._session_scope(), "SESSION_SCOPE", policy.SESSION_SCOPES),
         "log_args": _mode_setting(policy._log_args_mode(), "LOG_ARGS", policy.LOG_ARGS_MODES),
+        "placement": _mode_setting(policy._placement(), "PLACEMENT", policy.PLACEMENTS),
         "default_cwd": state._setting(state._default_cwd(), "CWD"),
         "terminal": {"value": terminal,
                      "from": state._env_source("TERMINAL_CMD") if state._env_source("TERMINAL_CMD") != "default" else state._env_source("TERMINAL")},
@@ -1744,6 +1748,10 @@ def self_check(ctx: Context | None = None) -> dict:
         out["config"] = _config_report()
     except Exception as e:  # noqa: BLE001 — informational only
         out["config"] = {"error": f"config report failed ({type(e).__name__})"}
+    bad = {k: v["note"] for k, v in out["config"].items() if isinstance(v, dict) and v.get("note")}
+    if bad:  # a setting holding an unknown value (e.g. FLEETDECK_PLACEMENT=windwo) fell back to its default
+        out["config_warning"] = {**{state.ENV_PREFIX + k.upper(): n for k, n in bad.items()},
+                                 "note": "Fix these values in the MCP client config; until then the server uses the fallback shown."}
     if state._LEGACY_ENV["used"] or state._LEGACY_ENV["ignored"]:
         out["legacy_env_warning"] = {
             **state._LEGACY_ENV,

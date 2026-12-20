@@ -5,6 +5,22 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-21
+
+### Added
+
+- `FLEETDECK_PLACEMENT` (`tab`, the default, or `window`): where `open_cli_window` opens when the call omits
+  `placement`. A `placement` given in the call still wins. An unknown value counts as `tab`, and `self_check` warns
+  about it (`config_warning`); `config.placement` shows the value in use and its source. In the tool schema,
+  `placement` now defaults to null (meaning "use the server setting") instead of `"tab"`. If the Ptyxis tab-bar fix
+  below breaks with a later Ptyxis, `FLEETDECK_PLACEMENT=window` is the way around it.
+
+### Changed
+
+- CI and release workflows: GitHub Actions moved to releases that run on Node.js 24, pinned by commit SHA
+  (checkout v7.0.1, setup-uv v10.4.2, upload-artifact v7.0.2, download-artifact v8.0.2). CI's checkout no longer
+  keeps the token in the git config (`persist-credentials: false`, as the release workflow already did).
+
 ### Fixed
 
 - Ptyxis: a window fleetdeck opened (when no Ptyxis window existed, or with `placement="window"`) never showed a tab
