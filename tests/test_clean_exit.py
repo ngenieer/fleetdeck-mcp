@@ -13,7 +13,7 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def _start(tmp_path: Path) -> subprocess.Popen:
+def _env(tmp_path: Path) -> dict:
     env = {k: v for k, v in os.environ.items() if not k.startswith("PYTEST_")}
     env.update({
         "FLEETDECK_STATE": str(tmp_path / "state"),
@@ -22,9 +22,17 @@ def _start(tmp_path: Path) -> subprocess.Popen:
         "HOME": str(tmp_path / "home"),  # no real config, registry or windows
         "PYTHONUNBUFFERED": "1",
     })
-    (tmp_path / "home").mkdir()
-    p = subprocess.Popen([sys.executable, "-c", "from fleetdeck.tools import main; main()"], cwd=ROOT, env=env,
-                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    (tmp_path / "home").mkdir(exist_ok=True)
+    return env
+
+
+def _cmd(*args: str) -> list[str]:
+    return [sys.executable, "-c", "from fleetdeck.tools import main; main()", *args]
+
+
+def _start(tmp_path: Path, *args: str, stdin=subprocess.PIPE) -> subprocess.Popen:
+    p = subprocess.Popen(_cmd(*args), cwd=ROOT, env=_env(tmp_path),
+                         stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     # wait until it is serving: the background startup check logs to stderr soon after mcp.run() starts
     deadline = time.time() + 20
     os.set_blocking(p.stderr.fileno(), False)
@@ -52,7 +60,7 @@ def _finish(p: subprocess.Popen) -> tuple[int, str]:
         pytest.fail(f"server did not exit within 5 s; stderr:\n{err.decode(errors='replace')}")
     err = p._early_stderr + p.stderr.read()
     for f in (p.stdin, p.stdout, p.stderr):
-        if not f.closed:
+        if f is not None and not f.closed:
             f.close()
     return p.returncode, err.decode(errors="replace")
 
