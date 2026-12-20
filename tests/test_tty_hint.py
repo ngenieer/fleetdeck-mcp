@@ -26,6 +26,8 @@ def test_tty_prints_hint_and_exits_without_serving(tmp_path):
     assert "is an MCP server" in r.stdout
     assert "claude mcp add fleetdeck -- uvx fleetdeck-mcp" in r.stdout
     assert "claude_desktop_config.json" in r.stdout
+    assert r.stdout.index("Claude Desktop:") < r.stdout.index("Claude Code:")  # Desktop listed first
+    assert "one server per session" in r.stdout
     assert "Self-check: " in r.stdout and "Claude Code" in r.stdout
     assert "--stdio" in r.stdout
     assert "startup_self_check" not in r.stderr  # the server's background startup never ran

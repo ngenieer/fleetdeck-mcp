@@ -1,6 +1,6 @@
 [project]
 name = "fleetdeck-mcp"
-version = "0.1.0"
+version = "0.1.1"
 description = "fleetdeck — session control for Claude Code (unofficial): an MCP server that lets one conversation direct several local Claude Code sessions"
 readme = "README.md"
 license = "MIT"

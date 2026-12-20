@@ -457,3 +457,31 @@ FLEETDECK_LIVE_TESTS=1 uv run pytest -m live
 ```
 
 CI (`.github/workflows/ci.yml`, Ubuntu) runs `ruff check` and `pytest -m "not live"`.
+
+## Releasing
+
+For maintainers. Releases are published to PyPI by `.github/workflows/release.yml` through
+[Trusted Publishing](https://docs.pypi.org/trusted-publishers/) — no API token or secret is stored.
+
+1. Bump `version` in `pyproject.toml` (and run `uv lock` so `uv.lock` matches), and move the `[Unreleased]` entries in
+   `CHANGELOG.md` under a new `[X.Y.Z] - YYYY-MM-DD` heading, keeping an empty `[Unreleased]` on top.
+2. Merge that into `main`.
+3. Tag the merge commit on `main` and push the tag:
+
+   ```sh
+   git tag -a vX.Y.Z -m "vX.Y.Z"
+   git push origin vX.Y.Z
+   ```
+
+4. GitHub Actions checks that the tag matches the `pyproject.toml` version, runs ruff and the tests, builds with
+   `uv build` and uploads to PyPI with `uv publish`. If the `pypi` environment requires approval, approve the
+   waiting deployment in the run's page.
+
+PyPI trusted publisher settings (must match the workflow):
+
+| Field | Value |
+|---|---|
+| Owner | `ngenieer` |
+| Repository | `fleetdeck-mcp` |
+| Workflow | `release.yml` |
+| Environment | `pypi` |
