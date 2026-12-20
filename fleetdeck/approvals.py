@@ -269,6 +269,51 @@ def final_text(rec: dict) -> str:
         "\n".join(clean(ln, 120) for ln in rec.get("lines") or []) + f"\n{tail}"
 
 
+# ── audit record (fleetdeck/audit.py): requests and their outcomes, no secret values ───────────────────────────────
+def audit_action(rec: dict) -> str:
+    """What was asked: git_push / git_merge for a grant, close_window_force for close_cli_window(force=true)."""
+    if rec.get("kind") == "close_window":
+        return "close_window_force"
+    return str((rec.get("params") or {}).get("action") or "git_push")
+
+
+def audit_channel(via) -> str | None:
+    """The channel name (phone, desktop, …) for a record's decided_via, or None when no channel decided it."""
+    return next((c.name for c in _channels.REGISTRY if c.via == via), None)
+
+
+def _audit_base(rec: dict) -> dict:
+    w = rec.get("window") or {}
+    return {"request_id": rec.get("request_id"), "kind": rec.get("kind"), "action": audit_action(rec),
+            "window": audit.window_fields(w), "sender": w.get("requester"),
+            "target": audit.target_fields(rec.get("params"))}
+
+
+def audit_requested(root, rec: dict) -> None:
+    audit.append(root, {"event": "requested", **_audit_base(rec), "channels": rec.get("reached") or []})
+
+
+def audit_outcome(rec: dict) -> tuple[str, str | None]:
+    """→ (outcome, reason): approved | denied | timeout | approved_not_done | expired (+ why: restart, replaced, …)."""
+    st, via = rec.get("status"), rec.get("decided_via")
+    if st in (APPROVED, USED):
+        return "approved", None
+    if st == DENIED:
+        return "denied", None
+    if via == "timeout":
+        return "timeout", None
+    if via == "not_done":
+        return "approved_not_done", str((rec.get("result") or {}).get("reason") or "") or None
+    return "expired", via
+
+
+def audit_decided(root, rec: dict) -> None:
+    outcome, reason = audit_outcome(rec)
+    audit.append(root, {"event": "decided", **_audit_base(rec), "outcome": outcome, "reason": reason,
+                        "channel": audit_channel(rec.get("decided_via")) or audit_channel(rec.get("approved_via")),
+                        "grant_id": (rec.get("result") or {}).get("grant_id")})
+
+
 # ── the service: asks on every channel at once, takes the first answer, runs the action on Approve ─────────────
 Handler = Callable[[dict], dict]  # record → {"ok": bool, "note"/"reason": str, ...}; runs the approved action
 
@@ -323,7 +368,9 @@ class ApprovalService:
             self._cond.notify_all()
 
     def _finish(self, rec: dict) -> None:
-        """A request left pending: every channel shows the outcome or closes what it opened; waiters wake up."""
+        """A request left pending: every channel shows the outcome or closes what it opened; waiters wake up. The
+        outcome goes to the audit record (fleetdeck/audit.py) — every path out of pending passes here once."""
+        audit_decided(self.root, rec)
         for ch in self.channels:
             try:
                 ch.finish(rec)
@@ -368,10 +415,13 @@ class ApprovalService:
             if ok:
                 reached.append(ch.name)
         rec = update(self.root, rec["request_id"], channels=asked, reached=reached) or rec
+        audit_requested(self.root, rec)
         if not reached:
             detail = "; ".join(f"{n}: {w}" for n, w in asked.items())
             done = transition(self.root, rec["request_id"], (PENDING,), EXPIRED, now=self.clock(),
                               decided_via="channel_error", result={"reason": f"no approval channel reached ({detail})"})
+            if done:
+                audit_decided(self.root, done)
             return done or load(self.root, rec["request_id"]) or rec
         _log("approval_requested", request_id=rec["request_id"], kind=kind, match_code=rec["match_code"], channels=asked)
         return load(self.root, rec["request_id"]) or rec
@@ -426,7 +476,8 @@ class ApprovalService:
         if res.get("ok"):
             final, out = update(self.root, rid, status=res.get("status", APPROVED), result=res) or done, "approved"
         else:
-            final, out = update(self.root, rid, status=EXPIRED, decided_via="not_done", result=res) or done, "failed"
+            final, out = update(self.root, rid, status=EXPIRED, decided_via="not_done", approved_via=via,
+                                result=res) or done, "failed"
         _log("approval_decided", request_id=rid, status=final.get("status"), via=via)
         self._finish(final)
         return out, final
@@ -559,6 +610,7 @@ def reset_for_tests() -> None:
 # ── the channel package (bound once, at import: each test file loads its own copy of the modules), and the names
 #    that moved there, kept importable from here ──────────────────────────────────────────────────────────────────
 from fleetdeck import approval_channels as _channels  # noqa: E402
+from fleetdeck import audit  # noqa: E402
 from fleetdeck.approval_channels.base import ChannelError  # noqa: E402
 from fleetdeck.approval_channels.desktop import ENV_DESKTOP, DesktopChannel, ZenityDialog  # noqa: E402
 from fleetdeck.approval_channels.telegram import (  # noqa: E402

@@ -15,7 +15,7 @@ import anyio
 from mcp.server.fastmcp import Context, FastMCP
 from pydantic import Field, create_model
 
-from . import approval_channels, approvals, grants, policy, state, terminals
+from . import approval_channels, approvals, audit, grants, policy, state, terminals
 from . import notify as notifications
 from .agents import base, delivery, registry
 
@@ -671,7 +671,8 @@ def _get_reply(sid: str, wait_seconds: int) -> dict:
 
 
 @mcp.tool()
-async def close_cli_window(ctx: Context, target: str | None = None, target_label: str | None = None, force: bool = False) -> dict:
+async def close_cli_window(ctx: Context, target: str | None = None, target_label: str | None = None, force: bool = False,
+                           sender: str | None = None) -> dict:
     """Close an idle Claude Code window that fleetdeck opened with open_cli_window (a normal shutdown: the conversation is
     saved and can be resumed with `claude --resume <session_id>`).
     **Let the user pick the window**: show the windows (deck_status or list_cli_sessions(open_only=true)) and pass the
@@ -684,6 +685,8 @@ async def close_cli_window(ctx: Context, target: str | None = None, target_label
       force=true needs the owner's answer outside this conversation: the approval bot on their phone and the desktop
       dialog are asked at once, the first answer counts — the call waits up to 45 s, else returns
       outcome="pending_owner" (watch deck_status). Refused when neither channel is available.
+    - sender: (optional) a short name for this conversation, as for send_to_session; with force=true it goes into the
+      approval audit record (self_check → approval.audit) with the client name. A label, not verified.
     - Result: closed, method, exit_ms, transcript_kept, registry, terminal (+ tmux_window), resume (command)."""
     if not target or not target_label:
         raise ValueError("Both target (session_id) and target_label are required — values from deck_status or "
@@ -709,7 +712,7 @@ async def close_cli_window(ctx: Context, target: str | None = None, target_label
     if force:  # force needs an out-of-band answer: the phone and/or the desktop dialog (D1, D10)
         svc, report = await anyio.to_thread.run_sync(_approval_service)
         if svc is not None:
-            return await _close_force_out_of_band(svc, opt, entry, name)
+            return await _close_force_out_of_band(svc, opt, entry, name, _requester(ctx, opt["sid"], sender))
         return {"closed": False, "session_id": opt["sid"], "outcome": "force_refused",
                 "reason": ("force=true needs the owner's answer outside this conversation — the approval bot on their "
                            "phone or the desktop dialog — and neither is available here "
@@ -810,7 +813,8 @@ def _grant_next_step(remote: str, branch: str) -> str:
 
 @mcp.tool()
 async def grant_action(ctx: Context, target: str, target_label: str, remote: str | None = None, branch: str | None = None,
-                       action: str = "git_push", source: str | None = None, into: str | None = None) -> dict:
+                       action: str = "git_push", source: str | None = None, into: str | None = None,
+                       sender: str | None = None) -> dict:
     """Grant ONE window ONE hard-to-undo action, once, within 10 minutes. Actions:
     - action="git_push" (remote, branch): the window may run exactly `git push <remote> <branch>` once, in the
       repository it works in, without a prompt.
@@ -831,6 +835,8 @@ async def grant_action(ctx: Context, target: str, target_label: str, remote: str
     - remote, branch (git_push): e.g. "origin", "feature-x". Force pushes, branch deletion, --mirror and --prune are
       never granted (always refused in the window). A new grant for the same window replaces the previous one.
     - source, into (git_merge): local branches of the window's repository; into defaults to "main".
+    - sender: (optional) a short name for this conversation (one line, max 40 characters), as for send_to_session. It
+      goes into the approval audit record (self_check → approval.audit) with the client name. A label, not verified.
     - Result: what was granted (window, repository, remote/branch or source/into/commit, expiry) and the exact command.
       This tool sends nothing: tell the window with send_to_session afterwards. deck_status and get_reply show whether
       the grant was used."""
@@ -893,8 +899,9 @@ async def grant_action(ctx: Context, target: str, target_label: str, remote: str
         raise ValueError(f"The window's folder ({cwd}) isn't inside a git repository.")
     name = (opt.get("window_name") or "(no name)").strip()
     repo_disp = repo.replace(str(Path.home()), "~", 1)
+    who = _requester(ctx, sid, sender)
     if action == grants.GIT_MERGE:
-        return await _grant_merge(ctx, mode, opt, entry, repo, source, into, name, repo_disp)
+        return await _grant_merge(ctx, mode, opt, entry, repo, source, into, name, repo_disp, who)
     url = await anyio.to_thread.run_sync(lambda: grants.remote_push_url(repo, remote))
     if not url:
         raise ValueError(f"Remote {remote!r} isn't configured in {repo}.")
@@ -902,7 +909,7 @@ async def grant_action(ctx: Context, target: str, target_label: str, remote: str
                f"repository {repo_disp}\nremote {remote} = {grants.redact_url(url)}\n(force push, delete, --mirror, --prune: never)")
 
     if mode == "out-of-band":
-        return await _grant_out_of_band(opt, entry, repo, remote, branch, url, name, repo_disp)
+        return await _grant_out_of_band(opt, entry, repo, remote, branch, url, name, repo_disp, who)
 
     use_form = policy._form_elicitation_supported(ctx)
     if mode == "elicitation" and not use_form:
@@ -912,6 +919,8 @@ async def grant_action(ctx: Context, target: str, target_label: str, remote: str
         Confirm = create_model("ConfirmGrant", allow=(bool, Field(default=False, description=f"Allow: git push {remote} {branch}")))
         res = await ctx.elicit(message="Grant a one-time push?\n" + summary, schema=Confirm)
         if res.action != "accept" or not res.data.allow:
+            _audit_client(opt, entry, name, who, grants.GIT_PUSH, {"remote": remote, "branch": branch}, "elicitation",
+                          "denied")
             return {"granted": False, "outcome": "declined_by_user", "session_id": sid,
                     "next_step": "Don't ask again right away. The owner declined."}
         via = "elicitation"
@@ -928,6 +937,8 @@ async def grant_action(ctx: Context, target: str, target_label: str, remote: str
         grants.log_event(root, {"session_id": sid, "decision": "granted", "grant_id": rec["grant_id"],
                                 "remote": remote, "branch": branch, "reason": f"grant_action ({via})"})
     await anyio.to_thread.run_sync(write)
+    _audit_client(opt, entry, name, who, grants.GIT_PUSH, {"remote": remote, "branch": branch}, via, "approved",
+                  rec["grant_id"])
     state._log("grant_written", sid=sid, grant_id=rec["grant_id"], remote=remote, branch=branch, via=via)
     view = _grant_view(rec)
     return {"granted": True, "session_id": sid, "window": name, **view, "remote_url": grants.redact_url(url),
@@ -964,7 +975,7 @@ def _merge_text(source: str, into: str, facts: dict, repo_disp: str, name: str) 
     return title, lines, summary
 
 
-async def _grant_merge(ctx, mode, opt, entry, repo, source, into, name, repo_disp) -> dict:
+async def _grant_merge(ctx, mode, opt, entry, repo, source, into, name, repo_disp, who=None) -> dict:
     facts = await anyio.to_thread.run_sync(lambda: _merge_facts(repo, source, into))
     facts["into_protected"] = into in await anyio.to_thread.run_sync(_protected_branches)
     title, lines, summary = _merge_text(source, into, facts, repo_disp, name)
@@ -976,7 +987,7 @@ async def _grant_merge(ctx, mode, opt, entry, repo, source, into, name, repo_dis
     if mode == "out-of-band":
         params = {"action": grants.GIT_MERGE, "repo": os.path.realpath(repo), "source": source, "into": into,
                   "source_sha": facts["source_sha"], "commits": facts["commits"]}
-        out = await _ask_out_of_band(opt, entry, name, params, title, lines, f"merging {source} into {into}")
+        out = await _ask_out_of_band(opt, entry, name, params, title, lines, f"merging {source} into {into}", who)
         out = {**base, **out}
         if out.get("granted"):
             out.update(command=cmd, next_step=_merge_next_step(source, into, facts["head"]))
@@ -991,6 +1002,8 @@ async def _grant_merge(ctx, mode, opt, entry, repo, source, into, name, repo_dis
         Confirm = create_model("ConfirmMerge", allow=(bool, Field(default=False, description=f"Allow: merge {source} into {into}")))
         res = await ctx.elicit(message="Grant a one-time merge?\n" + summary, schema=Confirm)
         if res.action != "accept" or not res.data.allow:
+            _audit_client(opt, entry, name, who, grants.GIT_MERGE, {"source": source, "into": into}, "elicitation",
+                          "denied")
             return {"granted": False, "outcome": "declined_by_user", "session_id": sid,
                     "next_step": "Don't ask again right away. The owner declined."}
         via = "elicitation"
@@ -1000,6 +1013,8 @@ async def _grant_merge(ctx, mode, opt, entry, repo, source, into, name, repo_dis
                                   repo=repo, source=source, into=into, source_sha=facts["source_sha"],
                                   commits=facts["commits"], approved_via=via)
     await anyio.to_thread.run_sync(lambda: _write_grant(rec, f"grant_action ({via})"))
+    _audit_client(opt, entry, name, who, grants.GIT_MERGE, {"source": source, "into": into}, via, "approved",
+                  rec["grant_id"])
     return {"granted": True, **base, **_grant_view(rec), "approved_via": via, "approval": summary, "command": cmd,
             "next_step": _merge_next_step(source, into, facts["head"]),
             **({"requirement": GRANT_REQUIREMENT, "warning": GRANT_WARNING} if via == "client-approval" else {})}
@@ -1016,6 +1031,30 @@ def _write_grant(rec: dict, reason: str) -> None:
                             "action": rec["action"], **what, "reason": reason})
     state._log("grant_written", sid=rec["session_id"], grant_id=rec["grant_id"], action=rec["action"], **what,
                via=rec["approved_via"])
+
+
+def _requester(ctx, sid: str, sender: str | None) -> dict:
+    """{sender, client} of the conversation asking for an approval, for the audit record (a label, not verified)."""
+    agent = registry.for_session(sid)
+    return {"sender": agent.clean_label(sender), "client": agent.clean_label(_client_report(ctx).get("name"))}
+
+
+def _approval_window(opt: dict, entry: dict, name: str, who: dict | None) -> dict:
+    """The window part of an approval request: what _approve_* re-checks (pid, start time) plus, for the audit record,
+    the window's folder and the requesting conversation's label."""
+    return {"session_id": opt["sid"], "pid": entry.get("pid"), "proc_start": entry.get("procStart"), "name": name,
+            "cwd": entry.get("cwd") or opt.get("window_cwd"), "requester": who or None}
+
+
+def _audit_client(opt, entry, name, who, action: str, target: dict, via: str, outcome: str,
+                  grant_id: str | None = None) -> None:
+    """Audit a grant confirmed in the client (client-approval or the elicitation form): there is no out-of-band request,
+    so a request id is made up here and the request and its outcome are written together."""
+    base = {"request_id": uuid.uuid4().hex, "kind": "grant", "action": action,
+            "window": audit.window_fields(_approval_window(opt, entry, name, who)), "sender": who, "target": target}
+    root = _grant_root()
+    audit.append(root, {"event": "requested", **base, "channels": [via]})
+    audit.append(root, {"event": "decided", **base, "channel": via, "outcome": outcome, "grant_id": grant_id})
 
 
 # ---------------------------------------------------------------------------
@@ -1159,7 +1198,14 @@ def _sync_grant_approvals(sid: str) -> None:
         if used:
             approvals.transition(root, r["request_id"], (approvals.APPROVED,), approvals.USED)
         elif time.time() > float((r.get("result") or {}).get("grant_expires_at") or 0):
-            approvals.transition(root, r["request_id"], (approvals.APPROVED,), approvals.EXPIRED, decided_via="grant_unused")
+            done = approvals.transition(root, r["request_id"], (approvals.APPROVED,), approvals.EXPIRED,
+                                        decided_via="grant_unused")
+            if done:  # the hook writes grant_used itself; an unused grant is only noticed here
+                audit.append(root, {"event": "grant_unused", "request_id": done["request_id"], "kind": "grant",
+                                    "action": approvals.audit_action(done),
+                                    "window": audit.window_fields(done.get("window")),
+                                    "sender": (done.get("window") or {}).get("requester"),
+                                    "target": audit.target_fields(done.get("params")), "grant_id": gid})
 
 
 def _approval_view(sid: str) -> dict:
@@ -1174,7 +1220,8 @@ def _approval_view(sid: str) -> dict:
     return {"approval": _approval_brief(reqs[-1])} if reqs else {}
 
 
-async def _ask_out_of_band(opt, entry, name: str, params: dict, title: str, lines: list[str], what: str) -> dict:
+async def _ask_out_of_band(opt, entry, name: str, params: dict, title: str, lines: list[str], what: str,
+                           who: dict | None = None) -> dict:
     """Ask the owner out of band for a grant; the grant is written on Approve (_approve_grant). → granted True with
     grant_id/expiry, or granted False with the outcome. The caller adds the action's fields, command and next_step."""
     svc, report = await anyio.to_thread.run_sync(_approval_service)
@@ -1184,7 +1231,7 @@ async def _ask_out_of_band(opt, entry, name: str, params: dict, title: str, line
                 "reason": ("Out-of-band approval isn't available: no channel can ask the owner "
                            f"({_channels_unavailable(report)}). No grant written."),
                 "next_step": GRANT_OFF_NEXT}
-    window = {"session_id": sid, "pid": entry.get("pid"), "proc_start": entry.get("procStart"), "name": name}
+    window = _approval_window(opt, entry, name, who)
     try:
         rec = await anyio.to_thread.run_sync(lambda: svc.create("grant", window, params, title, lines))
     except ValueError as e:
@@ -1201,13 +1248,13 @@ async def _ask_out_of_band(opt, entry, name: str, params: dict, title: str, line
     return {"granted": False, "approved_via": "out-of-band", **_not_approved(rec), "next_step": GRANT_OFF_NEXT}
 
 
-async def _grant_out_of_band(opt, entry, repo, remote, branch, url, name, repo_disp) -> dict:
+async def _grant_out_of_band(opt, entry, repo, remote, branch, url, name, repo_disp, who=None) -> dict:
     params = {"action": grants.GIT_PUSH, "repo": os.path.realpath(repo), "remote": remote,
               "remote_url_sha256": grants.url_digest(url), "branch": branch, "force": False}
     lines = [f"Window: {name}", f"Repo: {repo_disp}", f"Remote: {remote} → {grants.redact_url(url)}",
              f"Branch: {branch}", "After approval the window may push once within 10 minutes."]
     cmd = f"git push {remote} {branch}"
-    out = await _ask_out_of_band(opt, entry, name, params, "Action: git push (one time, no force)", lines, cmd)
+    out = await _ask_out_of_band(opt, entry, name, params, "Action: git push (one time, no force)", lines, cmd, who)
     base = {"session_id": opt["sid"], "window": name, "remote": remote, "branch": branch, "repo": repo_disp,
             "remote_url": grants.redact_url(url)}
     out = {**base, **out, "command": cmd}
@@ -1216,11 +1263,11 @@ async def _grant_out_of_band(opt, entry, repo, remote, branch, url, name, repo_d
     return out
 
 
-async def _close_force_out_of_band(svc, opt, entry, name) -> dict:
+async def _close_force_out_of_band(svc, opt, entry, name, who=None) -> dict:
     sid = opt["sid"]
     status = {"busy": "working", "waiting": "waiting for the user", "idle": "idle",
               "shell": "background work running"}.get(entry.get("status"), str(entry.get("status")))
-    window = {"session_id": sid, "pid": entry.get("pid"), "proc_start": entry.get("procStart"), "name": name}
+    window = _approval_window(opt, entry, name, who)
     lines = [f"Window: {name} · {status}", f"Folder: {(opt.get('window_cwd') or '?').replace(str(Path.home()), '~')}",
              "The conversation is saved; claude --resume continues it."]
     try:
@@ -1756,10 +1803,38 @@ def _approval_report() -> dict:
            "pending_timeout_s": approvals.PENDING_TTL, "tool_wait_s": state.APPROVAL_WAIT}
     if svc is not None:
         out["pending"] = svc.status()["pending"]
+    out["audit"] = _audit_report()
     if not out["in_use"]:
         out["note"] = ("No out-of-band channel: grants are off and close_cli_window(force=true) is refused. "
                        "Setup: docs/oob-approval.md.")
     return out
+
+
+AUDIT_RECENT = 5
+
+
+def _audit_report(n: int = AUDIT_RECENT) -> dict:
+    """self_check → approval.audit: where the approval audit record is and a short summary of its last n entries
+    (fleetdeck/audit.py). Already whitelisted when written; only a few fields are shown here."""
+    try:
+        entries = audit.recent(_grant_root(), n)
+    except Exception as e:  # noqa: BLE001 — informational only
+        return {"problem": f"read failed ({type(e).__name__})"}
+    keep = ("at", "event", "action", "outcome", "channel", "channels", "reason", "request_id")
+    recent = []
+    for e in entries:
+        row = {k: e[k] for k in keep if e.get(k)}
+        if row.get("request_id"):
+            row["request_id"] = str(row["request_id"])[:8]
+        w, s = e.get("window") or {}, e.get("sender") or {}
+        if w.get("window_name"):
+            row["window_name"] = w["window_name"]
+        if s:
+            row["sender"] = s
+        recent.append(row)
+    return {"file": str(audit.path(_grant_root())), "max_bytes": audit.MAX_BYTES, "recent": recent,
+            "note": ("Append-only JSONL of approval requests and outcomes (grant_action, close_cli_window(force=true)) "
+                     "and grant-hook allow/deny; no tokens, URLs or message text. Rotated to .1 past max_bytes.")}
 
 
 @mcp.tool()
@@ -1819,8 +1894,9 @@ def _startup_check() -> None:
     except Exception as e:  # noqa: BLE001
         state._log("protected_branches_error", error=type(e).__name__)
     try:  # pending phone approvals of an earlier server process can't be acted on as asked (oob-approval.md §8)
-        if _approval_service()[0] is None:
-            approvals.expire_orphans(_grant_root())
+        if _approval_service()[0] is None:  # (with a service, its own startup cleanup does this and audits it)
+            for rec in approvals.expire_orphans(_grant_root()):
+                approvals.audit_decided(_grant_root(), rec)
     except Exception as e:  # noqa: BLE001 — must not block the server
         state._log("approval_startup_error", error=type(e).__name__)
     try:

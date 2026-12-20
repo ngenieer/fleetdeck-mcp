@@ -384,6 +384,22 @@ def test_hook_outputs_decisions_and_logs_them():
     assert all("command" not in e for e in log), "the log keeps parsed fields, not the command text"
 
 
+def test_hook_writes_allow_and_deny_to_the_audit_record():
+    from fleetdeck import audit
+    before = len(audit.recent(STATE, 1000))
+    rec = _grant()
+    _hook(_bash("git push origin main"))           # allow: the grant is used
+    _hook(_bash("git push --force origin main"))   # deny
+    _hook(_bash("git push origin main"))           # ask: no grant decision, not audited
+    new = audit.recent(STATE, 1000)[before:]
+    assert [e["event"] for e in new] == ["grant_used", "grant_denied"]
+    assert new[0]["grant_id"] == rec["grant_id"] and new[0]["window"]["session_id"] == SID
+    assert new[0]["target"] == {"remote": "origin", "branch": "main"} and new[0]["action"] == "git_push"
+    text = audit.path(STATE).read_text()
+    assert "--force" not in text and "fleetdeck:" not in text, "no command text or reason in the audit record"
+    assert stat.S_IMODE(audit.path(STATE).stat().st_mode) == 0o600
+
+
 def test_hook_ignores_other_tools_and_plain_commands():
     assert _hook({**_bash("git push -f origin main"), "tool_name": "Edit"}) == (0, None)
     assert _hook(_bash("ls")) == (0, None)
