@@ -262,33 +262,31 @@ The other tools (`run_task`, `get_task`, `list_cli_sessions`, `read_cli_session`
 
 ### Get the server
 
-fleetdeck is on PyPI as **`fleetdeck-mcp`** (not `fleetdeck`, which is an unrelated package). Run it with `uvx` (nothing to install by hand):
+fleetdeck is on PyPI as **`fleetdeck-mcp`** (not `fleetdeck`, which is an unrelated package). It is an MCP server:
+you don't run it yourself. **Register it with your MCP client** (Claude Desktop or Claude Code, below), and the client
+starts it with `uvx fleetdeck-mcp` when needed. You don't have to install anything by hand.
+
+To check that it works, run it once in a terminal:
 
 ```sh
 uvx fleetdeck-mcp
 ```
 
-Or install it with pip (into a virtual environment, or with `pipx install fleetdeck-mcp`):
+In a terminal it doesn't start serving. It prints how to register it and a one-line self-check (status and Claude
+Code version), then exits. `--version` and `--help` work as usual.
 
-```sh
-pip install fleetdeck-mcp
-fleetdeck-mcp
-```
+To install it ahead of time instead of letting `uvx` fetch it, use `uv tool install fleetdeck-mcp` (or
+`pipx install fleetdeck-mcp`, or `pip install fleetdeck-mcp` into a virtual environment). Then register the
+`fleetdeck-mcp` command itself.
 
-The latest unreleased code, straight from GitHub:
+The latest unreleased code, straight from GitHub: register `uvx --from git+https://github.com/ngenieer/fleetdeck-mcp fleetdeck-mcp`.
+Or clone it (`git clone https://github.com/ngenieer/fleetdeck-mcp <path-to-repo>`) and register
+`uv run --directory <path-to-repo> fleetdeck-mcp`.
 
-```sh
-uvx --from git+https://github.com/ngenieer/fleetdeck-mcp fleetdeck-mcp
-```
-
-Or clone it and run from the checkout:
-
-```sh
-git clone https://github.com/ngenieer/fleetdeck-mcp <path-to-repo>
-uv run --directory <path-to-repo> fleetdeck-mcp
-```
-
-The server speaks MCP over stdio, so normally your MCP client starts it — see below. Started by hand, it just waits for input.
+**Serving from a terminal anyway (`--stdio`).** `uvx fleetdeck-mcp --stdio` serves MCP over stdio even in a terminal,
+e.g. to paste JSON-RPC by hand. It then waits for input, and that is normal. Pressing Enter gives an "Invalid JSON"
+error from the MCP SDK, because a blank line isn't an MCP message. Press Ctrl+C once to stop it. Tasks it started and
+windows it opened keep running.
 
 ### Register with Claude Desktop (Linux)
 
@@ -332,6 +330,9 @@ claude mcp add fleetdeck -- uv run --directory <path-to-repo> fleetdeck-mcp
 ```
 
 Add `--scope user` to make it available in every project, and `-e NAME=value` to set environment variables.
+
+Note that Claude Code starts its own fleetdeck server for every session that has it registered. With several
+sessions open, several servers run at once.
 
 ### Environment variables
 

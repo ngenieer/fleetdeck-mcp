@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import signal
 import sys
 import time
 import uuid
@@ -1792,8 +1793,85 @@ def _startup_check() -> None:
         state._log("startup_self_check_error", error=f"{type(e).__name__}: {e}")
 
 
-def main() -> None:
-    """Console entry point (`fleetdeck-mcp`): run the startup self-check in the background and serve over stdio."""
+def _die_by_signal(signum: int, _frame=None) -> None:
+    """End the process at once on SIGINT/SIGTERM, without a traceback, and the conventional way: by that signal's
+    default action, so a parent shell sees "killed by SIGINT" (status 130/143) and stops a script or loop as it should.
+
+    A graceful shutdown can't work here: the MCP SDK reads stdin with anyio.wrap_file, i.e. in a non-daemon AnyIO
+    worker thread blocked in readline(). Cancelling waits for that read and interpreter exit joins that thread, so
+    Ctrl+C had to be pressed again and printed two tracebacks. Nothing is lost by skipping the cleanup: run_task
+    children run in their own session and write their own results, opened windows are separate processes, and state
+    files are written to a temporary name and renamed into place."""
+    signal.signal(signum, signal.SIG_DFL)
+    os.kill(os.getpid(), signum)
+    os._exit(128 + signum)  # only if the signal somehow didn't end the process
+
+
+def _version() -> str:
+    from importlib.metadata import PackageNotFoundError, version
+    try:
+        return version("fleetdeck-mcp")
+    except PackageNotFoundError:
+        return "unknown"
+
+
+def _stdin_is_tty() -> bool:
+    try:
+        return sys.stdin is not None and sys.stdin.isatty()
+    except (ValueError, OSError):  # closed or odd stdin: not a person at a terminal
+        return False
+
+
+def _terminal_hint() -> str:
+    """What `fleetdeck-mcp` prints when a person runs it in a terminal (stdin is a TTY) instead of an MCP client."""
+    try:
+        r = self_check()
+        check = f"{r['status']} (Claude Code {r.get('cli_version') or 'not found'})"
+        if r["status"] != "ok":
+            check += " — call the self_check tool from your client for details"
+    except Exception as e:  # noqa: BLE001 — the hint must still print
+        check = f"could not run ({type(e).__name__})"
+    return f"""\
+fleetdeck-mcp {_version()} is an MCP server. Your MCP client starts it and talks to it over stdin/stdout,
+so you don't run it by hand: register it with your client instead.
+
+  Claude Code:     claude mcp add fleetdeck -- uvx fleetdeck-mcp
+  Claude Desktop:  in ~/.config/Claude/claude_desktop_config.json, add
+                   "mcpServers": {{"fleetdeck": {{"command": "<absolute path to uvx>", "args": ["fleetdeck-mcp"]}}}}
+
+Self-check: {check}
+
+To serve over stdio from this terminal anyway, add --stdio. See --help and the README for more.
+"""
+
+
+def main(argv: list[str] | None = None) -> None:
+    """Console entry point (`fleetdeck-mcp`): run the startup self-check in the background and serve over stdio.
+    In a terminal (stdin is a TTY) it prints how to register the server and exits instead, unless --stdio is given.
+    Ctrl+C or SIGTERM ends it at once (_die_by_signal); stdin closing (the client went away) ends it normally."""
+    import argparse
     import threading
+    ap = argparse.ArgumentParser(
+        prog="fleetdeck-mcp",
+        description="fleetdeck: an MCP server that lets one conversation direct local Claude Code sessions. An MCP "
+                    "client (Claude Desktop, Claude Code, ...) starts it and talks to it over stdio.",
+        epilog="Register it, e.g.: claude mcp add fleetdeck -- uvx fleetdeck-mcp. Configuration is through "
+               "FLEETDECK_* environment variables (see the README).")
+    ap.add_argument("--stdio", action="store_true",
+                    help="serve MCP over stdio even when stdin is a terminal (normally it then prints a hint and exits)")
+    ap.add_argument("--version", action="version", version=f"fleetdeck-mcp {_version()}")
+    # Before these options existed, arguments were ignored. Keep ignoring unknown ones so an existing client
+    # config that passes something extra still starts the server.
+    args, unknown = ap.parse_known_args(argv)
+    if unknown:
+        state._log("ignored_arguments", count=len(unknown))
+    if not args.stdio and _stdin_is_tty():
+        print(_terminal_hint(), end="", flush=True)
+        return
+    for sig in (signal.SIGINT, signal.SIGTERM):  # before mcp.run(): asyncio keeps a handler that isn't the default
+        signal.signal(sig, _die_by_signal)
     threading.Thread(target=_startup_check, daemon=True).start()
-    mcp.run()
+    try:
+        mcp.run()
+    except KeyboardInterrupt:  # a Ctrl+C that came before the handler was installed
+        _die_by_signal(signal.SIGINT)

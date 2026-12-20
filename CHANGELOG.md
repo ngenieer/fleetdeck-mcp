@@ -3,6 +3,30 @@
 All notable changes to this project are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- `fleetdeck-mcp --stdio` serves over stdio even when stdin is a terminal. `--version` and `--help` were added too.
+  Arguments it doesn't know are still ignored, as before, so existing client configs keep working.
+
+### Changed
+
+- Run in a terminal (stdin is a TTY), `fleetdeck-mcp` no longer sits waiting for MCP input. It prints how to register
+  it with a client, plus a one-line self-check (status and Claude Code version), and exits with 0. Started by a
+  client (stdin is a pipe), it serves as before.
+- README: the install section now explains registering the server with a client instead of running it.
+  `uv tool install fleetdeck-mcp` is listed for installing ahead of time. The README also notes that Claude Code
+  starts one server per session.
+
+### Fixed
+
+- Stopping a server started by hand (`uvx fleetdeck-mcp`, now `uvx fleetdeck-mcp --stdio` in a terminal) needed several Ctrl+C presses and printed two
+  `KeyboardInterrupt` tracebacks, because the MCP SDK reads stdin in a non-daemon worker thread. Now one Ctrl+C or
+  SIGTERM ends it at once with no traceback: it dies by that signal, so shells show 130 / 143. stdin closing still
+  exits with 0. Running `run_task` processes and opened windows are left running, as before. A task's `meta.json` is
+  now written to a temporary file and renamed into place, so an interrupted write can't leave it half-written.
+
 ## [0.1.0] - 2026-12-20
 
 First public release on PyPI as `fleetdeck-mcp` (Linux only, alpha).
