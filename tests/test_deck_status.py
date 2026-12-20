@@ -112,6 +112,29 @@ def test_states_sources_and_order():
     assert r["counts"] == {"waiting_for_approval": 1, "waiting_for_user": 1, "working": 2, "idle": 1}
 
 
+def test_approval_hint_says_where_to_approve():
+    a = window("needs ok", status="waiting", waiting_for="permission prompt", cwd="/w/app")
+    transcript(a, [typed("deploy", 30)])
+    b = window("needs ok rc", status="waiting", waiting_for="permission prompt", rc=True)
+    transcript(b, [typed("deploy", 30)])
+    q = window("asks", status="waiting", waiting_for="input")
+    transcript(q, [typed("which db?", 10)])
+    busy = window("busy", status="busy")
+    transcript(busy, [typed("go", 10)])
+    w = {x["window_name"]: x for x in tools.deck_status()["windows"]}
+    h = w["needs ok"]["approve_in_window"]
+    assert h["host"] == "Ptyxis terminal" and h["window_name"] == "needs ok" and h["cwd"] == "/w/app"
+    assert h["remote_control"] is False and "Ctrl+Shift+O" in h["find_tab"]
+    assert '"needs ok"' in h["note"] and "in the terminal window" in h["note"] and "Code tab" not in h["note"]
+    assert "never sends the approval" in h["note"]
+    hr = w["needs ok rc"]["approve_in_window"]
+    assert hr["remote_control"] is True and "Code tab" in hr["note"]
+    hq = w["asks"]["approve_in_window"]
+    assert hq["window_name"] == "asks" and "answer it in" in hq["note"] and "permission prompt" not in hq["note"]
+    assert "never answers on the user's behalf" in hq["note"] and "Code tab" not in hq["note"]
+    assert "approve_in_window" not in w["busy"]
+
+
 def test_no_tool_output_and_short_reply():
     a = window("w")
     transcript(a, [typed("x" * 500, 5)] + answer("y" * 300, 4, tool_output="TOKEN=SECRET-VALUE") + [done(4)])

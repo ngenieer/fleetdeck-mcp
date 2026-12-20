@@ -11,6 +11,15 @@ and the project uses [Semantic Versioning](https://semver.org/).
   `github-release`, `contents: write` only, the run's own token). Its body is the version's CHANGELOG section plus a
   PyPI link line, built by `scripts/release_notes.py`, which fails when the section is missing or empty. A release
   that already exists for the tag gets its body updated instead. No files are attached.
+- `deck_status`: a window in `waiting_for_approval` or `waiting_for_user` gets `approve_in_window` — a short note
+  telling the client to ask the user to approve, deny or answer in that window (or in the Claude app's Code tab when Remote Control is on),
+  with the window's host, name, folder, Remote Control flag and, for Ptyxis / GNOME Terminal / tmux, how to find the
+  tab. fleetdeck still never sends an approval itself.
+
+### Removed
+
+- `self_check.socket_delivery`, the one-line pointer to the `delivery` section kept since the rename (12-15), now
+  that 0.1.x releases are out.
 
 ## [0.1.2] - 2026-12-21
 
