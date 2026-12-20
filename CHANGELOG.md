@@ -5,6 +5,14 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Ptyxis: a window fleetdeck opened (when no Ptyxis window existed, or with `placement="window"`) never showed a tab
+  bar, so tabs added to it later looked like they replaced the earlier session; only Alt+1…9 switched between them.
+  On Ptyxis 50, `ptyxis --new-window -- <command>` makes a command window that keeps its tab bar hidden. New windows
+  are now opened with `--tab-with-profile= --new-window` (the default profile), which makes a regular window whose
+  tab bar appears once it has two tabs. Windows opened before this fix stay as they are.
+
 ## [0.1.1] - 2026-12-20
 
 ### Added
