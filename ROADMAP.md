@@ -13,7 +13,7 @@ Status:
 
 ## 1. Small cleanup
 
-Nothing open (the last three items were done 12-15, see [§9](#9-done-12-11--12-15)).
+Nothing open (the last three items were done 12-15, see [§10](#10-done-12-11--12-15)).
 
 ## 2. Adapter
 
@@ -46,11 +46,13 @@ The later steps (abstract permission levels, session → agent routing, conforma
 
 ## 5. Hardening
 
+The first two items were moved to the top of this table on 12-20, after the repository went public.
+
 | Item | Status | Background |
 |---|---|---|
+| Option to limit which sessions can be read (`read_cli_session`, `list_cli_sessions`, …) to sessions whose folder is inside the allowed roots | todo — priority raised after the repo went public (12-20) | [README: Security policy](README.md#security-policy); raised after the repo went public, 12-20 |
+| Option to turn off or redact prompts in the server log (tool calls are logged with their raw arguments) | todo — priority raised after the repo went public (12-20) | `_LoggedFastMCP` in [fleetdeck/tools.py](fleetdeck/tools.py); raised after the repo went public, 12-20 |
 | Confirmation dialogs without zenity: `kdialog` (KDE) or `yad` as alternatives | todo | [README: Choosing the receiving window](README.md#choosing-the-receiving-window) |
-| Option to limit which sessions can be read (`read_cli_session`, `list_cli_sessions`, …) to sessions whose folder is inside the allowed roots | todo | [README: Security policy](README.md#security-policy) |
-| Option to turn off or redact prompts in the server log (tool calls are logged with their raw arguments) | todo | `_LoggedFastMCP` in [fleetdeck/tools.py](fleetdeck/tools.py) |
 | `deck_status`: for windows in `waiting_for_user` / `waiting_for_approval`, also return a hint to approve in that window directly, with where to find it (tab, or Remote Control name). The server still never sends an approval itself | todo | [README: When the receiving window refuses](README.md#when-the-receiving-window-refuses), [docs/adapters.md §6 rule 7](docs/adapters.md#6-tmux-input-for-agents-without-a-delivery-channel) |
 | Delegated instructions and one-time grants — first version built and window-tested (12-14). **Out-of-band approval built and tested for real (12-15)**: `grant_action` and `close_cli_window(force=true)` ask the desktop dialog (unless the screen is locked) and the owner's phone (dedicated Telegram approval bot) at once; the first answer counts; with neither, grants are off and force is refused. Dialog deny/approve, phone approve, desktop deny, locked screen and force close all passed ([docs/oob-approval.md §15](docs/oob-approval.md#15-tests)) | done (12-15) | [docs/oob-approval.md](docs/oob-approval.md), [docs/grant-action.md](docs/grant-action.md) |
 | Approval channels after Telegram and the desktop dialog: next **Slack (Socket Mode)** and **Discord (gateway)** (buttons, no inbound port); later, for higher assurance, a **passkey (WebAuthn) page** on a private network (Tailscale). On hold: Matrix, ntfy, Pushover, OTP codes, KakaoTalk, email, Signal (reasons in the doc). The channel structure is ready (adding one = a channel file + one registry line, §7b) | todo | [docs/oob-approval.md §16a](docs/oob-approval.md#16a-channel-roadmap-owner-2026-12-15) |
@@ -73,7 +75,7 @@ The later steps (abstract permission levels, session → agent routing, conforma
 
 | Item | Status | Background |
 |---|---|---|
-| Make the repository public | decision needed | |
+| Make the repository public | done (12-18, owner decision) | owner decision 12-18: the commit history is not rewritten; only commits from now on use the GitHub noreply address |
 | Publish to PyPI as `fleetdeck-mcp` (the name was free when the project was renamed — check again before publishing) | decision needed | [NOTES.md, renamed to fleetdeck](NOTES.md#12-11--renamed-to-fleetdeck) |
 | Relax the `mcp==1.30.0` pin to a range, after CI tests new `mcp` versions | decision needed | [README: Environment variables](README.md#environment-variables) (the pin is noted at the end of that section) |
 
@@ -105,7 +107,16 @@ Checked 12-12. Where each kind of Claude conversation runs, and whether it can r
 | Run fleetdeck as an HTTP MCP server, expose it through a tunnel and register it as a claude.ai custom connector, so cloud threads call it without the Desktop app. **High risk:** it effectively opens a public command-execution entry point to this machine, so it needs strong authentication and a narrower tool set. It also needs an always-on process and tunnel, and opening new windows still needs a graphical session | decision needed | depends on "HTTP transport" in [§7](#7-optional); today the server is stdio only (`mcp.run()` in `main`, [fleetdeck/tools.py](fleetdeck/tools.py)) |
 | Test again if new Projects gets an option to run a thread locally | todo | the cloud-thread findings above |
 
-## 9. Done (12-11 – 12-15)
+## 9. Orchestration and review
+
+| Item | Status | Background |
+|---|---|---|
+| Task units: one record per task tying together the window and branch working on it, its state (`working` / `blocked` / `waiting_for_approval` / `done`) and a short summary of the result, so `deck_status` can be read as a task board; dependencies (when A is done, its result is handed to B); fan-out/fan-in — split work across several windows and collect the results | decision needed | proposed 12-20 (owner chat) |
+| Review loop: a window other than the one that wrote the change reviews it; a task counts as `done` only after the server has checked that tests/build pass, not just because the window says it is finished; reports are marked `verified` or `claimed only` | decision needed | proposed 12-20 (owner chat) |
+| Per-window budget: limits on tokens, time and number of turns per window; when one is exceeded the window is stopped and the owner notified | todo | proposed 12-20 (owner chat) |
+| Approval audit record: a history of `grant_action` and `close_cli_window(force=true)` approvals (what, when, through which channel, outcome), with no secret values | todo | proposed 12-20 (owner chat) |
+
+## 10. Done (12-11 – 12-15)
 
 - (12-15) fleetdeck windows start with `--strict-mcp-config` (no MCP servers unless the settings profile lists them in `mcp_servers`); a window that hasn't registered is reported as `waiting_for_startup_prompt` (`open_cli_window`, `get_reply`, `deck_status`, one notice). Checked for real: neither the MCP question nor the "pre-approves MCP servers" trust question appeared ([docs/delegation-and-permissions.md](docs/delegation-and-permissions.md#mcp-servers-in-fleetdeck-windows-12-15))
 - (12-15) Approval bot webhook check: the phone channel isn't used while the bot has a webhook (`getWebhookInfo` at start and every 5 minutes, getUpdates 409 counts the same), shown in `self_check` without the URL; the webhook is never removed ([docs/oob-approval.md §10](docs/oob-approval.md#10-polling))
