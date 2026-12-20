@@ -18,7 +18,7 @@ TMP = Path(tempfile.mkdtemp(prefix="ccm-launch-")).resolve()
 os.environ.update(FLEETDECK_ALLOWED_ROOTS=str(TMP), FLEETDECK_STATE=str(TMP / "state"), FLEETDECK_PROJECTS_DIR=str(TMP / "p"),
                   FLEETDECK_REGISTRY_DIR=str(TMP / "r"), FLEETDECK_NO_FALLBACK="1", FLEETDECK_SHELL="none")
 for k in ("FLEETDECK_TERMINAL", "FLEETDECK_TERMINAL_CMD", "FLEETDECK_TERMINAL_SCOPE", "FLEETDECK_REMOTE_CONTROL",
-          "FLEETDECK_NOTIFY"):
+          "FLEETDECK_NOTIFY", "FLEETDECK_PLACEMENT"):
     os.environ.pop(k, None)
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 for _m in [m for m in sys.modules if m in ("fleetdeck", "fleetdeck_mcp") or m.startswith("fleetdeck.")]:
@@ -250,6 +250,44 @@ def test_window_placement_has_no_tab_note(launch):
     launch["running"] = True
     r = _open("window")
     assert "--new-window" in launch["popen"][-1][0] and "tab_note" not in r
+
+
+# --- FLEETDECK_PLACEMENT (the server's default placement; a placement given in the call wins) ---------------------
+def _open_default():
+    return tools.open_cli_window(PROMPT, cwd=str(TMP), name="win", wait_seconds=0, wait_reply_seconds=0, notify=False)
+
+
+@pytest.mark.parametrize("env, opened_as", [(None, "tab"), ("tab", "tab"), ("window", "window"), (" Window ", "window"),
+                                            ("windwo", "tab"), ("", "tab")])
+def test_placement_setting_when_the_call_omits_it(launch, monkeypatch, env, opened_as):
+    launch["running"] = True
+    if env is None:
+        monkeypatch.delenv("FLEETDECK_PLACEMENT", raising=False)
+    else:
+        monkeypatch.setenv("FLEETDECK_PLACEMENT", env)
+    r = _open_default()
+    assert r["opened_as"] == opened_as
+    assert ("--new-window" in launch["popen"][-1][0]) == (opened_as == "window")
+
+
+@pytest.mark.parametrize("env, given", [("window", "tab"), ("tab", "window"), ("windwo", "window")])
+def test_placement_given_in_the_call_wins(launch, monkeypatch, env, given):
+    launch["running"] = True
+    monkeypatch.setenv("FLEETDECK_PLACEMENT", env)
+    assert _open(given)["opened_as"] == given
+
+
+def test_placement_in_self_check(monkeypatch):
+    monkeypatch.delenv("FLEETDECK_PLACEMENT", raising=False)
+    sc = tools.self_check()
+    assert sc["config"]["placement"] == {"value": "tab", "from": "default"} and "config_warning" not in sc
+    monkeypatch.setenv("FLEETDECK_PLACEMENT", "window")
+    sc = tools.self_check()
+    assert sc["config"]["placement"] == {"value": "window", "from": "FLEETDECK_PLACEMENT"} and "config_warning" not in sc
+    monkeypatch.setenv("FLEETDECK_PLACEMENT", "windwo")
+    sc = tools.self_check()
+    assert sc["config"]["placement"]["value"] == "tab" and "unknown value" in sc["config"]["placement"]["note"]
+    assert "treated as tab" in sc["config_warning"]["FLEETDECK_PLACEMENT"]
 
 
 if __name__ == "__main__":

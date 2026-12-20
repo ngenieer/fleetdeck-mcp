@@ -5,6 +5,14 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `FLEETDECK_PLACEMENT` (`tab`, the default, or `window`): where `open_cli_window` opens when the call omits
+  `placement`. A `placement` given in the call still wins. An unknown value counts as `tab`, and `self_check` warns
+  about it (`config_warning`); `config.placement` shows the value in use and its source. In the tool schema,
+  `placement` now defaults to null (meaning "use the server setting") instead of `"tab"`. If the Ptyxis tab-bar fix
+  below breaks with a later Ptyxis, `FLEETDECK_PLACEMENT=window` is the way around it.
+
 ### Fixed
 
 - Ptyxis: a window fleetdeck opened (when no Ptyxis window existed, or with `placement="window"`) never showed a tab

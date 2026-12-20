@@ -623,6 +623,17 @@ def _form_elicitation_supported(ctx: Context) -> bool:
     return not (getattr(e, "form", None) is None and getattr(e, "url", None) is not None)
 
 
+# Where open_cli_window puts a window when the call doesn't say (FLEETDECK_PLACEMENT): "tab" (default — a new tab in the
+# most recently used terminal window) or "window" (always a new window). A placement passed in the call wins.
+PLACEMENTS = ("tab", "window")
+
+
+def _placement() -> str:
+    """FLEETDECK_PLACEMENT. An unknown value counts as "tab" (the default); self_check warns about it."""
+    v = os.environ.get("FLEETDECK_PLACEMENT", "tab").strip().lower() or "tab"
+    return v if v in PLACEMENTS else "tab"
+
+
 def _close_scope() -> str:
     v = os.environ.get("FLEETDECK_CLOSE_SCOPE", "opened").strip().lower()
     return v if v in ("opened", "all") else "opened"
