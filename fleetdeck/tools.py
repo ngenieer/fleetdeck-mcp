@@ -15,7 +15,7 @@ import anyio
 from mcp.server.fastmcp import Context, FastMCP
 from pydantic import Field, create_model
 
-from . import approval_channels, approvals, audit, grants, policy, state, terminals
+from . import approval_channels, approvals, audit, dialogs, grants, policy, state, terminals
 from . import notify as notifications
 from .agents import base, delivery, registry
 
@@ -1689,6 +1689,7 @@ def _config_report() -> dict:
         "session_scope": _mode_setting(policy._session_scope(), "SESSION_SCOPE", policy.SESSION_SCOPES),
         "log_args": _mode_setting(policy._log_args_mode(), "LOG_ARGS", policy.LOG_ARGS_MODES),
         "placement": _mode_setting(policy._placement(), "PLACEMENT", policy.PLACEMENTS),
+        "desktop_dialog": _mode_setting(dialogs.choice(), "DESKTOP_DIALOG", dialogs.CHOICES),
         "default_cwd": state._setting(state._default_cwd(), "CWD"),
         "terminal": {"value": terminal,
                      "from": state._env_source("TERMINAL_CMD") if state._env_source("TERMINAL_CMD") != "default" else state._env_source("TERMINAL")},

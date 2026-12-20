@@ -230,7 +230,13 @@ so a stray Enter doesn't approve; its own timeout is the time left until the req
 
 ## 7a. The desktop dialog channel
 
-- Program: `zenity` (as for the window-choice dialog). Not installed → the channel is unavailable.
+- Program: `zenity`, `kdialog` or `yad` (as for the window-choice dialog; `fleetdeck/dialogs.py`): the first installed in
+  that order, or the one `FLEETDECK_DESKTOP_DIALOG` names (then only that one). None installed → the channel is
+  unavailable. `self_check` → `approval.desktop.program` / `program_setting`. Exit codes are evened out: Approve = 0
+  for all; Deny or closed = zenity 1, kdialog 1/2, yad 1/252; timed out = zenity 5, yad 70 (→ the request expires on
+  its own time). kdialog has no timeout option, so the dialog stays until the watcher closes it at expiry or when
+  another channel answers. Added 12-21 (ROADMAP §5); kdialog and yad are checked with fakes only, not on a real
+  desktop.
 - Environment: the MCP client may start the server without `WAYLAND_DISPLAY` / `DISPLAY` / `DBUS_SESSION_BUS_ADDRESS`
   (observed 2026-12-15: the server started by the Desktop app has none of them). As for the window-choice dialog, the
   server fills them in from the user session (`$XDG_RUNTIME_DIR/wayland-*`, `/tmp/.X11-unix/X0`, `$XDG_RUNTIME_DIR/bus`;

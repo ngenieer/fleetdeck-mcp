@@ -89,7 +89,7 @@ def _norm(t: str) -> str:
 # A person confirms the receiving window (owner decision 12-10: avoid messages going to the wrong window when several are open).
 # Confirmation methods in order of preference (FLEETDECK_CONFIRM=auto):
 #  1) client selection form (elicitation form) — a dropdown inside the chat
-#  2) desktop confirmation dialog (zenity) — the server shows it directly. The model cannot click it.
+#  2) desktop confirmation dialog (zenity, kdialog or yad: dialogs.py) — the server shows it directly. The model cannot click it.
 #     (Claude Desktop, observed 12-10: no elicitation declared and no tool-approval prompt → this is the real confirmation step)
 #  3) if neither is possible, don't send.
 # With FLEETDECK_CONFIRM=client-approval, 2) is replaced by a target_label check + the client's approval UI (no guarantee of confirmation).

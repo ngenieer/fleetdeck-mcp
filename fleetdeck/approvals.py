@@ -612,7 +612,7 @@ def reset_for_tests() -> None:
 from fleetdeck import approval_channels as _channels  # noqa: E402
 from fleetdeck import audit  # noqa: E402
 from fleetdeck.approval_channels.base import ChannelError  # noqa: E402
-from fleetdeck.approval_channels.desktop import ENV_DESKTOP, DesktopChannel, ZenityDialog  # noqa: E402
+from fleetdeck.approval_channels.desktop import ENV_DESKTOP, DesktopChannel, DialogProgram, ZenityDialog  # noqa: E402
 from fleetdeck.approval_channels.telegram import (  # noqa: E402
     CALLBACK_PREFIX,
     ENV_CHAT,
@@ -629,5 +629,5 @@ from fleetdeck.approval_channels.telegram import (  # noqa: E402
 )
 
 __all__ = ["CALLBACK_PREFIX", "ENV_CHAT", "ENV_DESKTOP", "ENV_FILE", "ENV_TOKEN", "ENV_USER", "POLL_TIMEOUT",
-           "ApprovalService", "ChannelError", "DesktopChannel", "TelegramAPI", "TelegramChannel", "ZenityDialog",
+           "ApprovalService", "ChannelError", "DesktopChannel", "DialogProgram", "TelegramAPI", "TelegramChannel", "ZenityDialog",
            "default_config_path", "keyboard", "load_config", "parse_callback", "service"]

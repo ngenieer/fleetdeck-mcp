@@ -2,6 +2,10 @@
 
 The model can't press it, so it is out of band like the phone; what the server can't know is whether the owner is in
 front of the screen — hence other channels run alongside, and a locked screen gets no dialog.
+
+The program is zenity, kdialog or yad (fleetdeck/dialogs.py: FLEETDECK_DESKTOP_DIALOG, else the first installed in
+that order); their exit codes and timeouts are evened out there. kdialog has no timeout of its own: the watcher closes
+the dialog when the request expires, as it does when another channel answers first.
 """
 
 from __future__ import annotations
@@ -14,16 +18,18 @@ import time
 from typing import Callable
 
 from fleetdeck import approvals as core
+from fleetdeck import dialogs
 
 ENV_DESKTOP = "FLEETDECK_APPROVAL_DESKTOP"  # "off": never use the desktop dialog channel
 
 
-class ZenityDialog:
+class DialogProgram:
     """The dialog program: availability, lock state, show, close. `env_fn` returns the environment for the dialog
     (the server fills in the user session's display and bus when the MCP client started it without them —
-    policy._native_env). Tests replace it with a fake that has the same four methods."""
+    policy._native_env). Tests replace it with a fake that has the same four methods. `program()` is the program
+    used now (dialogs.pick), re-read on every call so a changed setting or a newly installed program counts."""
 
-    PROGRAM = "zenity"
+    PROGRAM = dialogs.PROGRAMS[0]  # the first choice; kept for older callers — program() is what is used
     _SCREENSAVERS = (("org.gnome.ScreenSaver", "/org/gnome/ScreenSaver", "org.gnome.ScreenSaver"),
                      ("org.freedesktop.ScreenSaver", "/org/freedesktop/ScreenSaver", "org.freedesktop.ScreenSaver"))
 
@@ -37,11 +43,14 @@ class ZenityDialog:
         display = env.get("WAYLAND_DISPLAY") or env.get("DISPLAY")
         bus = env.get("DBUS_SESSION_BUS_ADDRESS")
         reason = ("turned off (FLEETDECK_APPROVAL_DESKTOP=off)" if os.environ.get(ENV_DESKTOP, "").lower() == "off" else
-                  f"{self.PROGRAM} is not installed" if not self.which(self.PROGRAM) else
+                  dialogs.missing_reason() if not self.program() else
                   "no graphical session (neither WAYLAND_DISPLAY nor DISPLAY)" if not display else
                   "no session bus (DBUS_SESSION_BUS_ADDRESS)" if not bus else None)
         return {"available": reason is None, "reason": reason,
                 "lock_detection": "gdbus" if self.which("gdbus") and bus else "unavailable"}
+
+    def program(self) -> str | None:
+        return dialogs.pick(self.which)
 
     def locked(self) -> bool | None:
         """Is the screen locked? GNOME's (then freedesktop's) ScreenSaver.GetActive over the session bus.
@@ -64,12 +73,14 @@ class ZenityDialog:
         return None
 
     def show(self, rec: dict, seconds: float):
-        """Start the dialog (non-blocking). → the process. Exit 0 = Approve, 1 = Deny (or closed), 5 = timed out."""
-        import html
-        text = html.escape(core.render(rec)) + "\n\n<b>The same request is on your phone; the first answer counts.</b>"
-        cmd = [self.PROGRAM, "--question", f"--title=fleetdeck approval {rec['match_code']}", "--text=" + text,
-               "--ok-label=Approve", "--cancel-label=Deny", "--default-cancel", "--width=560",
-               f"--timeout={max(1, int(seconds))}"]
+        """Start the dialog (non-blocking). → the process; its exit code is read with dialogs.answer (Approve / Deny or
+        closed / timed out, per program)."""
+        prog = self.program()
+        if prog is None:
+            raise OSError(dialogs.missing_reason())
+        cmd = dialogs.question_cmd(prog, f"fleetdeck approval {rec['match_code']}", core.render(rec), "Approve", "Deny",
+                                   seconds, width=560, default_cancel=True,
+                                   emphasis="The same request is on your phone; the first answer counts.")
         return self.popen(cmd, env=self.env_fn(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                           stderr=subprocess.DEVNULL, start_new_session=True)
 
@@ -87,24 +98,32 @@ class ZenityDialog:
             pass
 
 
+ZenityDialog = DialogProgram  # the name before kdialog and yad were added
+
 
 class DesktopChannel:
-    """The channel around a dialog backend (ZenityDialog, or a fake). Also exposes the backend's status / locked /
+    """The channel around a dialog backend (DialogProgram, or a fake). Also exposes the backend's status / locked /
     show / close, so `DesktopChannel(env_fn)` can be used directly to check the desktop (self_check)."""
 
     name, via, where, label = "desktop", "desktop", "on the desktop", "desktop dialog"
     title = "the desktop dialog"
     asked_where = "in a dialog on this computer's screen"
     ask_priority = 0                         # first: the dialog appears at once
-    PROGRAM = ZenityDialog.PROGRAM
+    PROGRAM = DialogProgram.PROGRAM
 
     def __init__(self, env_fn: Callable[[], dict] | None = None, which: Callable = shutil.which,
                  run: Callable = subprocess.run, popen: Callable = subprocess.Popen, dialog=None,
                  dialog_poll: float = 0.5):
-        self.dialog = dialog if dialog is not None else ZenityDialog(env_fn, which, run, popen)
+        self.dialog = dialog if dialog is not None else DialogProgram(env_fn, which, run, popen)
         self.dialog_poll = dialog_poll
         self.hub = None
         self._open: dict[str, object] = {}
+        self._programs: dict[str, str] = {}  # request id → the program its dialog runs (exit codes differ)
+
+    def program(self) -> str | None:
+        """The dialog program in use now (a fake backend: its PROGRAM)."""
+        p = getattr(self.dialog, "program", None)
+        return p() if callable(p) else getattr(self.dialog, "PROGRAM", None)
 
     @classmethod
     def from_settings(cls, env, given: dict, tuning: dict):
@@ -130,7 +149,8 @@ class DesktopChannel:
         if env.get(ENV_DESKTOP, "").lower() != "off":
             env_fn = getattr(ch.dialog, "env_fn", None)
             session = env_fn() if env_fn else {}
-            out.update({"program": cls.PROGRAM, "lock_detection": st.get("lock_detection"),
+            out.update({"program": ch.program(), "program_setting": dialogs.choice(env),
+                        "lock_detection": st.get("lock_detection"),
                         "screen_locked_now": ch.locked() if st["available"] else None,
                         "session_variables": {k: ("server environment" if env.get(k) else "filled in from the user session")
                                               for k in ("WAYLAND_DISPLAY", "DISPLAY", "DBUS_SESSION_BUS_ADDRESS")
@@ -161,11 +181,13 @@ class DesktopChannel:
                 return False, f"unavailable ({st['reason']})"
             if self.locked() is True:
                 return False, "skipped (screen locked)"
+            prog = self.program() or dialogs.PROGRAMS[0]
             proc = self.show(rec, float(rec["expires_at"]) - self.hub.clock())
         except Exception as e:  # noqa: BLE001 — a broken dialog must not break the request
             core._log("approval_dialog_failed", request_id=rec["request_id"], error=type(e).__name__)
             return False, f"failed ({type(e).__name__})"
         self._open[rec["request_id"]] = proc
+        self._programs[rec["request_id"]] = prog
         threading.Thread(target=self._watch, args=(rec["request_id"], proc), daemon=True,
                          name="fleetdeck-approval-dialog").start()
         return True, "shown"
@@ -201,11 +223,12 @@ class DesktopChannel:
                 continue
             time.sleep(self.dialog_poll)
         self._open.pop(rid, None)
-        if rc == 0:
+        ans = dialogs.answer(self._programs.pop(rid, dialogs.PROGRAMS[0]), rc)
+        if ans == dialogs.ACCEPT:
             hub.decide(rid, "approve", self.via)
-        elif rc == 1:
+        elif ans == dialogs.CANCEL:
             hub.decide(rid, "deny", self.via)
-        elif rc == 5:
+        elif ans == dialogs.TIMEOUT:
             hub.expire_due()
         else:  # killed or failed: this channel is out for the request; another may still answer
             r = core.load(hub.root, rid)
