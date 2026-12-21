@@ -5,6 +5,8 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-21
+
 ### Added
 
 - `grant_action` is refused when the fleetdeck server runs inside a Claude Code session (registered with
