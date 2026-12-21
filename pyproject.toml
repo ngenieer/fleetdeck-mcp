@@ -21,7 +21,7 @@ classifiers = [
 ]
 requires-python = ">=3.12"
 dependencies = [
-    "mcp>=1.30,<2",  # 2.x not supported yet (ROADMAP §6)
+    "mcp>=1.30,<3",  # 1.x and 2.x both supported (fleetdeck/mcp_compat.py); CI tests the lowest 1.x and the locked 2.x
 ]
 
 [project.urls]

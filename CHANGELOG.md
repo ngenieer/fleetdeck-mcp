@@ -5,6 +5,21 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- `mcp` 2.x is supported: the dependency is now `mcp>=1.30,<3`, and `uv.lock` pins `mcp` 2.4.0. The 1.x/2.x
+  differences are in `fleetdeck/mcp_compat.py` (`FastMCP` → `MCPServer`, `call_tool`'s new `context` argument
+  instead of `get_context()`, snake_case protocol fields). CI runs the tests on the locked 2.x and on `mcp==1.30.0`.
+  Tool results are the same on both. One difference is visible on 2.x: tool input/output schemas no longer carry
+  the titles pydantic derives from names (`"title": "Cwd"`, `"run_taskArguments"`); 2.x leaves them out itself.
+- On `mcp` 2.x, a refused or failed tool call still reaches the client as `Error executing tool <name>: <reason>`
+  (2.x alone would send only `Error executing tool <name>`), and plain-function tools still run one at a time,
+  as on 1.x, though no longer on the event loop.
+- On `mcp` 2.x, a client connected with the 2026-07-28 protocol gets no elicitation forms (`self_check` →
+  `client.form_elicitation: false`), because that protocol has no server-initiated requests; window choice, close
+  confirmation and grants then use the dialog / client-approval / out-of-band paths. The server reports fleetdeck's
+  own version in `serverInfo` (1.x reported the `mcp` package's version).
+
 ## [0.1.3] - 2026-12-21
 
 ### Added

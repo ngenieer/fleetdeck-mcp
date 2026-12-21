@@ -12,9 +12,8 @@ import shlex
 import time
 from pathlib import Path
 
-from mcp.server.fastmcp import Context
-
 from . import dialogs, state
+from .mcp_compat import Context, can_send_request
 
 # bypassPermissions is left out on purpose: in non-interactive mode it would open every tool without approval.
 ALLOWED_MODES = {"acceptEdits", "auto", "manual", "dontAsk", "plan"}
@@ -634,7 +633,9 @@ def _native_choose(opts: list[dict], suggested: dict | None, message: str) -> tu
 def _form_elicitation_supported(ctx: Context) -> bool:
     try:
         caps = ctx.session.client_params.capabilities
-    except AttributeError:
+    except (AttributeError, ValueError, RuntimeError, LookupError):
+        return False
+    if not can_send_request(ctx):  # mcp 2.x on a 2026-07-28 connection: no server-initiated requests (NoBackChannelError)
         return False
     e = getattr(caps, "elicitation", None)
     if e is None:

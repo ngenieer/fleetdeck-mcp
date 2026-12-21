@@ -369,7 +369,7 @@ Checks before implementation (2026-12-14, Claude Code 2.1.346, disposable `claud
 | Claude Desktop, Code tab | supported for "servers added to Claude as connectors" | same page |
 | Claude Code (CLI) as client | supported: "Claude Code declares `elicitation: {form: {}, url: {}}`" (form only, `{}`, for claude.ai connectors) | code.claude.com/docs/en/mcp, "Respond to MCP elicitation requests" |
 | Claude Desktop with fleetdeck as a **local stdio** server | **not declared** when observed 12-10 (capabilities: roots and MCP Apps only) | [NOTES.md](../NOTES.md); comment on `CONFIRM_MODE` in `fleetdeck/state.py` |
-| Python MCP SDK in fleetdeck | `mcp==1.30.0` supports elicitation (`ctx.elicit`, `ElicitationCapability` with `form`/`url`); fleetdeck already uses it for window selection (`policy._form_elicitation_supported`). Its latest protocol is **2025-11-25** — older than the 2026-07-28 the Claude chat docs ask for | installed package, `mcp.types.LATEST_PROTOCOL_VERSION` |
+| Python MCP SDK in fleetdeck | `mcp==1.30.0` supports elicitation (`ctx.elicit`, `ElicitationCapability` with `form`/`url`); fleetdeck already uses it for window selection (`policy._form_elicitation_supported`). Its latest protocol is **2025-11-25** — older than the 2026-07-28 the Claude chat docs ask for. (12-21: mcp 2.x is now supported too and speaks 2026-07-28, but on such a connection `ctx.elicit` is refused — no server-initiated requests — so fleetdeck offers no form there; see ROADMAP §6) | installed package, `mcp.types.LATEST_PROTOCOL_VERSION` |
 
 Conclusion: **unconfirmed for the owner's setup.** Elicitation from Claude chat needs (a) the server reached as a
 connector and (b) protocol 2026-07-28, which the pinned SDK doesn't speak; the one observation of Desktop + local

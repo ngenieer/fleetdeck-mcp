@@ -1,4 +1,4 @@
-"""The MCP tool layer: the FastMCP server, the 15 tools (argument checks, result keys, tool docs) and main()."""
+"""The MCP tool layer: the MCP server (FastMCP in mcp 1.x, MCPServer in 2.x — mcp_compat), the 15 tools (argument checks, result keys, tool docs) and main()."""
 
 from __future__ import annotations
 
@@ -12,36 +12,52 @@ from datetime import datetime
 from pathlib import Path
 
 import anyio
-from mcp.server.fastmcp import Context, FastMCP
 from pydantic import Field, create_model
 
 from . import approval_channels, approvals, audit, dialogs, grants, host, policy, state, terminals
 from . import notify as notifications
 from .agents import base, delivery, registry
+from .mcp_compat import MCP2, Context, Server, attr, client_params, server_kwargs, tool_error
 
 
-class _LoggedFastMCP(FastMCP):
+class _LoggedFastMCP(Server):
     """Log every tool call before argument validation: tool name, arguments, errors.
     (On 12-10 a Desktop call failed with no argument log — this records what actually arrived.)
     FLEETDECK_LOG_ARGS decides how much of the arguments: redact (default: prompts, messages and other
     long text as length + short hash) / full (raw, only when set explicitly) / off (argument names only) — policy._logged_args."""
 
     _caps_logged = False
+    _sync_lock: anyio.Lock | None = None  # mcp 2.x: plain-def tools one at a time (call_tool)
 
-    async def call_tool(self, name, arguments):
+    async def call_tool(self, name, arguments, *rest, **kw):
+        # mcp 2.x passes the request's Context as a third argument (context=); 1.x has get_context() instead.
         if not self._caps_logged:
             try:
-                cp = self.get_context().session.client_params
-                state._log("client", info=cp.clientInfo.model_dump(), capabilities=cp.capabilities.model_dump(exclude_none=True))
+                ctx = rest[0] if rest else kw.get("context")
+                cp = client_params(ctx) if ctx is not None else self.get_context().session.client_params
+                state._log("client", info=attr(cp, "client_info", "clientInfo").model_dump(by_alias=True),
+                           capabilities=cp.capabilities.model_dump(by_alias=True, exclude_none=True))
                 type(self)._caps_logged = True
             except Exception as e:
                 state._log("client_caps_error", error=str(e))
         state._log("call", tool=name, **policy._logged_args(arguments))
         try:
-            out = await super().call_tool(name, arguments)
+            tool = self._tool_manager.get_tool(name) if MCP2 else None
+            if tool is not None and not tool.is_async:
+                # mcp 2.x runs plain-def tools on worker threads, so two of them could run at once; on 1.x they ran
+                # on the event loop one after another. Keep that order (they still no longer block the loop).
+                if self._sync_lock is None:
+                    type(self)._sync_lock = anyio.Lock()
+                async with self._sync_lock:
+                    out = await super().call_tool(name, arguments, *rest, **kw)
+            else:
+                out = await super().call_tool(name, arguments, *rest, **kw)
         except Exception as e:
-            state._log("call_error", tool=name, error=f"{type(e).__name__}: {e}")
-            raise
+            err = tool_error(name, e)  # mcp 2.x: keep 1.x's "Error executing tool <name>: <message>" for the client
+            state._log("call_error", tool=name, error=f"{type(err).__name__}: {err}")
+            if err is e:
+                raise
+            raise err from e.__cause__
         return out
 
 
@@ -76,6 +92,7 @@ _INSTR_DIALOG = """
 mcp = _LoggedFastMCP(
     "fleetdeck",
     instructions=_INSTR_COMMON + (_INSTR_PICKER if state._CONFIRM_MODE_AT_START == "client-approval" else _INSTR_DIALOG),
+    **server_kwargs(),
 )
 
 
@@ -1762,24 +1779,21 @@ def _mode_setting(value: str, suffix: str, known: tuple) -> dict:
 def _client_report(ctx: Context | None) -> dict:
     """What the connected MCP client declared at initialize: name, version, protocol version and capabilities —
     in particular whether it can show elicitation forms (docs/grant-action.md, T9). Names only, no values."""
-    try:
-        p = ctx.session.client_params if ctx is not None else None
-    except (AttributeError, ValueError):
-        p = None
+    p = client_params(ctx)
     if p is None:
         return {"known": False, "note": "no initialize data for this call (not called through an MCP session)"}
     caps = p.capabilities
     e = getattr(caps, "elicitation", None)
     try:
-        declared = sorted(caps.model_dump(exclude_none=True).keys())
+        declared = sorted(caps.model_dump(by_alias=True, exclude_none=True).keys())
     except Exception:  # noqa: BLE001 — informational only
         declared = []
-    info = getattr(p, "clientInfo", None)
+    info = attr(p, "client_info", "clientInfo")
     return {
         "known": True,
         "name": getattr(info, "name", None),
         "version": getattr(info, "version", None),
-        "protocol_version": getattr(p, "protocolVersion", None),
+        "protocol_version": attr(p, "protocol_version", "protocolVersion"),
         "capabilities": {
             "declared": declared,
             # per the spec, an elicitation capability with neither form nor url set means form only
