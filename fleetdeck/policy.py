@@ -434,6 +434,39 @@ def _str_map(v) -> bool:
     return isinstance(v, dict) and all(isinstance(k, str) and isinstance(x, str) for k, x in v.items())
 
 
+_FLEETDECK_NAMES = {"fleetdeck", "fleetdeck-mcp", "fleetdeck_mcp", "fleetdeck_mcp.py", "fleetdeck-grant-hook"}
+_FLEETDECK_PKG_RE = re.compile(r"^(fleetdeck[-_]mcp)(\[.*\])?(\s*(==|>=|<=|~=|!=|@|<|>).*)?$", re.IGNORECASE)
+
+
+def _names_fleetdeck(word: str) -> bool:
+    """Whether one command or argument is fleetdeck itself: its program, script, package (with a version or extra) or
+    module, or a git URL of its repository."""
+    w = word.strip()
+    if not w:
+        return False
+    low = w.lower()
+    if "fleetdeck-mcp" in low and ("git+" in low or "://" in low):
+        return True
+    base = os.path.basename(low.rstrip("/"))
+    return base in _FLEETDECK_NAMES or bool(_FLEETDECK_PKG_RE.match(base)) or low in ("fleetdeck.tools", "fleetdeck.server")
+
+
+def _fleetdeck_server_problem(name: str, d: dict) -> str | None:
+    """A profile must not give a window fleetdeck itself: that window could open windows and ask for grants."""
+    words = [d.get("command") or ""] + [a for a in d.get("args") or [] if isinstance(a, str)]
+    for w in words:
+        try:
+            parts = shlex.split(w) if isinstance(w, str) else []
+        except ValueError:
+            parts = str(w).split()
+        if any(_names_fleetdeck(p) for p in parts or [w]):
+            return (f"mcp_servers.{name} runs fleetdeck itself: a window must not load fleetdeck (it could open windows "
+                    "and ask for grants from inside)")
+    if name.lower().startswith("fleetdeck"):
+        return f"mcp_servers.{name}: the name 'fleetdeck' is reserved — a window must not load fleetdeck"
+    return None
+
+
 def _mcp_servers_problems(servers) -> list[str]:
     """Why a profile's "mcp_servers" can't be used; empty when acceptable. Messages name servers and keys only, never
     values (env and headers usually hold tokens)."""
@@ -458,6 +491,8 @@ def _mcp_servers_problems(servers) -> list[str]:
                 problems.append(f"mcp_servers.{name}.args must be a list of strings")
             if "env" in d and not _str_map(d["env"]):
                 problems.append(f"mcp_servers.{name}.env must map names to strings")
+            if (why := _fleetdeck_server_problem(name, d)):
+                problems.append(why)
         elif kind in ("http", "sse"):
             allowed = _MCP_REMOTE_KEYS
             if not (isinstance(d.get("url"), str) and d["url"].startswith(("https://", "http://"))):
