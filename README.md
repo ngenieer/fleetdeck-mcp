@@ -53,7 +53,7 @@ Design history and field observations are in [NOTES.md](NOTES.md); the plan for 
 | `get_reply(cli_session_id, wait_seconds=45)` | The answer a window wrote to the last message sent with `send_to_session` (or to its first instruction, for windows opened with `open_cli_window`). Waits for the end of the turn. If the window has had newer instructions since (typed by the user there, or from another conversation), `newer_turns` says how many, who sent the latest, and how its answer starts, and `reply_note` says the status is for the older message. |
 | `suggest_window_setup(prompt)` | Before opening a window: working-folder candidates (folders named in the prompt → recent session folders → git repos under `~/Projects`, labeled with recent session names) and a suggested window name, for the client to confirm with the user. |
 | `open_cli_window(prompt, cwd, name?, permission_mode?, model?, placement?, remote_control?, settings_profile?, sender?)` | Open a **new terminal tab or window** (Ptyxis, GNOME Terminal, Konsole, kitty, WezTerm, Alacritty, foot, xterm, or a tmux window on headless machines — see [Opening new windows](#opening-new-windows)) running interactive `claude` with the first instruction. Returns `session_id` and `target_label` for `send_to_session`, plus the first `reply`. `settings_profile` picks a settings profile you set up (see [Security policy](#security-policy)). The first instruction carries a fleetdeck sender line ([Which conversation sent a message](#which-conversation-sent-a-message)). |
-| `self_check()` | Checks whether the Claude Code internal formats this server relies on still match: ok / degraded / broken, and what that affects. Also shows what the calling MCP client declared (`client`: name, protocol version, capabilities such as elicitation). |
+| `self_check()` | Checks whether the Claude Code internal formats this server relies on still match: ok / degraded / broken, and what that affects. Also shows what the calling MCP client declared (`client`: name, protocol version, capabilities such as elicitation), and what this server runs (`server`: `fleetdeck_version`, `mcp_version`, `mcp_major`, `mcp_compat` — the mcp 1.x or 2.x path — and `python`). |
 
 > **Grants and the first instruction.** A window's first instruction is where a delegating conversation usually puts
 > its limits ("don't merge or push"). If the plan is to lift a limit later with `grant_action`, **write that into the
@@ -397,7 +397,7 @@ sessions open, several servers run at once. What that changes:
 | `FLEETDECK_NO_FALLBACK` | unset | If set, never use the `ListAgents` fallback when the registry format is broken (used by the tests). |
 
 The `mcp` dependency is `>=1.30,<3`: both the 1.x line (1.30) and 2.x work (`uv.lock` pins the 2.x version used for
-development; CI also runs the tests on `mcp==1.30.0`). The differences are handled in `fleetdeck/mcp_compat.py`. With
+development; CI also runs the tests on `mcp==1.30.0`). The differences are handled in `fleetdeck/mcp_compat.py`; `self_check` → `server` shows which `mcp` the running server loaded. With
 2.x, a client that connects with the 2026-07-28 protocol gets no elicitation forms (that protocol has no
 server-initiated requests); fleetdeck then confirms through its other paths, as for a client that declares none.
 

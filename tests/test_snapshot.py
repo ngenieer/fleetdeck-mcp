@@ -167,7 +167,9 @@ def _seed() -> None:
 
 # ── normalization ─────────────────────────────────────────────────────────────────────────────────────────────────
 _VOLATILE = {"pid", "interactive_claude_procs", "unregistered_claude_procs", "elapsed_s", "elapsed_ms", "since_instruction_s", "confirm_ms", "exit_ms", "loaded_at",
-             "loaded_commit", "current_commit", "loaded_file_sha256", "current_file_sha256"}
+             "loaded_commit", "current_commit", "loaded_file_sha256", "current_file_sha256",
+             # self_check.server: versions of what runs the tests (differ between the mcp 1.x and 2.x runs)
+             "fleetdeck_version", "mcp_version", "mcp_major", "mcp_compat", "python"}
 _UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _TIME_RE = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d)?(\.\d+)?(Z|[+-]\d\d:\d\d)?")
 _TASK_RE = re.compile(r"\b\d{4}-\d{6}-[0-9a-f]{6}\b")
