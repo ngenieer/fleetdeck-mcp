@@ -15,7 +15,7 @@ import anyio
 from mcp.server.fastmcp import Context, FastMCP
 from pydantic import Field, create_model
 
-from . import approval_channels, approvals, audit, dialogs, grants, policy, state, terminals
+from . import approval_channels, approvals, audit, dialogs, grants, host, policy, state, terminals
 from . import notify as notifications
 from .agents import base, delivery, registry
 
@@ -811,6 +811,27 @@ def _grant_next_step(remote: str, branch: str) -> str:
             "Then check deck_status or get_reply for the grant decision — judge by that, not by the window's own account.")
 
 
+GRANT_IN_CLAUDE_CODE = ("This fleetdeck server runs inside a Claude Code session (registered with `claude mcp add`), so "
+                        "grant_action is off here: a conversation there could grant its own window, or a window could "
+                        "ask for grants from inside. Use fleetdeck registered in Claude Desktop for grants.")
+
+
+def _grant_host_refusal(sid: str) -> dict | None:
+    """grant_action's answer when this server runs inside Claude Code (host.claude_code), else None. A grant for the
+    calling session itself gets its own outcome; any other target is refused too, because the sign that this is Claude
+    Code is only best effort and the calling session is not always known (docs in fleetdeck/host.py)."""
+    h = host.claude_code()
+    if not h:
+        return None
+    self_target = bool(h.get("session_id")) and h["session_id"] == sid.lower()
+    state._log("grant_refused_in_claude_code", sid=sid, self_target=self_target, signs=h.get("signs"))
+    return {"granted": False, "session_id": sid,
+            "outcome": "refused_self_target" if self_target else "refused_in_claude_code",
+            "reason": ("The target window is the Claude Code session this server runs in: a window can't grant itself. "
+                       if self_target else "") + GRANT_IN_CLAUDE_CODE,
+            "detected_by": h.get("signs"), "next_step": GRANT_OFF_NEXT}
+
+
 @mcp.tool()
 async def grant_action(ctx: Context, target: str, target_label: str, remote: str | None = None, branch: str | None = None,
                        action: str = "git_push", source: str | None = None, into: str | None = None,
@@ -832,6 +853,8 @@ async def grant_action(ctx: Context, target: str, target_label: str, remote: str
     another session asked for it.
     - target / target_label: the window, as for send_to_session (from deck_status or list_cli_sessions(open_only=true)).
       Only windows fleetdeck opened with a grant settings profile can receive grants.
+      Refused (outcome refused_in_claude_code / refused_self_target) when this server runs inside a Claude Code
+      session (registered with `claude mcp add`): grants come from fleetdeck registered in Claude Desktop.
     - remote, branch (git_push): e.g. "origin", "feature-x". Force pushes, branch deletion, --mirror and --prune are
       never granted (always refused in the window). A new grant for the same window replaces the previous one.
     - source, into (git_merge): local branches of the window's repository; into defaults to "main".
@@ -883,6 +906,9 @@ async def grant_action(ctx: Context, target: str, target_label: str, remote: str
         raise ValueError(f"target_label doesn't match that window. The window for this session_id is '{opt['label']}'. "
                          "Call again with exactly this value as target_label.")
     sid = opt["sid"]
+    refused = await anyio.to_thread.run_sync(lambda: _grant_host_refusal(sid))
+    if refused:
+        return refused
     entry = await anyio.to_thread.run_sync(lambda: registry.for_session(sid).registration(sid))
     if entry is None:
         raise ValueError("The window's registration can't be verified (pid/start time), so no grant is written.")
@@ -1667,6 +1693,18 @@ def open_cli_window(
     return out
 
 
+def _claude_code_host_report() -> dict:
+    """Whether this server runs inside a Claude Code session (then grant_action is refused). Names signs, not values."""
+    try:
+        h = host.claude_code()
+    except Exception as e:  # noqa: BLE001 — a report, never a failure
+        return {"value": None, "from": "detected", "error": type(e).__name__}
+    if not h:
+        return {"value": False, "from": "detected"}
+    return {"value": True, "from": "detected", "signs": h.get("signs"), "calling_session_known": bool(h.get("session_id")),
+            "grant_action": "refused (runs inside Claude Code)"}
+
+
 def _config_report() -> dict:
     """The main settings as this server process actually uses them, with where each came from. Secrets are reported
     only as set / not set."""
@@ -1690,6 +1728,7 @@ def _config_report() -> dict:
         "log_args": _mode_setting(policy._log_args_mode(), "LOG_ARGS", policy.LOG_ARGS_MODES),
         "placement": _mode_setting(policy._placement(), "PLACEMENT", policy.PLACEMENTS),
         "desktop_dialog": _mode_setting(dialogs.choice(), "DESKTOP_DIALOG", dialogs.CHOICES),
+        "claude_code_host": _claude_code_host_report(),
         "default_cwd": state._setting(state._default_cwd(), "CWD"),
         "terminal": {"value": terminal,
                      "from": state._env_source("TERMINAL_CMD") if state._env_source("TERMINAL_CMD") != "default" else state._env_source("TERMINAL")},

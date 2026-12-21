@@ -289,3 +289,30 @@ def test_watch_sends_one_startup_notice(opened, monkeypatch):
     title, body = notify._format_event(evs[0], include_text=False)
     assert "startup question" in title and "folder trust" in body
     assert notify._urgent("waiting_for_startup_prompt")
+
+
+@pytest.mark.parametrize("server", [
+    {"command": "uvx", "args": ["fleetdeck-mcp"]},
+    {"command": "uvx", "args": ["fleetdeck-mcp==0.1.2"]},
+    {"command": "uvx", "args": ["--from", "git+https://github.com/ngenieer/fleetdeck-mcp", "fleetdeck-mcp"]},
+    {"command": "/home/u/.local/bin/fleetdeck-mcp"},
+    {"command": "uv", "args": ["run", "--directory", "/src/repo", "fleetdeck-mcp"]},
+    {"command": "python3", "args": ["/src/repo/fleetdeck_mcp.py"]},
+    {"command": "python3", "args": ["-m", "fleetdeck.tools"]},
+    {"command": "sh", "args": ["-c", "exec uvx fleetdeck-mcp --stdio"]},
+])
+def test_profile_that_loads_fleetdeck_is_refused(server):
+    _write("loop", {"mcp_servers": {"helper": server}})
+    with pytest.raises(ValueError, match="runs fleetdeck itself"):
+        policy._profile_mcp_servers("loop")
+    got = policy._list_settings_profiles()
+    assert "loop" not in got["profiles"] and "runs fleetdeck itself" in got["refused"]["loop"]
+
+
+def test_server_named_fleetdeck_is_refused_and_lookalikes_are_not():
+    _write("named", {"mcp_servers": {"fleetdeck": {"command": "x"}}})
+    with pytest.raises(ValueError, match="reserved"):
+        policy._profile_mcp_servers("named")
+    ok = {"docs": {"command": "uvx", "args": ["fleetdeck-mcp-docs-viewer"]}, "other": {"command": "npx", "args": ["fleet"]}}
+    _write("ok", {"mcp_servers": ok})
+    assert policy._profile_mcp_servers("ok") == ok

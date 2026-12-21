@@ -250,6 +250,20 @@ servers" warning doesn't appear either. Steps 4 and 5 (a profile's `mcp_servers`
    `~/.local/state/fleetdeck/mcp-configs/<session_id>.json` is mode 0600.
 5. `FLEETDECK_WINDOW_MCP=inherit`: the old behavior comes back (the MCP question, if `.mcp.json` servers are unanswered).
 
+**User scope and plugins (2026-12-21, owner, Claude Code 2.1.353, Linux).**
+
+- **User scope — confirmed.** With fleetdeck registered by `claude mcp add -s user`, a disposable window opened by
+  fleetdeck (default `strict`) had no fleetdeck tools: the window's own report of its servers at session start and the
+  `open_cli_window` result (`mcp: {"mode": "strict", "servers": []}`) agree.
+- **Plugin MCP servers — not kept out (unverified for fleetdeck).** The same window still had `easel` (a plugin's MCP
+  server) and `claude-in-chrome`. So `--strict-mcp-config` appears to ignore `.mcp.json` and user-scope servers but
+  not plugin MCP servers. If fleetdeck were shipped or installed as a Claude Code plugin, its windows could load
+  fleetdeck again; a plugin release needs its own block. Circumstantial only: not tried with a fleetdeck plugin.
+- **Inside-Claude-Code detection — confirmed.** In a session with the `cc-install-hardening` branch registered at user
+  scope, `self_check` showed `config.claude_code_host: true` with the environment signs (`CLAUDECODE`,
+  `CLAUDE_CODE_SESSION_ID`, `CLAUDE_CODE_ENTRYPOINT`) and `ancestor:registered`, the calling session known, and
+  `grant_action` refused. Claude Code passes those variables to its MCP servers.
+
 ## Client-side confirmation can be skipped
 
 Added 2026-12-15. The same limit that made grants off by default (G16) applies to everything confirmed with

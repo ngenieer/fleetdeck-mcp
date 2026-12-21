@@ -53,6 +53,20 @@ def _no_network(monkeypatch, request):
             break
 
 
+@pytest.fixture(autouse=True)
+def _not_inside_claude_code(monkeypatch, request):
+    """The suite is often run from a Claude Code session, so the server's "inside Claude Code" check (fleetdeck/host.py)
+    would see it and grant_action would refuse. Tests run as if served by Claude Desktop; test_host.py checks the
+    detection itself through host.detect with a fake /proc and environment."""
+    if request.node.get_closest_marker("live"):
+        return
+    for v in list(vars(request.module).values()):
+        name = getattr(v, "__name__", "")
+        h = v if name == "fleetdeck.host" else getattr(v, "host", None) if name.startswith("fleetdeck") else None
+        if h is not None and getattr(h, "__name__", "") == "fleetdeck.host":
+            monkeypatch.setattr(h, "claude_code", lambda: None)
+
+
 # Programs that put something on the user's screen (a dialog, a notification, a terminal window) or reach into the
 # desktop session (gdbus can open Ptyxis tabs). No test may start one for real: a test that does fails, and the
 # program is not started. Tests that need them replace them (monkeypatch on the module's subprocess or a fake runner);

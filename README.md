@@ -334,7 +334,20 @@ claude mcp add fleetdeck -- uv run --directory <path-to-repo> fleetdeck-mcp
 Add `--scope user` to make it available in every project, and `-e NAME=value` to set environment variables.
 
 Note that Claude Code starts its own fleetdeck server for every session that has it registered. With several
-sessions open, several servers run at once.
+sessions open, several servers run at once. What that changes:
+
+- **Shared** (through the state folder, `FLEETDECK_STATE`, the same for every server unless you set it): grants,
+  task records, approval requests, the approval audit record and the record of opened windows.
+- **Not shared**: completion watches live in the memory of the server that opened the window or sent the message, so
+  only that server notices the reply ends.
+- **`grant_action` is refused** in a server that runs inside a Claude Code session (`refused_in_claude_code`, or
+  `refused_self_target` for the calling session itself), so a session can't grant its own window. `self_check` →
+  `config.claude_code_host` shows whether the server thinks it runs inside Claude Code.
+- **Recommended:** register fleetdeck in Claude Desktop (one server for the conversations that direct windows) and
+  use the Claude Code registration only where you need it. Windows fleetdeck opens load no MCP servers by default
+  (`--strict-mcp-config`), and a settings profile that would load fleetdeck itself is refused. Checked 2026-12-21
+  (Claude Code 2.1.353): fleetdeck registered at user scope was not loaded in a strict window. Plugin MCP servers
+  were, though (seen with other plugins, not with fleetdeck): don't install fleetdeck as a Claude Code plugin.
 
 ### Environment variables
 

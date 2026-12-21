@@ -7,6 +7,15 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- `grant_action` is refused when the fleetdeck server runs inside a Claude Code session (registered with
+  `claude mcp add`): outcome `refused_self_target` when the target window is the calling session itself,
+  `refused_in_claude_code` otherwise. Told from `CLAUDECODE` / `CLAUDE_CODE_SESSION_ID` / `CLAUDE_CODE_ENTRYPOINT`
+  or an ancestor process that is Claude Code (registry entry or executable), best effort. `self_check` →
+  `config.claude_code_host` shows what was found (names only).
+- A settings profile whose `mcp_servers` would start fleetdeck itself (by command, script, package or module name, a
+  git URL of the repository, or a server named `fleetdeck…`) is refused, with the reason in `self_check` →
+  `settings_profiles.refused`.
+
 - The release workflow also creates the GitHub Release for the tag, after the PyPI upload succeeds (job
   `github-release`, `contents: write` only, the run's own token). Its body is the version's CHANGELOG section plus a
   PyPI link line, built by `scripts/release_notes.py`, which fails when the section is missing or empty. A release

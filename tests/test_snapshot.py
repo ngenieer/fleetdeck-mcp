@@ -55,6 +55,7 @@ from mcp import types  # noqa: E402
 from mcp.shared.memory import create_connected_server_and_client_session  # noqa: E402
 
 import fleetdeck_mcp  # noqa: E402
+from fleetdeck import host  # noqa: E402,F401 — conftest stubs host.claude_code: results don't depend on what runs the tests
 
 ENV = dict(os.environ)  # restored by conftest while this file's tests run
 SNAPSHOT = Path(__file__).parent / "snapshots/tools.json"

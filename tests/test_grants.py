@@ -726,3 +726,26 @@ def test_oob_self_check_shows_the_channel_without_secrets(phone):
     assert tools._grants_report({})["effective_for_this_client"] == "out-of-band (phone)"
     dump = json.dumps(rep)
     assert BOT["token"] not in dump and str(CHAT) not in dump
+
+
+# --- grant_action inside a Claude Code session (fleetdeck/host.py) ------------------------------------------------
+@pytest.mark.parametrize("detected, outcome", [
+    ({"session_id": SID, "signs": ["CLAUDE_CODE_SESSION_ID"]}, "refused_self_target"),
+    ({"session_id": SID2, "signs": ["ancestor:registered"]}, "refused_in_claude_code"),
+    ({"session_id": None, "signs": ["ancestor:claude"]}, "refused_in_claude_code"),
+])
+def test_grant_action_is_refused_inside_claude_code(window, monkeypatch, detected, outcome):
+    monkeypatch.setattr(tools.host, "claude_code", lambda: detected)
+    r = _call()
+    assert r["granted"] is False and r["outcome"] == outcome and r["detected_by"] == detected["signs"]
+    assert "Claude Desktop" in r["reason"] and ("grant itself" in r["reason"]) == (outcome == "refused_self_target")
+    assert grants.live_grants(STATE, SID) == [] and grants.read_log(STATE, SID) == []
+
+
+def test_self_check_reports_the_claude_code_host(monkeypatch):
+    monkeypatch.setattr(tools.host, "claude_code", lambda: {"session_id": SID, "signs": ["CLAUDECODE"]})
+    got = tools._claude_code_host_report()
+    assert got["value"] is True and got["signs"] == ["CLAUDECODE"] and got["calling_session_known"] is True
+    assert SID not in json.dumps(got)
+    monkeypatch.setattr(tools.host, "claude_code", lambda: None)
+    assert tools._claude_code_host_report() == {"value": False, "from": "detected"}
