@@ -345,7 +345,9 @@ sessions open, several servers run at once. What that changes:
   `config.claude_code_host` shows whether the server thinks it runs inside Claude Code.
 - **Recommended:** register fleetdeck in Claude Desktop (one server for the conversations that direct windows) and
   use the Claude Code registration only where you need it. Windows fleetdeck opens load no MCP servers by default
-  (`--strict-mcp-config`), and a settings profile that would load fleetdeck itself is refused.
+  (`--strict-mcp-config`), and a settings profile that would load fleetdeck itself is refused. Checked 2026-12-21
+  (Claude Code 2.1.353): fleetdeck registered at user scope was not loaded in a strict window. Plugin MCP servers
+  were, though (seen with other plugins, not with fleetdeck): don't install fleetdeck as a Claude Code plugin.
 
 ### Environment variables
 

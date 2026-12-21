@@ -7,7 +7,8 @@ Claude Code").
 
 How it is told, best effort (nothing here is an official interface):
 - environment: Claude Code sets CLAUDECODE / CLAUDE_CODE_SESSION_ID / CLAUDE_CODE_ENTRYPOINT for the processes it
-  starts (seen in its Bash tool's commands, 2.1.35x; whether MCP servers get them too was not observed);
+  starts — its Bash tool's commands and its MCP servers too (confirmed 2026-12-21, Claude Code 2.1.353, fleetdeck
+  registered at user scope: self_check showed all three and ancestor:registered, the calling session known);
 - ancestors: walking up the parent processes (/proc), an ancestor that has a Claude Code registry entry
   (~/.claude/sessions/<pid>.json, its sessionId) or whose executable is Claude Code itself.
 Either sign is enough. Claude Desktop starts its servers with neither (observed 12-21: claude-desktop → disclaimer →
