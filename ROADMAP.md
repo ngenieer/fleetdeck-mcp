@@ -71,6 +71,18 @@ The first two items were moved to the top of this table on 12-20, after the repo
 | Document what `run_task(resume_session_id=…)` can reach: any session on the machine, not only ones inside the allowed roots. Documented in README (How it behaves) and the tool doc; `FLEETDECK_SESSION_SCOPE=allowed_roots` now limits it | done (12-20, branch `feat/read-scope-log-redact`) | [README: How it behaves](README.md#how-it-behaves) |
 | `FLEETDECK_CONFIRM=client-approval` has the same limit as grants: a client in auto mode skips the confirmation of the window choice and of `close_cli_window` unnoticed (12-14). Documented (12-15). `close_cli_window(force=true)` now needs an out-of-band answer (desktop dialog or phone) — refused otherwise (D1, D10). A normal close and the window choice keep client-approval as a convenience setting | done (12-15) | [docs/delegation-and-permissions.md](docs/delegation-and-permissions.md#client-side-confirmation-can-be-skipped) |
 
+### Registered in Claude Code (`claude mcp add`)
+
+Raised 12-21 (read-only check of the Claude Code registration path). Claude Code starts one fleetdeck server per
+session that has it registered, as a child of that session.
+
+| Item | Status | Background |
+|---|---|---|
+| Servers per session: shared through the state folder (`FLEETDECK_STATE`, the same for every server by default) — grants (`grants/<session_id>/`), task records, approval requests (flock on `approvals/.lock`), the audit record, the opened-windows record; **not** shared — completion watches (`state._watches`, `_watch_checks`, in each server's memory), so a window opened by one server is watched only by that server, and `close_cli_window` from another server doesn't see that watch. README now says this and recommends registering in Claude Desktop | README done (12-21, branch `cc-install-hardening`); the watch sharing itself: todo | [README: Register with Claude Code](README.md#register-with-claude-code), `fleetdeck/state.py` |
+| `grant_action` inside a Claude Code session: refused (`refused_self_target` when the target is the calling session, `refused_in_claude_code` otherwise), because the sign is best effort and the calling session isn't always known. Detection: `CLAUDECODE` / `CLAUDE_CODE_SESSION_ID` / `CLAUDE_CODE_ENTRYPOINT` in the environment, or an ancestor process with a Claude Code registry entry or a Claude Code executable (`fleetdeck/host.py`). `self_check` → `config.claude_code_host`. Whether Claude Code passes those variables to MCP servers was not observed; the ancestor walk doesn't need them | done (12-21, branch `cc-install-hardening`) | `fleetdeck/host.py`, `tools._grant_host_refusal` |
+| A settings profile whose `mcp_servers` runs fleetdeck itself (program, script, package with a version or extra, `fleetdeck.tools` module, git URL of the repository, or a server named `fleetdeck…`) is refused; `self_check` → `settings_profiles.refused` gives the reason | done (12-21, branch `cc-install-hardening`) | `policy._fleetdeck_server_problem` |
+| `--strict-mcp-config` with fleetdeck registered at Claude Code **user scope** (`claude mcp add --scope user`): check in a real window that `/mcp` lists no fleetdeck. Per `claude --help` it ignores every other MCP configuration, user scope included, but only `.mcp.json` was observed (12-15) | todo — owner, unverified | [docs/delegation-and-permissions.md](docs/delegation-and-permissions.md#mcp-servers-in-fleetdeck-windows-12-15) |
+
 ## 6. Release
 
 | Item | Status | Background |
