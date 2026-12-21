@@ -8,7 +8,8 @@ run (times, pids, generated ids, temp paths, the host app, the code fingerprint)
 Uses no monkeypatching and no internal names, so the same test runs unchanged on any module layout.
 Leaves nothing behind: fake windows run in their own process groups and are ended as a group, the temporary home
 is removed, and a module fixture fails the run if any process started from it is still alive afterwards.
-Re-record (only when a change is meant to alter results): FLEETDECK_UPDATE_SNAPSHOT=1 pytest tests/test_snapshot.py"""
+Re-record (only when a change is meant to alter results): FLEETDECK_UPDATE_SNAPSHOT=1 pytest tests/test_snapshot.py,
+on mcp 1.x. Runs on mcp 1.x and 2.x against the same file (see _expected for the one difference 2.x is allowed)."""
 import asyncio
 import json
 import os
@@ -52,10 +53,18 @@ for m in [m for m in sys.modules if m == "fleetdeck_mcp" or m == "fleetdeck" or 
     del sys.modules[m]  # a fresh server module for this file (paths are read at import)
 import pytest  # noqa: E402
 from mcp import types  # noqa: E402
-from mcp.shared.memory import create_connected_server_and_client_session  # noqa: E402
+
+try:  # mcp 1.x
+    from mcp.shared.memory import create_connected_server_and_client_session  # noqa: E402
+except ImportError:  # mcp 2.x: the helper is gone; Client(server) connects in-process. mode="legacy" = the 1.x
+    from mcp.client import Client  # noqa: E402  initialize handshake, which keeps server-initiated elicitation working
+
+    def create_connected_server_and_client_session(server, **kw):
+        return Client(server, mode="legacy", **kw)
 
 import fleetdeck_mcp  # noqa: E402
 from fleetdeck import host  # noqa: E402,F401 — conftest stubs host.claude_code: results don't depend on what runs the tests
+from fleetdeck.mcp_compat import MCP2  # noqa: E402
 
 ENV = dict(os.environ)  # restored by conftest while this file's tests run
 SNAPSHOT = Path(__file__).parent / "snapshots/tools.json"
@@ -188,6 +197,11 @@ class _Norm:
         return v
 
 
+def _f(obj, snake: str, camel: str):
+    """A protocol-type field under its mcp 2.x (snake_case) or 1.x (camelCase) name."""
+    return getattr(obj, snake) if hasattr(obj, snake) else getattr(obj, camel)
+
+
 def _result(norm: _Norm, r: types.CallToolResult):
     content = []
     for c in r.content:
@@ -195,7 +209,8 @@ def _result(norm: _Norm, r: types.CallToolResult):
             content.append(json.loads(c.text))
         except (AttributeError, json.JSONDecodeError):
             content.append(getattr(c, "text", repr(c)))
-    return {"isError": r.isError, "content": norm.v(content), "structured": norm.v(r.structuredContent)}
+    return {"isError": _f(r, "is_error", "isError"), "content": norm.v(content),
+            "structured": norm.v(_f(r, "structured_content", "structuredContent"))}
 
 
 # ── the session ───────────────────────────────────────────────────────────────────────────────────────────────────
@@ -205,7 +220,7 @@ async def _session() -> dict:
     window_to_pick = {"name": None}
 
     async def on_elicit(ctx, params: types.ElicitRequestParams):
-        props = params.requestedSchema.get("properties", {})
+        props = _f(params, "requested_schema", "requestedSchema").get("properties", {})
         if "window" in props:
             label = next(x for x in props["window"]["enum"] if x.startswith(window_to_pick["name"]))
             return types.ElicitResult(action="accept", content={"window": label})
@@ -218,10 +233,11 @@ async def _session() -> dict:
             return r
 
         def data(r: types.CallToolResult):
-            return r.structuredContent if r.structuredContent is not None else json.loads(r.content[0].text)
+            sc = _f(r, "structured_content", "structuredContent")
+            return sc if sc is not None else json.loads(r.content[0].text)
 
         tools = await c.list_tools()
-        out["tools/list"] = [t.model_dump(mode="json", exclude_none=True) for t in tools.tools]
+        out["tools/list"] = [t.model_dump(mode="json", by_alias=True, exclude_none=True) for t in tools.tools]  # wire names
 
         await call("run_task", "run_task", prompt="Say hello", cwd=str(HOME / "Projects/alpha"), wait_seconds=20)
         slow = data(await call("run_task (slow)", "run_task", prompt="SLOW job", wait_seconds=0))
@@ -263,6 +279,30 @@ def _render(out: dict) -> str:
     return json.dumps(out, ensure_ascii=False, indent=1) + "\n"
 
 
+def _untitled(schema):
+    """A JSON schema without the titles pydantic derives from names ("Cwd", "run_taskArguments", ...). mcp 2.x leaves
+    them out of tool input/output schemas (UntitledJsonSchema in mcp.server.mcpserver.utilities.func_metadata;
+    fleetdeck sets no explicit titles); everything else in the tool list is the same."""
+    if isinstance(schema, dict):
+        return {k: _untitled(v) for k, v in schema.items() if not (k == "title" and isinstance(v, str))}
+    if isinstance(schema, list):
+        return [_untitled(x) for x in schema]
+    return schema
+
+
+def _expected(recorded: str) -> str:
+    """The snapshot is recorded on mcp 1.x. On 2.x the tool results must match it byte for byte; the tool list must
+    match it with the derived schema titles removed, and nothing else."""
+    if not MCP2:
+        return recorded
+    out = json.loads(recorded)
+    for t in out["tools/list"]:
+        for key in ("inputSchema", "outputSchema"):
+            if key in t:
+                t[key] = _untitled(t[key])
+    return _render(out)
+
+
 def test_tools_snapshot():
     _seed()
     env = {**os.environ}
@@ -289,9 +329,10 @@ def test_tools_snapshot():
                 break
             time.sleep(0.1)
     if UPDATE or not SNAPSHOT.exists():
+        assert not MCP2, "record the snapshot on mcp 1.x (the 2.x comparison is derived from it, see _expected)"
         SNAPSHOT.parent.mkdir(exist_ok=True)
         SNAPSHOT.write_text(got)
-    want = SNAPSHOT.read_text()
+    want = _expected(SNAPSHOT.read_text())
     if got != want:
         (SNAPSHOT.parent / "tools.actual.json").write_text(got)
     assert got == want, f"tool results differ from {SNAPSHOT.name}; see snapshots/tools.actual.json (diff the two files)"

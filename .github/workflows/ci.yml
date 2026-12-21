@@ -11,6 +11,12 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # "locked" = the mcp version in uv.lock (2.x); 1.30.0 = the lowest (and last) 1.x that pyproject allows
+        mcp: ["locked", "1.30.0"]
+    name: test (mcp ${{ matrix.mcp }})
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -20,8 +26,15 @@ jobs:
           python-version: "3.12"
       - name: Install
         run: uv sync --locked
+      - name: Use mcp ${{ matrix.mcp }}
+        if: matrix.mcp != 'locked'
+        env:
+          MCP_VERSION: ${{ matrix.mcp }}
+        run: uv pip install "mcp==$MCP_VERSION"
       - name: Lint
-        run: uv run ruff check .
+        run: uv run --no-sync ruff check .
       - name: Test
         # live tests need a Claude Code login and a terminal; they are skipped unless FLEETDECK_LIVE_TESTS=1
-        run: uv run pytest -m "not live"
+        run: |
+          uv run --no-sync python -c "import importlib.metadata as m; print('mcp', m.version('mcp'))"
+          uv run --no-sync pytest -m "not live"

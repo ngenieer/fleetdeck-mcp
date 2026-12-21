@@ -396,7 +396,10 @@ sessions open, several servers run at once. What that changes:
 | `FLEETDECK_WEBHOOK_TOKEN` | — | Sent as `Authorization: Bearer <token>` (optional). |
 | `FLEETDECK_NO_FALLBACK` | unset | If set, never use the `ListAgents` fallback when the registry format is broken (used by the tests). |
 
-The `mcp` dependency is `>=1.30,<2` (`uv.lock` pins the tested version); `mcp` 2.x is not supported yet.
+The `mcp` dependency is `>=1.30,<3`: both the 1.x line (1.30) and 2.x work (`uv.lock` pins the 2.x version used for
+development; CI also runs the tests on `mcp==1.30.0`). The differences are handled in `fleetdeck/mcp_compat.py`. With
+2.x, a client that connects with the 2026-07-28 protocol gets no elicitation forms (that protocol has no
+server-initiated requests); fleetdeck then confirms through its other paths, as for a client that declares none.
 
 ## License
 
