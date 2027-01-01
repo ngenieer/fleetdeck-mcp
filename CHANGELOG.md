@@ -12,6 +12,14 @@ and the project uses [Semantic Versioning](https://semver.org/).
   in use (`mcp_compat`: `1.x (mcp.server.fastmcp.FastMCP)` or `2.x (mcp.server.mcpserver.MCPServer)`) and the
   Python version. If the installed `mcp` changes after the server started, `mcp_installed_now` and a note say to
   restart it.
+- Completion relay, off by default: with `FLEETDECK_RELAY_URL` set, a claude.ai chat can wait for work it started through
+  fleetdeck and go on when it finishes, stops for the user or its window closes. Needs the user's own Cloudflare Worker
+  (`relay/`), added to claude.ai as a custom connector. Unfinished results of `send_to_session`, `open_cli_window` and `run_task`
+  then have a `relay` key; only a random id, a state, a number and durations are sent, signed. Watches survive a restart.
+  New settings `FLEETDECK_RELAY_URL`, `FLEETDECK_RELAY_KEY_FILE`, `FLEETDECK_RELAY_TIMEOUT`; `self_check` → `config.relay`. See
+  the README's "Completion relay" and `docs/completion-relay.md`.
+- `get_reply(watch_id=…)` reads the answer to exactly one instruction. `get_reply(cli_session_id)` works as before;
+  `cli_session_id` is now optional in the schema, because one of the two is needed.
 
 ### Changed
 

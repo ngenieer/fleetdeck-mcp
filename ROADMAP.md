@@ -133,6 +133,15 @@ Checked 12-12. Where each kind of Claude conversation runs, and whether it can r
 | Per-window budget: limits on tokens, time and number of turns per window; when one is exceeded the window is stopped and the owner notified | todo | proposed 12-20 (owner chat) |
 | Approval audit record: a history of `grant_action` and `close_cli_window(force=true)` approvals (what, when, through which channel, outcome), with no secret values. Built: append-only `<state>/audit/approvals.jsonl` (0600) — `requested` / `decided` (approved, denied, timeout, expired, approved_not_done; channel phone / desktop / client-approval / elicitation) plus the hook's `grant_used` / `grant_denied` and `grant_unused`; whitelisted fields (time, request id, window session_id / name / cwd, action, target names, sender label + client); rotated to `.1` past 256 KB; `grant_action` / `close_cli_window` take an optional `sender`. Shown in `self_check` → `approval.audit` (last 5), not `deck_status`. Not tried in a real window | done (12-21, branch `feat/hardening-2`) | proposed 12-20 (owner chat); [docs/oob-approval.md §11a](docs/oob-approval.md#11a-audit-record-built-12-21) |
 
+### Completion relay
+
+| Item | Status | Background |
+|---|---|---|
+| A claude.ai chat goes on by itself when work it started through fleetdeck finishes: relay server (`relay/`) and fleetdeck's side (`fleetdeck/relay.py`, off by default) | built 2027-01-01 (branches `completion-relay-server`, `completion-relay-client`), not merged; fleetdeck's side not yet tried with the deployed relay | [docs/completion-relay.md](docs/completion-relay.md) |
+| Find out why a chat woke about 12 minutes late, and whether that is usual; try with the Desktop app closed and from the phone | todo | [§0 status](docs/completion-relay.md) |
+| Count how often the model waits without being told (10 ordinary requests); revise the texts below 9 | todo | [§12 phase 3](docs/completion-relay.md#12-plan) |
+| `deck_status` shows whether a chat waits; a notice when work ended and nobody waited; `relay-setup` helper | todo | [§8, §11](docs/completion-relay.md#8-getting-the-model-to-wait) |
+
 ## 10. Done (12-11 – 12-15)
 
 - (12-15) fleetdeck windows start with `--strict-mcp-config` (no MCP servers unless the settings profile lists them in `mcp_servers`); a window that hasn't registered is reported as `waiting_for_startup_prompt` (`open_cli_window`, `get_reply`, `deck_status`, one notice). Checked for real: neither the MCP question nor the "pre-approves MCP servers" trust question appeared ([docs/delegation-and-permissions.md](docs/delegation-and-permissions.md#mcp-servers-in-fleetdeck-windows-12-15))

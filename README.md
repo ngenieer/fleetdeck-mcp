@@ -50,7 +50,7 @@ Design history and field observations are in [NOTES.md](NOTES.md); the plan for 
 | `cli_session_tools(cli_session_id, include_tool_names=false)` | MCP servers connected to that session with tool counts (or names), built-in tools, and servers that failed to connect. Rebuilt from the transcript's `api-request-shape` + accumulated `deferred_tools_delta` (changes after `recorded_at` are unknown). |
 | `read_cli_session(cli_session_id, last_n=30, include_tool_output=false)` | Recent flow of a session (instructions, answers, tool summaries) + `state_hint` (working / waiting_for_user / idle). |
 | `send_to_session(message, target?, expect_cwd?, wait_seconds=45, wait_reply_seconds=40, sender?)` | Send a message to an **open window**. **A person picks the receiving window** (see [Choosing the receiving window](#choosing-the-receiving-window)). Returns the receiving window's answer as `reply`. `sender` labels which conversation sent it ([Which conversation sent a message](#which-conversation-sent-a-message)). |
-| `get_reply(cli_session_id, wait_seconds=45)` | The answer a window wrote to the last message sent with `send_to_session` (or to its first instruction, for windows opened with `open_cli_window`). Waits for the end of the turn. If the window has had newer instructions since (typed by the user there, or from another conversation), `newer_turns` says how many, who sent the latest, and how its answer starts, and `reply_note` says the status is for the older message. |
+| `get_reply(cli_session_id, wait_seconds=45)`, or `get_reply(watch_id=…)` with the [completion relay](#completion-relay) | The answer a window wrote to the last message sent with `send_to_session` (or to its first instruction, for windows opened with `open_cli_window`). Waits for the end of the turn. If the window has had newer instructions since (typed by the user there, or from another conversation), `newer_turns` says how many, who sent the latest, and how its answer starts, and `reply_note` says the status is for the older message. |
 | `suggest_window_setup(prompt)` | Before opening a window: working-folder candidates (folders named in the prompt → recent session folders → git repos under `~/Projects`, labeled with recent session names) and a suggested window name, for the client to confirm with the user. |
 | `open_cli_window(prompt, cwd, name?, permission_mode?, model?, placement?, remote_control?, settings_profile?, sender?)` | Open a **new terminal tab or window** (Ptyxis, GNOME Terminal, Konsole, kitty, WezTerm, Alacritty, foot, xterm, or a tmux window on headless machines — see [Opening new windows](#opening-new-windows)) running interactive `claude` with the first instruction. Returns `session_id` and `target_label` for `send_to_session`, plus the first `reply`. `settings_profile` picks a settings profile you set up (see [Security policy](#security-policy)). The first instruction carries a fleetdeck sender line ([Which conversation sent a message](#which-conversation-sent-a-message)). |
 | `self_check()` | Checks whether the Claude Code internal formats this server relies on still match: ok / degraded / broken, and what that affects. Also shows what the calling MCP client declared (`client`: name, protocol version, capabilities such as elicitation), and what this server runs (`server`: `fleetdeck_version`, `mcp_version`, `mcp_major`, `mcp_compat` — the mcp 1.x or 2.x path — and `python`). |
@@ -387,6 +387,9 @@ sessions open, several servers run at once. What that changes:
 | `FLEETDECK_NOTIFY_TIMEOUT` | `3600` | Seconds to watch one piece of work before giving up with a `still running` notice (10 s – 7 days). |
 | `FLEETDECK_NOTIFY_MAX_WATCHES` | `20` | Maximum number of watches running at once (1–500). |
 | `FLEETDECK_NOTIFY_INCLUDE_TEXT` | `1` | `0` = send only state, window name and duration — no instruction or answer text. |
+| `FLEETDECK_RELAY_URL` | unset (off) | Address of your completion relay (`https://…`). See [Completion relay](#completion-relay). |
+| `FLEETDECK_RELAY_KEY_FILE` | `~/.config/fleetdeck/relay-secrets.env` | File with the line `SIGNAL_KEY=…`; mode 0600, owned by you. |
+| `FLEETDECK_RELAY_TIMEOUT` | `21600` | Seconds one piece of work is watched for the relay (60 s – 6 days). Separate from `FLEETDECK_NOTIFY_TIMEOUT`. |
 | `FLEETDECK_NTFY_URL` | `https://ntfy.sh` | ntfy server. |
 | `FLEETDECK_NTFY_TOPIC` | — | ntfy topic (required for `ntfy`). |
 | `FLEETDECK_NTFY_TOKEN` | — | ntfy access token (optional). |
@@ -437,6 +440,37 @@ Per call, pass `notify=false` to `run_task`, `send_to_session` or `open_cli_wind
 - At most `FLEETDECK_NOTIFY_MAX_WATCHES` watches run at once (default 20); beyond that, new work is not watched (the result's `notify` key says so).
 - Completion is read from the window's transcript and window registry every 5 seconds, so notices can lag by a few seconds, and they depend on the same internal formats as the rest of the server.
 - A notice is sent even if the answer already came back within the tool call.
+
+## Completion relay
+
+Lets a **claude.ai chat go on by itself** when work it started through fleetdeck finishes or stops for you, without you asking
+"is it done?". It needs a small Cloudflare Worker in your own account, added to claude.ai as a custom connector:
+[relay/README.md](relay/README.md) has the steps. Design and limits: [docs/completion-relay.md](docs/completion-relay.md).
+
+Off by default. To turn it on, set `FLEETDECK_RELAY_URL` in the `env` of the fleetdeck entry in your MCP client's config to
+the relay's address (with or without `/mcp`), and restart the client. The signal key is read from the key file made for the
+deployment. `self_check` → `config.relay` shows whether it is on, why not, and how the last sending went, without the address
+or the key.
+
+What changes when it is on:
+
+- Unfinished results of `send_to_session`, `open_cli_window` and `run_task` get a `relay` key: a `watch_id`, what to do next (call
+  `wait_for_completion` on the connector and end the turn), and `read_with`, the call that reads the answer. An answer that is
+  already there has none. `notify=false` skips the relay too.
+- `get_reply(watch_id=…)` reads the answer to exactly that instruction, also when the window has had others since.
+- The chat is woken when the work ends in any way, when the window closes, and when it has been waiting for your approval for
+  30 seconds. You still approve in that window.
+- Watches go on after the client is restarted, for up to `FLEETDECK_RELAY_TIMEOUT` (6 hours).
+
+**The chat may notice late.** In one test it was seen awake about 12 minutes after the end, and a chat that has been quiet for
+a while may look only when you write again. For long work, have the chat also schedule a check for itself if the client can
+(for example "look again in 20 minutes"); fleetdeck tells the model to do so.
+
+**What leaves the computer:** a random id, a state (`working`, `done`, `needs_user`, …), a number and durations. Never the
+instruction, the answer, a path, or a window, session or machine name. The instruction is kept locally in
+`<state>/relay/watches/` (mode 0600, deleted a week after the end) to find its answer.
+
+If the relay is slow or down, sending and reading work as usual: everything it needs happens in the background.
 
 ## When the formats break
 

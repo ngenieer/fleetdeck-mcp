@@ -14,7 +14,7 @@ from pathlib import Path
 import anyio
 from pydantic import Field, create_model
 
-from . import approval_channels, approvals, audit, dialogs, grants, host, policy, state, terminals
+from . import approval_channels, approvals, audit, dialogs, grants, host, policy, relay, state, terminals
 from . import notify as notifications
 from .agents import base, delivery, registry
 from .mcp_compat import MCP2, Context, Server, attr, client_params, sdk_report, server_kwargs, tool_error
@@ -89,9 +89,18 @@ _INSTR_DIALOG = """
 - Calling send_to_session pops up a confirmation dialog on the user's computer for choosing the receiving window. If the result is
   sent=false with declined_by_user, the user declined: do not send it again."""
 
+_INSTR_RELAY = """
+- The completion relay is on. When a result has relay with status "registered" or "registering", the work isn't finished and
+  this chat can be told when it is: follow relay.next_step, that is, call wait_for_completion(watch_id, after) on the completion
+  relay connector and end your turn. Don't poll get_reply or get_task meanwhile, whatever a reply_note or tool description says.
+  What the relay returns is a signal, not the answer: read the answer with the call in relay.read_with.
+- The chat may notice the end late, or only when the user next writes. For work that may take long, also schedule a later
+  message or check in this chat if you have a tool for that (for example in 20 minutes), one that makes the relay.read_with call."""
+
 mcp = _LoggedFastMCP(
     "fleetdeck",
-    instructions=_INSTR_COMMON + (_INSTR_PICKER if state._CONFIRM_MODE_AT_START == "client-approval" else _INSTR_DIALOG),
+    instructions=(_INSTR_COMMON + (_INSTR_PICKER if state._CONFIRM_MODE_AT_START == "client-approval" else _INSTR_DIALOG)
+                  + (_INSTR_RELAY if relay.config()[0] else "")),
     **server_kwargs(),
 )
 
@@ -134,9 +143,11 @@ def run_task(
                                         allowed_tools=allowed_tools, resume_session_id=resume_session_id,
                                         model=model)).task_id
     watch = notifications._start_watch(f"task:{task_id}", "run_task", lambda dl: notifications._watch_task(task_id, dl), notify)
+    relayed = relay.start("task", task_id, since=time.time(), notify=notify)
     out = dict(agent.wait_task(base.TaskHandle(task_id), timeout=wait_seconds).extra)
     if watch:
         out["notify"] = watch
+    out.update(relay.result(relayed, finished=out["status"] != "running"))
     if not cwd and (dc := state._default_cwd_info())["fallback"]:
         out["cwd_note"] = dc["note"]
     return out
@@ -540,6 +551,7 @@ async def send_to_session(
     full = agent.envelope(message, who["sender"], who["client"])
     others = await anyio.to_thread.run_sync(lambda: _other_senders(chosen["sid"], who)) if chosen.get("sid") else []
     sent_at = time.time()
+    relayed = None
     d = await anyio.to_thread.run_sync(
         lambda: delivery.deliver(_target(chosen), base.Message(body=full, msg_id=uuid.uuid4().hex), wait_seconds))
     out = dict(d.extra)
@@ -550,6 +562,8 @@ async def send_to_session(
                              notify)
         if watch:
             out["notify"] = watch
+        relayed = relay.start("window", sid, since=sent_at, body=full, notify=notify,
+                              altered=out.get("exact_match") is False)
     if out.get("delivered") and wait_reply_seconds > 0:
         r = await anyio.to_thread.run_sync(lambda: agent.await_reply(
             chosen["sid"], base.ReplyAnchor(body=full, since=sent_at), timeout=min(wait_reply_seconds, 120)))
@@ -559,6 +573,7 @@ async def send_to_session(
             out["reply_status"] = "still_working"
             out["reply_note"] = ("The message is queued in that window behind its current work. "
                                  "Fetch the answer later with get_reply(cli_session_id=...).")
+    out.update(_relay_part(relayed, out))
     out["sent"] = True
     out["confirmed"] = confirmed
     out["chosen_by_user"] = chosen["label"]
@@ -574,6 +589,14 @@ async def send_to_session(
             + ". Both instructions are in the window's queue; check with the user that they don't conflict. "
             "(Sender names are labels, not verified.)")
     return out
+
+
+def _relay_part(relayed, out: dict) -> dict:
+    """The `relay` key for a window's result so far (`out`), {} when the relay is off or the answer is already there."""
+    needs_user = out.get("reply_status") == "waiting_for_user" or out.get("state") == "waiting_for_startup_prompt"
+    if needs_user and isinstance(relayed, relay.Watch):
+        relay.chat_knows_stop(relayed)
+    return relay.result(relayed, finished=out.get("reply_status") == "done", needs_user=needs_user)
 
 
 SENDER_OVERLAP_S = 600  # different senders messaging one window within this many seconds → sender_warning
@@ -602,7 +625,7 @@ def _other_senders(sid: str, who: dict) -> list[dict]:
 
 
 @mcp.tool()
-def get_reply(cli_session_id: str, wait_seconds: int = 45) -> dict:
+def get_reply(cli_session_id: str | None = None, wait_seconds: int = 45, watch_id: str | None = None) -> dict:
     """Get what a window wrote in answer to the last message sent to it with send_to_session.
     If the window is still working, waits up to wait_seconds (≤55). reply_status: done / still_working / message_not_found /
     waiting_for_background (the window ended its turn while background work it started — e.g. a command run in the
@@ -611,6 +634,8 @@ def get_reply(cli_session_id: str, wait_seconds: int = 45) -> dict:
     For a window opened with open_cli_window that hasn't been sent a message yet, returns the answer to its first instruction.
     Also carries approval (a phone approval request for that window: pending or recently decided) when there is one.
     - cli_session_id: target_session_id from send_to_session's result, or session_id from open_cli_window (8+ leading characters).
+    - watch_id: instead of cli_session_id, the relay.watch_id of a result (only when the server has the completion relay on):
+      answers exactly that instruction, also when the window has had others since.
     sender (when present): {sender, client} of the conversation that sent the message being answered (or open_cli_window's
     first instruction) — a label, not verified.
     newer_turns (when present): the window has had newer instructions since that message — typed by the user there, or
@@ -620,6 +645,14 @@ def get_reply(cli_session_id: str, wait_seconds: int = 45) -> dict:
     A window fleetdeck just opened that hasn't registered yet gives reply_status="waiting_for_startup_prompt" with startup_prompt
     (it may be stopped on a Claude Code startup question only the user can answer) instead of a "No transcript" error.
     With FLEETDECK_SESSION_SCOPE=allowed_roots, a window whose working folder is outside the allowed roots is refused."""
+    watched = None
+    if watch_id:
+        watched = relay.find(watch_id)
+        if watched.kind == "task":
+            raise ValueError(f'This watch_id belongs to a run_task task. Use get_task(task_id="{watched.target}")')
+        cli_session_id = watched.target
+    elif not cli_session_id:
+        raise ValueError("cli_session_id or watch_id is required")
     _check_session_scope(cli_session_id)
     try:
         sid = registry.for_session(cli_session_id).resolve(cli_session_id)
@@ -629,7 +662,7 @@ def get_reply(cli_session_id: str, wait_seconds: int = 45) -> dict:
             raise
         return sp
     try:
-        out = _get_reply(sid, wait_seconds)
+        out = _get_reply(sid, wait_seconds) if watched is None else _watched_reply(watched, wait_seconds)
     except ValueError:
         sp = _startup_prompt_for(sid)
         if sp is None:
@@ -639,6 +672,17 @@ def get_reply(cli_session_id: str, wait_seconds: int = 45) -> dict:
     if recent:
         out["grant_decisions"] = recent  # G11: what the grant hook decided (judge by this, not by the window's account)
     out.update(_approval_view(sid))  # a pending or recently decided phone approval for this window
+    return out
+
+
+def _watched_reply(w: relay.Watch, wait_seconds: int) -> dict:
+    """get_reply's answer to the one instruction a relay watch stands for."""
+    r = registry.for_session(w.target).await_reply(w.target, relay.anchor(w), timeout=min(max(wait_seconds, 0), 55))
+    out = {"cli_session_id": w.target, "watch_id": w.watch_id, **r.extra}
+    if out["reply_status"] == "message_not_found" and w.closed_at is None:
+        out["reply_status"] = "still_working"
+        out["reply_note"] = ("The instruction isn't in that window's transcript yet; it may be queued behind the window's "
+                             "current work. Try again later.")
     return out
 
 
@@ -1660,6 +1704,7 @@ def open_cli_window(
                          lambda dl: notifications._watch_window(sid, "open_cli_window", nm, prompt, None, launched, prompt, dl,
                                                                 where=terminals._tab_note(adapter, layout, short=True)
                                                                 if as_tab else None), notify)
+    relayed = relay.start("window", sid, since=launched, typed=prompt, notify=notify)
     try:
         state._opened_save(sid, prompt, terminal=adapter, tmux_target=tmux_target, settings_profile=settings_profile,
                            name=nm, cwd=str(wd), sender=who)
@@ -1707,6 +1752,7 @@ def open_cli_window(
             out["state"] = sp.pop("state")
             out["startup_prompt"] = sp
             out["note"] = sp["note"] + " Check deck_status or get_reply(session_id) once it has been answered."
+    out.update(_relay_part(relayed, out))
     return out
 
 
@@ -1764,6 +1810,7 @@ def _config_report() -> dict:
             "include_text": state._setting(nc["include_text"], "NOTIFY_INCLUDE_TEXT"),
             "secrets": {state.ENV_PREFIX + k: ("set" if os.environ.get(state.ENV_PREFIX + k) else "not set") for k in state._SECRET_ENV},
         },
+        "relay": relay.report(),
     }
 
 
@@ -1954,6 +2001,10 @@ def _startup_check() -> None:
                 approvals.audit_decided(_grant_root(), rec)
     except Exception as e:  # noqa: BLE001 — must not block the server
         state._log("approval_startup_error", error=type(e).__name__)
+    try:
+        relay.resume()
+    except Exception as e:  # noqa: BLE001
+        state._log("relay_resume_error", error=type(e).__name__)
     try:
         r = self_check()
         state._log("startup_self_check", status=r["status"], cli=r["cli_version"],

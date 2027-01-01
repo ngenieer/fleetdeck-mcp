@@ -11,6 +11,9 @@ for _k in ("FLEETDECK_APPROVAL_TELEGRAM_TOKEN", "FLEETDECK_APPROVAL_TELEGRAM_CHA
     os.environ.pop(_k, None)
 os.environ["FLEETDECK_APPROVAL_CONFIG"] = "/nonexistent/fleetdeck-tests/approval-telegram.json"
 os.environ["FLEETDECK_APPROVAL_DESKTOP"] = "off"  # never a real dialog on the screen; tests use a fake desktop channel
+# Nor the user's completion relay: off, and no key file even where a test turns it on
+os.environ.pop("FLEETDECK_RELAY_URL", None)
+os.environ["FLEETDECK_RELAY_KEY_FILE"] = "/nonexistent/fleetdeck-tests/relay-secrets.env"
 _BASE = dict(os.environ)
 
 

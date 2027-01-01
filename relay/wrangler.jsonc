@@ -1,0 +1,20 @@
+{
+  "name": "fleetdeck-relay",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": true,
+  "preview_urls": false,
+  "durable_objects": {
+    "bindings": [{ "name": "RELAY", "class_name": "Relay" }]
+  },
+  "exports": {
+    "Relay": { "type": "durable-object", "storage": "sqlite" }
+  },
+  // Deploying without them fails, and the Worker refuses every request without them (src/auth.js).
+  "secrets": { "required": ["CONNECTOR_KEY", "SIGNAL_KEY"] },
+  // Invocation logs would record request details such as the URL and headers. Keep only what the code prints.
+  "observability": {
+    "enabled": true,
+    "logs": { "enabled": true, "invocation_logs": false }
+  }
+}
