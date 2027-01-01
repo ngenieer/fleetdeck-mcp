@@ -5,6 +5,14 @@ and the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `self_check` → `server`: the fleetdeck and `mcp` SDK versions the running server loaded (`fleetdeck_version`,
+  `mcp_version`, `mcp_major`, from the installed package metadata; `"unknown"` if missing), the compatibility path
+  in use (`mcp_compat`: `1.x (mcp.server.fastmcp.FastMCP)` or `2.x (mcp.server.mcpserver.MCPServer)`) and the
+  Python version. If the installed `mcp` changes after the server started, `mcp_installed_now` and a note say to
+  restart it.
+
 ### Changed
 
 - `mcp` 2.x is supported: the dependency is now `mcp>=1.30,<3`, and `uv.lock` pins `mcp` 2.4.0. The 1.x/2.x

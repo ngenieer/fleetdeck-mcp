@@ -17,7 +17,7 @@ from pydantic import Field, create_model
 from . import approval_channels, approvals, audit, dialogs, grants, host, policy, state, terminals
 from . import notify as notifications
 from .agents import base, delivery, registry
-from .mcp_compat import MCP2, Context, Server, attr, client_params, server_kwargs, tool_error
+from .mcp_compat import MCP2, Context, Server, attr, client_params, sdk_report, server_kwargs, tool_error
 
 
 class _LoggedFastMCP(Server):
@@ -1897,11 +1897,12 @@ def self_check(ctx: Context | None = None) -> dict:
     status: ok | degraded (partly incomplete) | broken (don't trust that feature's results).
     If tool results look wrong after a Claude Code update, call this first.
     Also reports, under "client", what the calling MCP client declared (name, protocol version, capabilities such as
-    elicitation)."""
+    elicitation), and under "server" the fleetdeck, mcp SDK and Python versions this server runs."""
     out: dict = dict(registry.get().health().extra)  # the agent's part: CLI, binary, registry, transcript formats
     worst = out["transcripts"]["status"]
     out["default_cwd"] = state._default_cwd_info()
     out["server_code"] = state._code_freshness()
+    out["server"] = sdk_report()  # fleetdeck / mcp SDK / Python versions this process runs, and the mcp 1.x or 2.x path
     out["client"] = _client_report(ctx)
     out["grants"] = _grants_report(out["client"])
     out["approval"] = _approval_report()

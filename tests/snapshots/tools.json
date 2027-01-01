@@ -678,7 +678,7 @@
   },
   {
    "name": "self_check",
-   "description": "Check that the Claude Code internal formats this server relies on still match.\n    status: ok | degraded (partly incomplete) | broken (don't trust that feature's results).\n    If tool results look wrong after a Claude Code update, call this first.\n    Also reports, under \"client\", what the calling MCP client declared (name, protocol version, capabilities such as\n    elicitation).",
+   "description": "Check that the Claude Code internal formats this server relies on still match.\n    status: ok | degraded (partly incomplete) | broken (don't trust that feature's results).\n    If tool results look wrong after a Claude Code update, call this first.\n    Also reports, under \"client\", what the calling MCP client declared (name, protocol version, capabilities such as\n    elicitation), and under \"server\" the fleetdeck, mcp SDK and Python versions this server runs.",
    "inputSchema": {
     "properties": {},
     "title": "self_checkArguments",
@@ -1641,6 +1641,13 @@
      "loaded_file_sha256": "<volatile>",
      "current_file_sha256": "<volatile>",
      "up_to_date": true
+    },
+    "server": {
+     "fleetdeck_version": "<volatile>",
+     "mcp_version": "<volatile>",
+     "mcp_major": "<volatile>",
+     "mcp_compat": "<volatile>",
+     "python": "<volatile>"
     },
     "client": {
      "known": true,

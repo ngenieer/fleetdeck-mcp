@@ -21,7 +21,45 @@ except ImportError:  # mcp 1.x
     from mcp.server.fastmcp import FastMCP as Server  # type: ignore[no-redef]
     MCP2 = False
 
-__all__ = ["MCP2", "Context", "Server", "attr", "can_send_request", "client_params", "server_kwargs", "tool_error"]
+__all__ = ["MCP2", "Context", "Server", "attr", "can_send_request", "client_params", "sdk_report", "server_kwargs", "tool_error"]
+
+
+def _dist_version(name: str) -> str:
+    from importlib.metadata import PackageNotFoundError, version
+    try:
+        return version(name)
+    except (PackageNotFoundError, ValueError):
+        return "unknown"
+
+
+def _major(v: str) -> int | str:
+    try:
+        return int(v.split(".")[0])
+    except ValueError:
+        return "unknown"
+
+
+# Read when the server process loads this module, i.e. the versions it actually runs (the files on disk can change
+# under a running server; sdk_report notes that).
+_LOADED = {"fleetdeck": _dist_version("fleetdeck-mcp"), "mcp": _dist_version("mcp")}
+
+
+def sdk_report() -> dict:
+    """self_check → server: the fleetdeck and mcp SDK versions this process loaded, which compatibility path
+    mcp_compat took, and the Python version. Versions come from the installed package metadata; "unknown" if absent."""
+    import platform
+    out = {
+        "fleetdeck_version": _LOADED["fleetdeck"],
+        "mcp_version": _LOADED["mcp"],
+        "mcp_major": _major(_LOADED["mcp"]),
+        "mcp_compat": "2.x (mcp.server.mcpserver.MCPServer)" if MCP2 else "1.x (mcp.server.fastmcp.FastMCP)",
+        "python": platform.python_version(),
+    }
+    now = _dist_version("mcp")
+    if now != _LOADED["mcp"]:
+        out["mcp_installed_now"] = now
+        out["note"] = "The installed mcp package changed after this server started; restart the server to load it."
+    return out
 
 
 def server_kwargs() -> dict:
