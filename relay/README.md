@@ -64,6 +64,13 @@ node --env-file=.dev.vars scripts/smoke.js http://127.0.0.1:8787     # in a seco
 
    Every line should start with `ok`.
 
+To try a long wait from a chat (after adding the connector), this registers a watch, prints its id for the chat, and
+reports `done` after 25 minutes:
+
+```sh
+node --env-file="$HOME/.config/fleetdeck/relay-secrets.env" scripts/long-wait.js <URL> 25
+```
+
 Later deployments keep the secrets: `npx wrangler@4 deploy`. Keep the key file; fleetdeck's side will need `SIGNAL_KEY`.
 
 ## Add the connector
