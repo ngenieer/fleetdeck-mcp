@@ -14,7 +14,7 @@ from pathlib import Path
 import anyio
 from pydantic import Field, create_model
 
-from . import approval_channels, approvals, audit, dialogs, grants, host, policy, relay, state, terminals
+from . import approval_channels, approvals, audit, dialogs, grants, host, policy, relay, setting_names, state, terminals
 from . import notify as notifications
 from .agents import base, delivery, registry
 from .mcp_compat import MCP2, Context, Server, attr, client_params, sdk_report, server_kwargs, tool_error
@@ -1811,6 +1811,7 @@ def _config_report() -> dict:
             "secrets": {state.ENV_PREFIX + k: ("set" if os.environ.get(state.ENV_PREFIX + k) else "not set") for k in state._SECRET_ENV},
         },
         "relay": relay.report(),
+        "unknown_names": setting_names.unknown(),  # misspelled variables; names only
     }
 
 
@@ -1958,9 +1959,11 @@ def self_check(ctx: Context | None = None) -> dict:
     except Exception as e:  # noqa: BLE001 — informational only
         out["config"] = {"error": f"config report failed ({type(e).__name__})"}
     bad = {k: v["note"] for k, v in out["config"].items() if isinstance(v, dict) and v.get("note")}
-    if bad:  # a setting holding an unknown value (e.g. FLEETDECK_PLACEMENT=windwo) fell back to its default
-        out["config_warning"] = {**{state.ENV_PREFIX + k.upper(): n for k, n in bad.items()},
-                                 "note": "Fix these values in the MCP client config; until then the server uses the fallback shown."}
+    misnamed = {e["name"]: setting_names.note(e) for e in out["config"].get("unknown_names", [])}
+    if bad or misnamed:  # a setting holding an unknown value (e.g. FLEETDECK_PLACEMENT=windwo) fell back to its default
+        out["config_warning"] = {**{state.ENV_PREFIX + k.upper(): n for k, n in bad.items()}, **misnamed,
+                                 "note": ("Fix these in the MCP client config and restart the client. Until then a wrong value "
+                                          "has the fallback shown, and a wrong name has no effect.")}
     if state._LEGACY_ENV["used"] or state._LEGACY_ENV["ignored"]:
         out["legacy_env_warning"] = {
             **state._LEGACY_ENV,

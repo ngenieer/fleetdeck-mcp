@@ -1,8 +1,8 @@
 # Completion relay — design
 
 Status (2027-01-01): **both sides are built.** The relay server ([relay/](../relay/README.md)) is deployed in the owner's
-account; fleetdeck's side (`fleetdeck/relay.py`) is off by default and hasn't been used with the deployed relay yet. The
-owner's decisions are in §14.
+account; fleetdeck's side (`fleetdeck/relay.py`) is off by default. Both have been used together in a
+real chat. The owner's decisions are in §14.
 
 Seen in real claude.ai chats (owner's tests, 2027-01-01):
 
@@ -11,7 +11,8 @@ Seen in real claude.ai chats (owner's tests, 2027-01-01):
   was deleted during a wait, the app stopped tracking the task and told the chat.
 - With the deployed relay and hand-made signals: a wait of more than 20 minutes ended with `state: done`, the chat went on
   with no message from the user, and then called the local `get_reply` successfully.
-- **But that chat was seen awake only about 12 minutes after the signal.** The cause is unknown, and so is whether opening
+- With both sides: a chat went on about 4 seconds after the work ended.
+- **But the chat of the hand-made signals was seen awake only about 12 minutes after the signal.** The cause is unknown, and so is whether opening
   the app played a part. When the wait started, the app said that a chat that has been quiet for a while may not fetch the
   result until the user writes again. So nothing here may assume that the chat wakes within seconds.
 - Waking by the client's own scheduling tool arrived within a minute of the set time, 3 times out of 3. It is the

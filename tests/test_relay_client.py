@@ -160,7 +160,7 @@ def test_off_by_default_nothing_is_written_or_sent(monkeypatch):
     assert relay.result(None, finished=False) == {}
     relay.resume()
     assert relay._thread is None and not (TMP / "state/relay").exists()
-    assert relay.report() == {"on": False, "problem": None, "timeout": 21600}
+    assert relay.report() == {"on": False, "problem": None, "timeout": 21600, "why_off": "FLEETDECK_RELAY_URL isn't set"}
     assert "completion relay is on" not in tools.mcp.instructions
 
 

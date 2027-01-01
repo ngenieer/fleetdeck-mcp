@@ -1,5 +1,7 @@
 # fleetdeck
 
+[한국어 안내](README.ko.md)
+
 **fleetdeck — session control for Claude Code (unofficial).** 
 
 An MCP server that lets an MCP client such as Claude Desktop hand work to Claude Code on the same machine and **get the final answer back**.
@@ -15,6 +17,70 @@ What's planned, undecided or put off: [ROADMAP.md](ROADMAP.md).
 **What it is.** You talk the work through with one AI; Claude Code receives a refined instruction, not your first draft. fleetdeck is not a hub where agents talk among themselves. It lets *one* conversation outside Claude Code — a regular chat in Claude Desktop, or any other MCP client — direct several local Claude Code sessions. Nothing is installed in the receiving sessions: messages go through the session-to-session inbox socket that Claude Code already has built in.
 
 https://github.com/user-attachments/assets/f106d03a-de27-47b6-9b5d-ad4d46ddba33
+
+## Quick start
+
+About five minutes, on Linux, from nothing to a first Claude Code window opened from a chat.
+
+**You need**
+
+- **[Claude Desktop](https://claude.com/download)** for Linux, signed in.
+- **[Claude Code](https://code.claude.com/docs/en/setup)**, signed in and used at least once: run `claude` in a
+  terminal, log in and send it one message, such as "hi". Without any conversation yet, fleetdeck's self-check says `broken`.
+- **[uv](https://docs.astral.sh/uv/getting-started/installation/)**, which fetches and runs fleetdeck.
+- A common terminal program, such as GNOME Terminal, Ptyxis or Konsole ([all of them](#requirements)).
+
+**1. Check that fleetdeck runs.** There is nothing to install by hand:
+
+```sh
+uvx fleetdeck-mcp
+```
+
+It prints a self-check and exits; `Self-check: ok` is what you want. If it says `broken`, send Claude Code a message as
+above and try again. Then note the full path of `uvx`:
+
+```sh
+which uvx
+```
+
+**2. Register it.** Quit Claude Desktop completely, and open `~/.config/Claude/claude_desktop_config.json` (create it if it
+doesn't exist). This is a complete file; if yours already has entries, keep them and add `fleetdeck` under `mcpServers`:
+
+```json
+{
+  "mcpServers": {
+    "fleetdeck": {
+      "command": "<path-to-uvx>",
+      "args": ["fleetdeck-mcp"],
+      "env": {
+        "FLEETDECK_CWD": "<your-projects-folder>"
+      }
+    }
+  }
+}
+```
+
+Put in the path from step 1 and the folder your projects are in, both as full paths (starting with `/`, not `~`).
+
+**3. Start Claude Desktop again**, open a new chat and ask:
+
+```text
+Run fleetdeck's self_check and tell me the status.
+```
+
+`ok` means everything fits. If the chat doesn't know fleetdeck, look at `~/.config/Claude/logs/mcp-server-fleetdeck.log`.
+
+**4. Open your first window.** Put in one of your project folders:
+
+```text
+With fleetdeck, open a Claude Code window in <project-folder> and ask it what this project does. It shouldn't change anything.
+```
+
+A terminal opens with Claude Code working in it, and the answer comes back to the chat. If Claude Code asks in the window
+whether you trust the folder, or for a permission, answer there.
+
+Next: [what the tools do](#tools), [messages to open windows](#sending-messages-to-open-windows),
+[what is allowed](#security-policy), and [chats that go on by themselves when the work is done](#completion-relay).
 
 ### How this differs from the Code tab and Remote Control
 
@@ -351,6 +417,9 @@ sessions open, several servers run at once. What that changes:
 
 ### Environment variables
 
+They go in the `env` of the fleetdeck entry. A misspelled name has no effect; `self_check` lists such names with the closest
+real one (`config_warning` and `config.unknown_names`), never their values.
+
 | Variable | Default | Meaning |
 |---|---|---|
 | `FLEETDECK_TERMINAL` | `auto` | Terminal for `open_cli_window`: `auto`, or one of `ptyxis`, `gnome-terminal`, `konsole`, `kitty`, `wezterm`, `alacritty`, `foot`, `xterm`, `tmux`. |
@@ -445,10 +514,14 @@ Per call, pass `notify=false` to `run_task`, `send_to_session` or `open_cli_wind
 
 Lets a **claude.ai chat go on by itself** when work it started through fleetdeck finishes or stops for you, without you asking
 "is it done?". It needs a small Cloudflare Worker in your own account, added to claude.ai as a custom connector:
-[relay/README.md](relay/README.md) has the steps. Design and limits: [docs/completion-relay.md](docs/completion-relay.md).
+[relay/README.md](relay/README.md) has the steps, from the accounts to a first test. Design and limits: [docs/completion-relay.md](docs/completion-relay.md).
+
+**Not in 0.1.3.** The relay comes with the next release. To use it before that, run fleetdeck from source: in the client's
+config, `"args": ["--from", "git+https://github.com/ngenieer/fleetdeck-mcp", "fleetdeck-mcp"]` with `uvx` as the `command`
+([Get the server](#get-the-server)).
 
 Off by default. To turn it on, set `FLEETDECK_RELAY_URL` in the `env` of the fleetdeck entry in your MCP client's config to
-the relay's address (with or without `/mcp`), and restart the client. The signal key is read from the key file made for the
+the relay's address (without the `/mcp` that the connector needs), and restart the client. The signal key is read from the key file made for the
 deployment. `self_check` → `config.relay` shows whether it is on, why not, and how the last sending went, without the address
 or the key.
 
@@ -462,7 +535,8 @@ What changes when it is on:
   30 seconds. You still approve in that window.
 - Watches go on after the client is restarted, for up to `FLEETDECK_RELAY_TIMEOUT` (6 hours).
 
-**The chat may notice late.** In one test it was seen awake about 12 minutes after the end, and a chat that has been quiet for
+**The chat may notice late.** In one test it went on about 4 seconds after the end, in
+another it was seen awake only after about 12 minutes, and a chat that has been quiet for
 a while may look only when you write again. For long work, have the chat also schedule a check for itself if the client can
 (for example "look again in 20 minutes"); fleetdeck tells the model to do so.
 
@@ -518,7 +592,8 @@ For maintainers. Releases are published to PyPI by `.github/workflows/release.ym
 [Trusted Publishing](https://docs.pypi.org/trusted-publishers/) — no API token or secret is stored.
 
 1. Bump `version` in `pyproject.toml` (and run `uv lock` so `uv.lock` matches), and move the `[Unreleased]` entries in
-   `CHANGELOG.md` under a new `[X.Y.Z] - YYYY-MM-DD` heading, keeping an empty `[Unreleased]` on top.
+   `CHANGELOG.md` under a new `[X.Y.Z] - YYYY-MM-DD` heading, keeping an empty `[Unreleased]` on top. For the first release after
+   0.1.3, also take out the "not in 0.1.3" notes in both READMEs, `relay/README.md` and their Korean versions.
 2. Merge that into `main`.
 3. Tag the merge commit on `main` and push the tag:
 

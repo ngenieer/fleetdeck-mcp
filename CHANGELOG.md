@@ -18,6 +18,11 @@ and the project uses [Semantic Versioning](https://semver.org/).
   then have a `relay` key; only a random id, a state, a number and durations are sent, signed. Watches survive a restart.
   New settings `FLEETDECK_RELAY_URL`, `FLEETDECK_RELAY_KEY_FILE`, `FLEETDECK_RELAY_TIMEOUT`; `self_check` → `config.relay`. See
   the README's "Completion relay" and `docs/completion-relay.md`.
+- `self_check` names misspelled settings: a variable such as `FLEEDECK_RELAY_URL` shows in `config.unknown_names` and
+  `config_warning` with the closest real name, never its value. While the relay is off because its address isn't set,
+  `config.relay.why_off` says so, and names such a misspelling.
+- Quick start at the top of the README; `relay/README.md` rewritten as a guide from the accounts to a first test, with a
+  troubleshooting table. Korean guides: `README.ko.md` and `relay/README.ko.md` (the English ones are authoritative).
 - `get_reply(watch_id=…)` reads the answer to exactly one instruction. `get_reply(cli_session_id)` works as before;
   `cli_session_id` is now optional in the schema, because one of the two is needed.
 
