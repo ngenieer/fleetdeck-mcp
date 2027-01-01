@@ -104,6 +104,11 @@ class ReplyAnchor:
     body: str | None = None          # the peer message text …
     typed: str | None = None         # … or the prefix of an instruction a person typed
     since: float = 0.0
+    # For a watch that must stay on one instruction however many similar ones follow (fleetdeck/relay.py). Without
+    # `exact`, the last matching instruction is the one answered.
+    exact: bool = False              # the first match since `since`, not the last
+    record: str | None = None        # with exact: the transcript record found earlier (ReplyProgress.record)
+    skip: tuple[str, ...] = ()       # with exact: records other watches already answer for
 
 
 @dataclass(frozen=True)
@@ -127,6 +132,7 @@ class ReplyProgress:
     text: str | None = None          # the answer so far
     background: dict | None = None   # {"tasks", "since"}: the turn ended while background work it started still runs
     token: object = None
+    record: str | None = None        # for an `exact` anchor: which transcript record is being answered
 
 
 @dataclass(frozen=True)

@@ -992,15 +992,59 @@ def _background_format_issues(recs: list[dict]) -> list[str]:
     return sorted(set(issues))
 
 
-def _reply_scan(f: Path, body: str | None = None, since_ts: float = 0.0, typed: str | None = None) -> dict:
+_SCAN_TAIL = 4 * 1024 * 1024
+_SCAN_TAIL_MAX = 256 * 1024 * 1024
+
+
+def _record_id(r: dict) -> str | None:
+    return r.get("uuid") or r.get("timestamp")
+
+
+def _find_exact(f: Path, a: base.ReplyAnchor) -> tuple[list[dict], int | None]:
+    """→ (records, index of the instruction `a` stands for). Unlike the search from the end in _reply_scan, later
+    instructions that start alike don't match, and the read goes further back when the instruction has scrolled out of
+    the usual tail (hours of work can write more than that)."""
+    want = state._norm((a.typed if a.typed is not None else a.body) or "")
+    size, n = f.stat().st_size, _SCAN_TAIL
+    while True:
+        recs = _read_tail(f, n)
+        whole = n >= size or n >= _SCAN_TAIL_MAX
+        if a.record is not None:
+            i = next((i for i, r in enumerate(recs) if _record_id(r) == a.record), None)
+            if i is not None or whole:
+                return recs, i
+        else:
+            oldest = next((t for r in recs if (t := _ts(r)) is not None), None)
+            if whole or (oldest is not None and oldest < a.since - 1):
+                first = None
+                for i, r in enumerate(recs):
+                    text = _user_text(r) if a.typed is not None else str((_peer_origin(r) or {}).get("body") or "")
+                    ts = _ts(r)
+                    if not text or (ts is not None and ts < a.since - 1) or _record_id(r) in a.skip:
+                        continue
+                    text = state._norm(text)
+                    if text == want:
+                        return recs, i
+                    if first is None and text.startswith(want[:200]):
+                        first = i
+                return recs, first
+        n *= 4
+
+
+def _reply_scan(f: Path, body: str | None = None, since_ts: float = 0.0, typed: str | None = None,
+                exact: base.ReplyAnchor | None = None) -> dict:
     """Collect what the receiving window wrote after the last peer message (with the same body) in its transcript.
     With typed, anchor on a human-typed input starting with that text instead of a peer message
     (open_cli_window's first instruction goes in as a command-line argument and is recorded as human input).
-    The end of the turn is marked by system/turn_duration (observed on 2.1.341). Stops if the user types a new instruction."""
-    recs = _read_tail(f, 4 * 1024 * 1024)
+    The end of the turn is marked by system/turn_duration (observed on 2.1.341). Stops if the user types a new instruction.
+    With exact, the instruction is the one _find_exact gives, not the last that matches."""
+    if exact is not None:
+        recs, idx = _find_exact(f, exact)
+        typed = exact.typed
+    else:
+        recs, idx = _read_tail(f, _SCAN_TAIL), None
     want = state._norm(typed if typed is not None else body) if (typed or body) else None
-    idx = None
-    for i in range(len(recs) - 1, -1, -1):
+    for i in range(len(recs) - 1, -1, -1) if exact is None else ():
         r = recs[i]
         if typed is not None:
             t = _user_text(r)
@@ -1023,7 +1067,7 @@ def _reply_scan(f: Path, body: str | None = None, since_ts: float = 0.0, typed: 
         return {"found": False}
     peer = recs[idx]
     anchor_text = (_user_text(peer) if typed is not None else str((_peer_origin(peer) or {}).get("body") or ""))
-    texts, done, ended_by, rest = [], False, None, len(recs)
+    texts, done, ended_by, rest, merged = [], False, None, len(recs), 0
     # Background work started while answering: a turn that ends with some of it still running isn't the end — the
     # window answers again when that work finishes (its notice opens a new turn), so the reply goes on there.
     bg_on, pending, bg_idle, bg_since = not _background_format_issues(recs[idx:]), set(), False, None
@@ -1032,6 +1076,8 @@ def _reply_scan(f: Path, body: str | None = None, since_ts: float = 0.0, typed: 
         if r.get("isSidechain"):
             continue
         t = r.get("type")
+        if exact is not None and _peer_origin(r):
+            merged += 1  # another instruction taken into the same turn
         if bg_on:
             if (tid := _bg_started(r)):
                 pending.add(tid)
@@ -1068,7 +1114,8 @@ def _reply_scan(f: Path, body: str | None = None, since_ts: float = 0.0, typed: 
             "message": (anchor_text or "")[:300],
             "reply": "\n\n".join(texts), "done": done, "ended_by": ended_by,
             **({"sender": who} if who else {}), **({"newer": newer} if newer else {}),
-            **({"background": background} if background else {})}
+            **({"background": background} if background else {}),
+            **({"record": _record_id(peer), "merged": merged} if exact is not None else {})}
 
 
 NEWER_REPLY_MAX = 300
@@ -1118,7 +1165,8 @@ def _window_state(sid: str) -> tuple[str | None, str | None]:
     return v.get("window_status"), v.get("window_waiting_for")
 
 
-def _wait_reply(sid: str, body: str | None, since_ts: float, wait_seconds: int, typed: str | None = None) -> dict:
+def _wait_reply(sid: str, body: str | None, since_ts: float, wait_seconds: int, typed: str | None = None,
+                exact: base.ReplyAnchor | None = None) -> dict:
     """Wait until the answer finishes (turn end), the window waits for a human confirmation, or time runs out.
     A pending confirmation isn't in the transcript (not even the tool request is written before approval)
     → detected from the registry's status=waiting (observed on 2.1.341)."""
@@ -1128,7 +1176,7 @@ def _wait_reply(sid: str, body: str | None, since_ts: float, wait_seconds: int, 
         return {"reply_status": "message_not_found"}
     status = waiting_for = None
     while True:
-        r = _reply_scan(f, body, since_ts, typed)
+        r = _reply_scan(f, body, since_ts, typed, exact)
         if r.get("done"):
             break
         status, waiting_for = _window_state(sid)
@@ -1173,6 +1221,10 @@ def _wait_reply(sid: str, body: str | None, since_ts: float, wait_seconds: int, 
     elif st == "still_working":
         out["reply_note"] = ("That window is still working. Fetch the finished answer later with get_reply(cli_session_id=...) "
                              "(what it has written so far is in reply).")
+    if r.get("merged"):
+        line = (f"That window took {r['merged']} more instruction(s) into the same turn, so this answer covers them too; "
+                "a watch on one of them gives the same text.")
+        out["reply_note"] = f"{out['reply_note']} {line}" if out.get("reply_note") else line
     if (nt := out.get("newer_turns")):
         line = (f"reply_status and reply are for the message at {out['message_at']}; the window has had "
                 f"{nt['count']} newer instruction(s) since (latest from {nt['latest_from']} at {nt['latest_at']}). "
@@ -2168,7 +2220,8 @@ class ClaudeAdapter:
 
     def await_reply(self, session_id: str, anchor: base.ReplyAnchor, *, timeout: float) -> base.Reply:
         sid = session_id if _UUID.fullmatch(session_id or "") else _session_id(session_id)
-        return _reply(_wait_reply(sid, anchor.body, anchor.since, int(timeout), anchor.typed))
+        exact = {"exact": anchor} if anchor.exact else {}
+        return _reply(_wait_reply(sid, anchor.body, anchor.since, int(timeout), anchor.typed, **exact))
 
     def last_reply(self, session_id: str, *, timeout: float, first_prompt: str | None = None) -> base.Reply:
         """Step 4 (get_reply): the answer to the last message another session sent; when none was sent, the answer to
@@ -2303,10 +2356,10 @@ class ClaudeAdapter:
             return previous or base.ReplyProgress(readable=False)  # a freshly opened window may have no transcript yet
         if previous is not None and previous.readable and previous.token == size:
             return previous
-        r = _reply_scan(f, anchor.body, anchor.since, anchor.typed)
+        r = _reply_scan(f, anchor.body, anchor.since, anchor.typed, anchor if anchor.exact else None)
         return base.ReplyProgress(readable=True, found=bool(r.get("found")), done=bool(r.get("done")),
                                   ended_by=r.get("ended_by"), text=r.get("reply"), background=r.get("background"),
-                                  token=size)
+                                  token=size, record=r.get("record"))
 
     def task_meta(self, handle: base.TaskHandle) -> dict:
         """Step 4 (completion watch): what a task was started with (prompt, cwd, started_ts, …)."""

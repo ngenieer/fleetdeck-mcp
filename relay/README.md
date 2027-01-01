@@ -4,9 +4,6 @@ A small Cloudflare Worker that lets a claude.ai chat continue by itself when wor
 or stops for the user. fleetdeck sends it signed state changes; the chat waits on it with one tool,
 `wait_for_completion`. Design and reasons: [docs/completion-relay.md](../docs/completion-relay.md).
 
-**State: the relay is built; fleetdeck doesn't send signals yet.** Until it does, a deployed relay can only be tried
-with the smoke script below.
-
 - One deployment per user, in your own Cloudflare account. The free plan is enough for normal use.
 - It stores a random watch id, the state, a sequence number and times. Not the instruction, answer, folder or window
   name: a signal with any other field is refused.
@@ -71,7 +68,7 @@ reports `done` after 25 minutes:
 node --env-file="$HOME/.config/fleetdeck/relay-secrets.env" scripts/long-wait.js <URL> 25
 ```
 
-Later deployments keep the secrets: `npx wrangler@4 deploy`. Keep the key file; fleetdeck's side will need `SIGNAL_KEY`.
+Later deployments keep the secrets: `npx wrangler@4 deploy`. Keep the key file; fleetdeck reads `SIGNAL_KEY` from it.
 
 ## Add the connector
 
@@ -94,6 +91,15 @@ On Free, Pro, Max and Ultra plans (steps from
 On Team and Enterprise plans an Owner adds it in **Organization settings > Connectors**, and everyone in the organization
 then uses the same key. This relay is made for one person; prefer a personal account.
 
+## Turn it on in fleetdeck
+
+Set `FLEETDECK_RELAY_URL` to the deployment's URL in the `env` of the fleetdeck entry in your MCP client's config
+(`claude_desktop_config.json` for Claude Desktop), and restart the client. If the key file isn't at
+`~/.config/fleetdeck/relay-secrets.env`, also set `FLEETDECK_RELAY_KEY_FILE`. Then ask for a `self_check`: `config.relay.on` should be
+`true`. More: [Completion relay](../README.md#completion-relay).
+
+## Changing the connector's key
+
 Claude doesn't show the key again, and it can't be changed in place: to change it, remove the connector and add it again.
 
 ## Logs
@@ -109,23 +115,25 @@ request's URL and headers.
 ## Replace the keys
 
 Move `relay-secrets.env` away, repeat step 1 of [Deploy](#deploy), run the `deploy --secrets-file` command again, then
-remove the connector and add it with the new key. The old keys stop working with the deployment.
+remove the connector and add it with the new key. The old keys stop working with the deployment. fleetdeck reads the new
+file by itself.
 
 ## Remove everything
 
-1. <https://claude.ai/customize/connectors/yours>: select the connector, three-dot menu, **Remove**.
-2. In this folder, delete the Worker with its stored data:
+1. Take `FLEETDECK_RELAY_URL` out of the client's config and restart the client.
+2. <https://claude.ai/customize/connectors/yours>: select the connector, three-dot menu, **Remove**.
+3. In this folder, delete the Worker with its stored data:
 
    ```sh
    npx wrangler@4 delete --name fleetdeck-relay
    ```
 
-3. Delete the key file, and sign out if you don't use Cloudflare otherwise:
+4. Delete the key file, and sign out if you don't use Cloudflare otherwise:
 
    ```sh
    rm ~/.config/fleetdeck/relay-secrets.env
    npx wrangler@4 logout
    ```
 
-Remove the connector first. If the Worker goes first, a chat that is still waiting gets failed status checks and is told
+Remove the connector before the Worker. If the Worker goes first, a chat that is still waiting gets failed status checks and is told
 that tracking stopped.

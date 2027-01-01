@@ -89,7 +89,7 @@ def _session_scope_error(session_id: str | None) -> str:
 # arguments such as prompts and messages are replaced by their length and a short hash), "full" (the raw arguments;
 # only when set explicitly — the default until 12-20) or "off" (only the argument names).
 LOG_ARGS_MODES = ("full", "redact", "off")
-_REDACT_KEYS = {"prompt", "message"}  # always reduced in "redact" mode, whatever their length
+_REDACT_KEYS = {"prompt", "message", "watch_id"}  # always reduced in "redact" mode, whatever their length
 _REDACT_MIN_CHARS = 120               # any other string argument this long is reduced too
 
 
