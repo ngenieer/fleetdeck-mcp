@@ -1,5 +1,4 @@
-// The chat's side: MCP 2026-07-28 over HTTP with the Tasks extension, and one tool. Grown from
-// experiments/tasks-relay-poc/src/server.js.
+// The chat's side: MCP 2026-07-28 over HTTP with the Tasks extension, and one tool.
 
 export const MODERN_VERSION = "2026-07-28";
 export const TASKS_EXTENSION = "io.modelcontextprotocol/tasks";

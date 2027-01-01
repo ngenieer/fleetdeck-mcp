@@ -6,7 +6,7 @@ owner's decisions are in §14.
 
 Seen in real claude.ai chats (owner's tests, 2027-01-01):
 
-- With the timer PoC ([experiments/tasks-relay-poc](../experiments/tasks-relay-poc/README.md), its Worker since deleted): a
+- With the timer PoC (since deleted, Worker and code; the code is in commit 5acfd28): a
   180-second wait became a background task, and the chat reported the result with no message from the user. When the Worker
   was deleted during a wait, the app stopped tracking the task and told the chat.
 - With the deployed relay and hand-made signals: a wait of more than 20 minutes ended with `state: done`, the chat went on
@@ -438,7 +438,7 @@ Each phase is usable, or can be dropped, on its own. "Owner" steps need a deploy
 | **2. Signals and reading** (built) | `fleetdeck/relay.py` beside `notify.py`; registration, heartbeat, retry; 30 s rule; `get_reply(watch_id)` with a pinned anchor; result and instruction texts | `tests/test_relay_client.py`: a fake relay, and the real relay code in Node: lost, doubled and late signals, relay down or hanging, wrong clock, messages with the same opening, and that nothing but the §3 fields leaves. A disposable real window against a fake relay: done, two instructions in a row, a permission prompt, window closed. Owner: one real window with the deployed relay |
 | **3. Visibility** (`self_check` built) | `deck_status`, notice when nobody waited, `relay-setup` | Unit tests. Owner: 10 ordinary requests in new chats, counting how often the model waits without being told. Below 9, revise the texts of §8 before going on |
 | **4. Surviving a restart** (built) | Open watches saved in `<state>/relay/watches/` (0600) and resumed at start. One server owns a watch, by pid and start time; others look every minute whether the owner is gone, under a file lock | Unit tests: restart before and after the end, a live and a dead owner. Owner: restart Desktop during a wait, and suspend the computer for 20 minutes |
-| **5. Release** | README section, ROADMAP entry, changelog; remove the PoC | Owner: set up from the README alone on a clean account, then remove everything |
+| **5. Release** | README section, ROADMAP entry, changelog (done; the PoC is removed) | Owner: set up from the README alone on a clean account, then remove everything |
 
 Phase 2 is the smallest useful version. Phase 4 is part of the first release: windows outlive the Desktop app, so
 restarting it during long work is normal. The relay needs nothing more for it: a resumed watch goes on with its watch_id

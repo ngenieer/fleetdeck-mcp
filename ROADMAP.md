@@ -140,7 +140,6 @@ Checked 12-12. Where each kind of Claude conversation runs, and whether it can r
 | Find out why a chat woke about 12 minutes late, and whether that is usual; try with the Desktop app closed and from the phone | todo | [§0 status](docs/completion-relay.md) |
 | Count how often the model waits without being told (10 ordinary requests); revise the texts below 9 | todo | [§12 phase 3](docs/completion-relay.md#12-plan) |
 | `deck_status` shows whether a chat waits; a notice when work ended and nobody waited; `relay-setup` helper | todo | [§8, §11](docs/completion-relay.md#8-getting-the-model-to-wait) |
-| Remove `experiments/tasks-relay-poc/` once the relay is in daily use | todo | [§12 phase 5](docs/completion-relay.md#12-plan) |
 
 ## 10. Done (12-11 – 12-15)
 
