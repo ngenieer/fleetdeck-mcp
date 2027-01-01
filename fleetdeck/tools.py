@@ -562,7 +562,8 @@ async def send_to_session(
                              notify)
         if watch:
             out["notify"] = watch
-        relayed = relay.start("window", sid, since=sent_at, body=full, notify=notify)
+        relayed = relay.start("window", sid, since=sent_at, body=full, notify=notify,
+                              altered=out.get("exact_match") is False)
     if out.get("delivered") and wait_reply_seconds > 0:
         r = await anyio.to_thread.run_sync(lambda: agent.await_reply(
             chosen["sid"], base.ReplyAnchor(body=full, since=sent_at), timeout=min(wait_reply_seconds, 120)))

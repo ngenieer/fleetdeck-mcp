@@ -178,7 +178,7 @@ quiet chat may wait for the user's next message.
 | Case | What happens |
 |---|---|
 | Work ends before the wait is called | The wait returns the final state at once (§4.2) |
-| Work ends inside the tool call (`wait_reply_seconds`) | The answer is already in the result; it has no `relay` key, and nothing is registered |
+| Work ends inside the tool call (`wait_reply_seconds`) | The result has the answer and no `relay` key, so nobody waits. The relay still gets `working` and then `done`: registration starts with the work, not when the call returns, so that the result can say whether it succeeded |
 | The same signal arrives twice, or an old one late | Ignored by `seq` |
 | Two waits on one watch (the model repeats the call, or two chats) | Separate task IDs, both end. Harmless |
 | Two instructions to one window | Two watches, two watch_ids, each with its own end |
@@ -189,8 +189,9 @@ Two instructions in a row need local changes, because today's lookups assume one
 
 - `get_reply(watch_id=…)` uses the watch's own anchor instead of "the last message".
 - `_reply_scan` searches backwards for a message with the same first 200 characters. Two instructions that start alike
-  (a repeated template) both match the later one. A relay watch takes the first match since it was sent, an exact one if
-  there is one, keeps that record's id from then on, and skips records that other watches have (`ReplyAnchor.exact`).
+  (a repeated template) both match the later one. A relay watch takes the first record since it was sent that has the
+  **whole** text, keeps that record's id from then on, and skips records that other watches have, finished ones included
+  (`ReplyAnchor.exact`). A message that arrived with a changed text (the helper session can do that) isn't watched.
 - The usual scan reads the last 4 MB of a transcript. Hours of work can write more, so a relay watch reads further back
   until it finds its instruction (at most 256 MB), and re-reads a transcript that takes long to scan less often.
 - Relay watches are kept by watch_id, not by the notify watches' key, which two messages within a second share (§2).
@@ -236,11 +237,12 @@ all watches every 5 s and does all sending, registration included. The result's 
 | `registered` | the relay has answered | wait |
 | `registering` | the answer isn't there yet, usual with `wait_reply_seconds=0` | wait; if the relay doesn't know the watch_id, try once more |
 | `unavailable` | sending has failed | not wait; schedule a check, or tell the user |
-| `not_watched` | 100 watches are open already | check later |
+| `not_watched` | 100 watches are open already, or the message arrived with a changed text | check later |
 
 Retries: after 2, 5, 15, 30, then every 60 s, for the relay as a whole and not per watch. Only the newest state is sent. A
-4xx other than 429 (wrong key, clock or address) is tried again every 5 minutes and shows in `self_check`; a 400 concerns
-one message and is dropped. A watch is given up a day after its hard end, when the relay would have deleted it too.
+3xx, or a 4xx other than 429 (wrong key, clock or address), is tried again every 5 minutes and shows in `self_check`; a 400
+concerns one message and is dropped. Redirects are never followed, and an answer without the stored `seq` counts as a failure:
+it came from something else than the relay. A watch is given up a day after its hard end, when the relay would have deleted it too.
 
 If a heartbeat's answer lists a watch as unknown, it is registered again with its present state and the remaining time.
 
@@ -363,7 +365,11 @@ To avoid a wake for each prompt the user is already answering at the computer, f
 window has been waiting for **30 s**. The relay has no such delay of its own. Notify backends keep their present timing.
 When the window works again, `working` is sent, so a wait that starts after the approval doesn't report an old stop. If the
 transcript went on between two looks, the window was answered and has stopped again: that counts as a new stop. A stop that
-the tool result itself reports (`reply_status: waiting_for_user`) isn't signalled, since the chat already knows.
+the tool result itself reports (`reply_status: waiting_for_user`) isn't signalled, since the chat already knows. If earlier work
+in the window waits for the user while the instruction is still queued behind it, `needs_user` is sent too.
+
+After a restart of fleetdeck, a prompt that is still open is signalled once more, so the chat can wake a second time for the
+same stop. That is accepted: whether the first signal led to anything can't be known, and telling twice is better than never.
 
 A window in manual mode can still stop many times. Each stop costs one wake, that is, one model turn. That is the price
 of an accurate report; if it annoys in practice, add a per-call choice to wake only at the end.

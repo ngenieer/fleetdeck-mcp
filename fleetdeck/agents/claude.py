@@ -1016,18 +1016,16 @@ def _find_exact(f: Path, a: base.ReplyAnchor) -> tuple[list[dict], int | None]:
         else:
             oldest = next((t for r in recs if (t := _ts(r)) is not None), None)
             if whole or (oldest is not None and oldest < a.since - 1):
-                first = None
                 for i, r in enumerate(recs):
                     text = _user_text(r) if a.typed is not None else str((_peer_origin(r) or {}).get("body") or "")
                     ts = _ts(r)
                     if not text or (ts is not None and ts < a.since - 1) or _record_id(r) in a.skip:
                         continue
                     text = state._norm(text)
-                    if text == want:
+                    # All of it, not just the same opening. fleetdeck's note follows an opened window's first instruction.
+                    if text == want or (a.typed is not None and text.startswith(want)):
                         return recs, i
-                    if first is None and text.startswith(want[:200]):
-                        first = i
-                return recs, first
+                return recs, None
         n *= 4
 
 

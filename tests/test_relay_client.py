@@ -197,6 +197,25 @@ def test_key_file_must_be_private_and_hold_the_key(monkeypatch, tmp_path):
         assert relay.start("task", "t", since=time.time()) is None
 
 
+def test_an_unreachable_key_file_turns_the_relay_off_and_never_raises(monkeypatch, tmp_path):
+    monkeypatch.setenv("FLEETDECK_RELAY_URL", "https://relay.example.dev")
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    (locked / "k.env").write_text(f"SIGNAL_KEY={KEY}\n")
+    locked.chmod(0)
+    try:
+        for path in (str(locked / "k.env"), "~no-such-user-here/k.env"):
+            monkeypatch.setenv("FLEETDECK_RELAY_KEY_FILE", path)
+            cfg, report = relay.config()
+            assert cfg is None and report["on"] is False and "key file" in report["problem"]
+            assert path not in json.dumps(report)
+            r = subprocess.run([sys.executable, "-c", "from fleetdeck import tools"], env=dict(os.environ),
+                               cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True)
+            assert r.returncode == 0, r.stderr[-500:]  # the server still starts
+    finally:
+        locked.chmod(0o700)
+
+
 def test_timeout_is_separate_from_notifications(monkeypatch, fake, clock):
     monkeypatch.setenv("FLEETDECK_NOTIFY_TIMEOUT", "3600")
     monkeypatch.setenv("FLEETDECK_NOTIFY_MAX_WATCHES", "1")
@@ -295,6 +314,29 @@ def test_window_closed_after_two_looks(fake, clock, step):
     assert fake.signals() == ["working", "window_closed"]
 
 
+@pytest.mark.parametrize("end", ["window_closed", "timeout"])
+def test_the_transcript_is_read_again_before_an_end_without_an_answer(fake, clock, step, end):
+    """A huge transcript is re-read less often; an answer that ended in between must not be reported as a closed window."""
+    sid = window()
+    w = send(sid, "go", clock.now)
+    step(0)
+    relay._own[w.watch_id][1].next_scan = clock.now + 10 ** 9
+    append(sid, says("fed", clock.now), turn_end(clock.now))
+    if end == "window_closed":
+        WINDOWS.pop(sid)
+        step(), step()
+    else:
+        step(6 * 3600)
+    assert fake.signals() == ["working", "done"]
+
+
+def test_a_prompt_of_earlier_work_that_holds_up_the_instruction_is_told(fake, clock, step):
+    sid = window("waiting")
+    w = relay.start("window", sid, since=clock.now, body=full("queued behind the prompt"))
+    step(0), step(31)
+    assert fake.signals() == ["working", "needs_user"] and w.record is None
+
+
 def test_timeout_and_tasks(fake, clock, step, monkeypatch):
     monkeypatch.setenv("FLEETDECK_RELAY_TIMEOUT", "60")
     status = {"t1": "running", "t2": "running"}
@@ -373,6 +415,36 @@ def test_wrong_clock_and_wrong_key_are_reported_not_hammered(fake, clock, step):
     fake.clock = clock.time
     step(300)
     assert fake.signals() == ["working"] and "clock_offset_s" not in relay.report()
+
+
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+def test_redirects_are_refused(fake, clock, step, status):
+    other = FakeRelay(KEY, clock.time)
+    try:
+        w = send(window(), "go", clock.now)
+        fake.redirect = (status, other.url)
+        step(0)
+        assert other.raw == [] and w.acked == 0
+        assert relay.report()["last_send"]["outcome"] == f"http {status}"
+        fake.redirect = None
+        step(301)
+        assert fake.signals() == ["working"] and w.acked == 1
+    finally:
+        other.close()
+
+
+@pytest.mark.parametrize("answer", [{}, {"ok": True}, {"seq": "2"}, {"seq": True}, {"seq": None}])
+def test_an_answer_without_a_number_is_a_failure(fake, clock, step, answer):
+    sid = window()
+    w = send(sid, "go", clock.now)
+    step(0)
+    append(sid, turn_end(clock.now + 1))
+    fake.mode = answer
+    step()
+    assert w.state == "done" and w.acked == 1 and w.watch_id in relay._own and relay._health["failures"] == 1
+    fake.mode = None
+    step(10)
+    assert fake.signals() == ["working", "done"]
 
 
 def test_a_refused_message_doesnt_block_the_others(fake, clock, step):
@@ -517,6 +589,27 @@ def test_identical_instructions_and_one_turn_for_both(fake, clock, step):
     assert "same turn" in tools.get_reply(watch_id=a.watch_id, wait_seconds=0)["reply_note"]
 
 
+@pytest.mark.parametrize("second", ["A", "B"])
+def test_a_queued_instruction_never_takes_a_finished_ones_answer(fake, clock, step, second):
+    """Both are sent while the window is busy, so the first reaches the transcript after the second was sent."""
+    sid, t = window(), clock.now
+    a = relay.start("window", sid, since=t, body=full(OPENING + "A"))
+    b = relay.start("window", sid, since=t + 1, body=full(OPENING + second))
+    append(sid, peer(OPENING + "A", t + 60), says("answer A", t + 61), turn_end(t + 62))
+    step(65)
+    assert fake.signals(a.watch_id) == ["working", "done"] and a.watch_id not in relay._own
+    step(), step()
+    assert fake.signals(b.watch_id) == ["working"] and b.record is None
+    assert tools.get_reply(watch_id=b.watch_id, wait_seconds=0)["reply_status"] == "still_working"
+    forget()  # a new server process only has the files
+    dead_owner(b)
+    step(0), step()
+    assert relay.find(b.watch_id).record is None
+    append(sid, peer(OPENING + second, t + 90), says("answer 2", t + 91), turn_end(t + 92))
+    step(20)
+    assert tools.get_reply(watch_id=b.watch_id, wait_seconds=0)["reply"] == "answer 2"
+
+
 def test_an_instruction_that_scrolled_far_back_is_still_found(fake, clock, step, monkeypatch):
     monkeypatch.setattr(claude, "_SCAN_TAIL", 2000)
     sid = window()
@@ -574,6 +667,21 @@ def test_send_to_session(monkeypatch, fake):
     deliver_stub(monkeypatch, done, reply="fed")
     r = send_tool(done, wait_reply_seconds=5)
     assert r["reply_status"] == "done" and "relay" not in r
+
+
+def test_a_message_that_arrived_altered_isnt_watched(monkeypatch, fake):
+    """The helper session may change a message. Its answer couldn't be told from another's, so the result says so."""
+    sid = window()
+    deliver_stub(monkeypatch, sid)
+    real = delivery.deliver
+
+    def altered(*a, **k):
+        d = real(*a, **k)
+        d.extra["exact_match"] = False
+        return d
+    monkeypatch.setattr(delivery, "deliver", altered)
+    r = send_tool(sid, wait_reply_seconds=0)
+    assert r["sent"] and r["relay"]["status"] == "not_watched" and not relay._own
 
 
 def test_run_task(monkeypatch, fake):

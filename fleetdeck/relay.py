@@ -51,7 +51,16 @@ GIVE_UP_AFTER_END_S = 86400        # the relay deletes a watch a day after its e
 STOPS = ("needs_user", "needs_user_startup")
 FINALS = ("done", "failed", "cancelled", "interrupted", "prompt_refused", "window_closed", "timeout")
 
-_http_open = urllib.request.urlopen  # replaced in tests
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """The relay never redirects. Following one would hand the signature to another host, whose answer could then pass
+    for the relay's."""
+
+    def redirect_request(self, *a, **k):
+        return None  # the 3xx becomes an HTTPError
+
+
+_http_open = urllib.request.build_opener(_NoRedirect).open  # replaced in tests
 
 
 # ── settings ────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -100,8 +109,11 @@ def config(env=os.environ) -> tuple[dict | None, dict]:
     url, problem = _read_url(raw)
     if problem:
         return None, {"on": False, "problem": f"{ENV_URL} {problem}", "timeout": timeout}
-    path = Path(env.get(ENV_KEY_FILE) or Path.home() / ".config/fleetdeck/relay-secrets.env").expanduser()
-    key, problem = _read_key(path)
+    try:
+        path = Path(env.get(ENV_KEY_FILE) or Path.home() / ".config/fleetdeck/relay-secrets.env").expanduser()
+        key, problem = _read_key(path)
+    except (OSError, RuntimeError) as e:  # a folder we may not enter; "~name" of a user that doesn't exist
+        key, problem = None, f"key file can't be reached ({type(e).__name__})"
     if problem:
         return None, {"on": False, "problem": problem, "timeout": timeout}
     return {"url": url, "key": key, "timeout": timeout}, {"on": True, "problem": None, "timeout": timeout}
@@ -190,9 +202,9 @@ def _try_save(w: Watch) -> None:
 
 # ── for the tools ───────────────────────────────────────────────────────────────────────────────────────────────────
 def start(kind: str, target: str, *, since: float, body: str | None = None, typed: str | None = None,
-          notify: bool = True) -> Watch | str | None:
+          notify: bool = True, altered: bool = False) -> Watch | str | None:
     """Watch one piece of work for the relay. None: the relay is off. A text: why it isn't watched. Never raises, and
-    never waits for the network."""
+    never waits for the network. altered: the message reached the window with a different text."""
     try:
         cfg, report = config()
         if cfg is None:
@@ -201,6 +213,8 @@ def start(kind: str, target: str, *, since: float, body: str | None = None, type
             return None
         if not notify:
             return None
+        if altered:
+            return "the message arrived with a changed text, so its answer can't be told apart for sure"
         now = time.time()
         w = Watch("w_" + secrets.token_hex(16), kind, target, since, now + cfg["timeout"], body=body, typed=typed,
                   seen_open=kind == "window" and typed is None, owner=_me())
@@ -268,9 +282,16 @@ def find(watch_id: str) -> Watch:
 
 
 def anchor(w: Watch) -> base.ReplyAnchor:
-    with _lock:
-        others = tuple(o.record for o, _ in _own.values() if o.target == w.target and o is not w and o.record)
-    return base.ReplyAnchor(body=w.body, typed=w.typed, since=w.since, exact=True, record=w.record, skip=others)
+    """Where to find the instruction of w. Until it has been found, records that belong to other watches are left out,
+    finished ones and those of other server processes included (hence the files)."""
+    skip: set[str] = set()
+    if w.record is None:
+        with _lock:
+            others = [o for o, _ in _own.values()]
+        with contextlib.suppress(OSError):
+            others += [o for p in _dir().glob("w_*.json") if (o := _load(p))]
+        skip = {o.record for o in others if o.record and o.target == w.target and o.watch_id != w.watch_id}
+    return base.ReplyAnchor(body=w.body, typed=w.typed, since=w.since, exact=True, record=w.record, skip=tuple(skip))
 
 
 def report() -> dict:
@@ -298,18 +319,26 @@ def _look_task(w: Watch) -> str | None:
     return st if st in ("done", "failed", "cancelled") else "failed"
 
 
-def _look_window(w: Watch, rt: _Look, now: float) -> str | None:
-    agent = registry.for_session(w.target)
-    if now >= rt.next_scan:
-        t0 = time.monotonic()
-        rt.progress = agent.reply_progress(w.target, anchor(w), rt.progress)
-        rt.next_scan = now + 10 * (time.monotonic() - t0)  # a huge transcript is re-read less often
-    p = rt.progress or base.ReplyProgress(readable=False)
+def _scan(agent, w: Watch, rt: _Look, now: float) -> str | None:
+    """Read the transcript, if it has grown. → how the answer ended, or None."""
+    t0 = time.monotonic()
+    p = rt.progress = agent.reply_progress(w.target, anchor(w), rt.progress)
+    rt.next_scan = now + 10 * (time.monotonic() - t0)  # a huge transcript is re-read less often
     if p.record and w.record != p.record:
         w.record = p.record
         _try_save(w)
     if p.done:
         return {"turn_end": "done", "prompt_refused": "prompt_refused"}.get(p.ended_by, "interrupted")
+    return None
+
+
+def _look_window(w: Watch, rt: _Look, now: float) -> str | None:
+    agent = registry.for_session(w.target)
+    # Before the watch ends without an answer (timeout here, window_closed below), the transcript is read whatever
+    # next_scan says: a final state can't be taken back.
+    if (now >= rt.next_scan or now >= w.ends_at) and (end := _scan(agent, w, rt, now)):
+        return end
+    p = rt.progress or base.ReplyProgress(readable=False)
 
     win = agent.window(w.target)
     if win is not None:
@@ -319,14 +348,15 @@ def _look_window(w: Watch, rt: _Look, now: float) -> str | None:
             _try_save(w)
     elif w.seen_open:
         rt.missing += 1
-        # The second look: a final state can't be taken back, and the last answer may be written as the window closes.
-        return "window_closed" if rt.missing >= 2 else None
+        # At the second look: the last answer may be written as the window closes.
+        return (_scan(agent, w, rt, now) or "window_closed") if rt.missing >= 2 else None
     elif not w.startup_told and not p.readable and now - w.since >= STARTUP_AFTER_S:
         w.startup_told = True
         if agent.startup_prompt(w.target, state._opened_load().get(w.target)):
             return "needs_user_startup"
 
-    if win is not None and win.status == "waiting" and p.found:
+    # Also while the instruction isn't in the transcript yet: it then waits behind earlier work that needs the user.
+    if win is not None and win.status == "waiting":
         if rt.waiting_since is None:
             rt.waiting_since, rt.stop_token = now, p.token
             rt.stop_told = rt.stop_told or w.state == "needs_user"  # told before a restart
@@ -391,7 +421,9 @@ def _post(path: str, data: dict) -> dict:
         raise _SendError(f"http {e.code}", e.code) from None
     except Exception as e:  # noqa: BLE001
         raise _SendError(f"error {type(e).__name__}") from None
-    if not isinstance(out, dict):
+    # Anything else isn't the relay's answer (a proxy's or a sign-in page's, say), so nothing counts as delivered.
+    if not isinstance(out, dict) or (type(out.get("seq")) is not int if path == "/v1/signal"
+                                     else not isinstance(out.get("unknown"), list)):
         raise _SendError("error bad answer")
     return out
 
@@ -411,7 +443,7 @@ def _send(kind: str, path: str, data: dict) -> dict | None:
             pass  # this one message is wrong, not the relay: the caller drops it
         else:
             _health["failures"] += 1
-            refused = status is not None and 400 <= status < 500 and status != 429
+            refused = status is not None and 300 <= status < 500 and status != 429
             _health["next_try"] = now + (REFUSED_RETRY_S if refused
                                          else RETRY_S[min(_health["failures"], len(RETRY_S)) - 1])
     state._log("relay_send", what=kind, outcome=outcome)
@@ -442,8 +474,8 @@ def _send_signals(now: float) -> None:
         if out is None:
             return
         with _lock:
-            stored = out.get("seq")
-            if (isinstance(stored, int) and not out.get("accepted") and out.get("state") not in FINALS
+            stored = out.get("seq", 0)  # none when the relay refused this message (400)
+            if (out and not out.get("accepted") and out.get("state") not in FINALS
                     and stored >= seq and (stored, out.get("state")) != (seq, st)):
                 w.seq = stored + 1  # the relay knows a newer number than our file (e.g. restored from a backup): overtake it
                 _try_save(w)
