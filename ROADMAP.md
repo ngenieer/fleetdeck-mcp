@@ -137,7 +137,10 @@ Checked 12-12. Where each kind of Claude conversation runs, and whether it can r
 
 | Item | Status | Background |
 |---|---|---|
-| A claude.ai chat goes on by itself when work it started through fleetdeck finishes: relay server (`relay/`) and fleetdeck's side (`fleetdeck/relay.py`, off by default) | built 2027-01-01 (branches `completion-relay-server`, `completion-relay-client`), not merged; fleetdeck's side not yet tried with the deployed relay | [docs/completion-relay.md](docs/completion-relay.md) |
+| A claude.ai chat goes on by itself when work it started through fleetdeck finishes: relay server (`relay/`) and fleetdeck's side (`fleetdeck/relay.py`, off by default) | built 2027-01-01 (branches `completion-relay-server`, `completion-relay-client`), merged; in a real chat the chat went on about 4 seconds after the end | [docs/completion-relay.md](docs/completion-relay.md) |
+| Setup guides: quick start, relay guide with a first test and troubleshooting, Korean versions, misspelled settings named in `self_check` | built 2027-01-01 (branch `docs-onboarding`) | [README](README.md#quick-start), [relay/README.md](relay/README.md) |
+| With the first release after 0.1.3: take the "not in 0.1.3" notes and the source install for the relay out of both READMEs, `relay/README.md` and their Korean versions | todo | [README: Releasing](README.md#releasing) |
+| Have someone who has never used fleetdeck follow the guides on a clean account, and fix where they get stuck | todo | [§12 phase 5](docs/completion-relay.md#12-plan) |
 | Find out why a chat woke about 12 minutes late, and whether that is usual; try with the Desktop app closed and from the phone | todo | [§0 status](docs/completion-relay.md) |
 | Count how often the model waits without being told (10 ordinary requests); revise the texts below 9 | todo | [§12 phase 3](docs/completion-relay.md#12-plan) |
 | `deck_status` shows whether a chat waits; a notice when work ended and nobody waited; `relay-setup` helper | todo | [§8, §11](docs/completion-relay.md#8-getting-the-model-to-wait) |
