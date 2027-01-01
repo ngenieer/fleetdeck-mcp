@@ -97,17 +97,29 @@ def test_the_relay_guide_matches_the_relay():
         assert (ROOT / "relay" / script).exists()
 
 
+def run_config_check(home: Path, server: dict) -> subprocess.CompletedProcess:
+    script = next(b for _, b in blocks("relay/README.md", "sh") if "claude_desktop_config.json" in b)
+    config = home / ".config/Claude/claude_desktop_config.json"
+    config.parent.mkdir(parents=True)
+    config.write_text(json.dumps({"mcpServers": {"fleetdeck": server}}))
+    r = subprocess.run([sys.executable, "-c", script.split("<<'EOF'\n")[1].split("\nEOF")[0]], env={"HOME": str(home)},
+                       capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    return r
+
+
 @pytest.mark.parametrize("url, verdict", [
     ("https://r.SECRET.example", "looks right"), ("https://r.SECRET.example/mcp", "MISSING OR WRONG"),
     ("<relay-address>", "MISSING OR WRONG"), (None, "MISSING OR WRONG")])
 def test_the_config_check_prints_no_value(tmp_path, url, verdict):
-    script = next(b for _, b in blocks("relay/README.md", "sh") if "claude_desktop_config.json" in b)
-    code = script.split("<<'EOF'\n")[1].split("\nEOF")[0]
     env = {"FLEETDECK_CWD": "/SECRET", **({"FLEETDECK_RELAY_URL": url} if url else {"FLEEDECK_RELAY_URL": "https://SECRET"})}
-    config = tmp_path / ".config/Claude/claude_desktop_config.json"
-    config.parent.mkdir(parents=True)
-    config.write_text(json.dumps({"mcpServers": {"fleetdeck": {"command": "uvx", "env": env}}}))
-    r = subprocess.run([sys.executable, "-c", code], env={"HOME": str(tmp_path)}, capture_output=True, text=True)
-    assert r.returncode == 0, r.stderr
+    r = run_config_check(tmp_path, {"command": "uvx", "env": env})
     assert f"relay address: {verdict}" in r.stdout and "SECRET" not in r.stdout + r.stderr
     assert all(name in r.stdout for name in env)
+
+
+@pytest.mark.parametrize("command, verdict", [("/SECRET/uvx", "is a full path"), ("uvx", "NOT A FULL PATH"),
+                                              ("~/SECRET/uvx", "NOT A FULL PATH"), ("<path-to-uvx>", "NOT A FULL PATH")])
+def test_the_config_check_looks_at_the_command(tmp_path, command, verdict):
+    r = run_config_check(tmp_path, {"command": command})
+    assert f"command: {verdict}\n" in r.stdout and "SECRET" not in r.stdout + r.stderr

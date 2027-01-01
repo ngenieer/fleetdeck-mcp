@@ -7,7 +7,7 @@ or stops for the user. fleetdeck sends it signed state changes; the chat waits o
 `wait_for_completion`. Design and reasons: [docs/completion-relay.md](../docs/completion-relay.md).
 
 - One deployment per user, in your own Cloudflare account. The free plan is enough for normal use.
-- It stores a random watch id, the state, a sequence number and times. Not the instruction, answer, folder or window
+- It stores a random watch ID (`watch_id`), the state, a sequence number and times. Not the instruction, answer, folder or window
   name: a signal with any other field is refused.
 - Everything is deleted a day after the work ends.
 - No runtime dependencies.
@@ -69,6 +69,9 @@ npx wrangler@4 login
 npx wrangler@4 deploy --secrets-file ~/.config/fleetdeck/relay-secrets.env
 ```
 
+On a new Cloudflare account, the first deployment asks whether to register a `workers.dev` subdomain. Say yes and choose a
+name; if you decline, the deployment fails.
+
 The deployment prints the relay's address, `https://fleetdeck-relay.<your-subdomain>.workers.dev`. Below it is called
 `<relay-address>`. Later deployments keep the secrets: `npx wrangler@4 deploy`. Keep the key file; fleetdeck reads
 `SIGNAL_KEY` from it.
@@ -79,7 +82,12 @@ The deployment prints the relay's address, `https://fleetdeck-relay.<your-subdom
 node --env-file="$HOME/.config/fleetdeck/relay-secrets.env" scripts/smoke.js <relay-address>
 ```
 
-Every line should start with `ok`.
+Every line should start with `ok`. If one starts with `FAIL`:
+
+- Check the address: the one from step 2, here **without** `/mcp`.
+- Check that the key file is the one you deployed. If you made it again since, or aren't sure, repeat the
+  `deploy --secrets-file` command of step 2.
+- Right after a first deployment the address may not answer yet. Wait a minute and try again.
 
 ### 4. Add the connector
 
@@ -89,6 +97,14 @@ The same address is written in two ways. Mixing them up is the most common mista
 |---|---|
 | The connector in claude.ai (this step) | `<relay-address>/mcp`, **with** `/mcp` at the end |
 | `FLEETDECK_RELAY_URL` for fleetdeck (step 5) | `<relay-address>`, **without** `/mcp` |
+
+Two limits of the Free plan:
+
+- It allows **one** custom connector. If you already have one, remove it first.
+- Waiting uses MCP tasks, and on the Free plan only some accounts have them in chats; no setting turns them on. New chats on
+  Pro, Max, Ultra, Team and Enterprise plans have them, except incognito chats on Team and Enterprise and organizations with
+  HIPAA or zero data retention
+  ([MCP tasks in cloud sessions and claude.ai chats](https://code.claude.com/docs/en/mcp#mcp-tasks-in-the-cloud)).
 
 On Free, Pro, Max and Ultra plans (steps from
 [Add a connector by URL](https://claude.com/docs/connectors/custom/add-unlisted#authenticate-with-request-headers)):
@@ -108,7 +124,8 @@ On Free, Pro, Max and Ultra plans (steps from
 2. Open <https://claude.ai/customize/connectors>, then **Add** → **Add custom connector**.
 3. Enter the address with `/mcp` at the end. Don't put a key in it. **Continue**.
 4. Choose **API key**, paste the key, and under **Send as** choose **Authorization: Bearer**.
-   - If the dialog has **Request headers** instead: header `authorization`, value `Bearer ` followed by the key, **Required**.
+   - If there is no **API key**, choose **No sign-in** and use **Request headers**, which may be under **Advanced**: header
+     `authorization`, value `Bearer ` followed by the key, **Required**.
    - If Claude has marked another sign-in choice as **Detected**, change it.
 5. **Add**. Then copy something else, so that the key doesn't stay in the clipboard.
 
@@ -156,10 +173,12 @@ then uses the same key. This relay is made for one person; prefer a personal acc
    python3 - <<'EOF'
    import json, pathlib, re
    path = pathlib.Path.home() / ".config/Claude/claude_desktop_config.json"
-   env = json.loads(path.read_text())["mcpServers"]["fleetdeck"].get("env", {})
+   server = json.loads(path.read_text())["mcpServers"]["fleetdeck"]
+   env = server.get("env", {})
    for name, value in env.items():
        print(name, "is set" if value.strip() else "is EMPTY")
    url = env.get("FLEETDECK_RELAY_URL", "")
+   print("command:", "is a full path" if server.get("command", "").startswith("/") else "NOT A FULL PATH")
    print("relay address:", "looks right" if re.fullmatch(r"https://[^/\s<>]+/?", url) else "MISSING OR WRONG")
    EOF
    ```
@@ -214,10 +233,11 @@ Ask for fleetdeck's `self_check` first. It shows neither the address nor a key.
 | fleetdeck's tools are missing in the chat | The server didn't start: mostly `command` isn't a full path, or the JSON is broken | Run the check in step 5.4 and look at `~/.config/Claude/logs/mcp-server-fleetdeck.log` |
 | `wait_for_completion` is missing in the chat | The connector is off in this chat | **+** → **Connectors**; if it doesn't help, open a new chat |
 | The chat doesn't wait, or asks you to check | The model decides whether to wait | Tell it to wait with the completion relay |
+| `wait_for_completion` fails or returns at once, though the work goes on | This chat has no MCP tasks (see the plans in step 4) | Try a new chat, not an incognito one. On the Free plan your account may not have them |
 | The chat wakes late | A chat that has been quiet for a while may look only when you write again; the cause isn't known | Write anything, for example "is it done?". For long work, have the chat also schedule a check for itself |
 | The chat wakes but the work isn't finished (`needs_user`) | The window has been waiting for your approval for 30 seconds | Answer in that window; then tell the chat to go on waiting |
 
-To try a long wait without any real work, this registers a watch, prints its id for the chat, and reports `done` after 25
+To try a long wait without any real work, this registers a watch, prints its `watch_id` for the chat, and reports `done` after 25
 minutes:
 
 ```sh

@@ -20,7 +20,8 @@ MCP 서버입니다(비공식).**
 **준비물**
 
 - Linux용 **[Claude Desktop](https://claude.com/download)**: 로그인까지 마쳐 두세요.
-- **[Claude Code](https://code.claude.com/docs/en/setup)**: 터미널에서 `claude`를 한 번 실행해 로그인해 두세요.
+- **[Claude Code](https://code.claude.com/docs/en/setup)**: 터미널에서 `claude`를 실행해 로그인하고, "안녕"처럼 메시지를 한 번
+  보내 두세요. 대화 기록이 하나도 없으면 fleetdeck의 자체 점검이 `broken`으로 나옵니다.
 - **[uv](https://docs.astral.sh/uv/getting-started/installation/)**: fleetdeck을 내려받아 실행해 줍니다.
 - GNOME Terminal, Ptyxis, Konsole 같은 터미널 프로그램([전체 목록](README.md#requirements))
 
@@ -30,7 +31,8 @@ MCP 서버입니다(비공식).**
 uvx fleetdeck-mcp
 ```
 
-자체 점검 결과를 보여 주고 바로 끝납니다. `Self-check: ok`가 나오면 됩니다. 이어서 `uvx`의 전체 경로를 확인해 적어 두세요.
+자체 점검 결과를 보여 주고 바로 끝납니다. `Self-check: ok`가 나오면 됩니다. `broken`이 나오면 위의 준비물대로
+Claude Code에 메시지를 한 번 보낸 뒤 다시 해 보세요. 이어서 `uvx`의 전체 경로를 확인해 적어 두세요.
 
 ```sh
 which uvx
@@ -115,8 +117,9 @@ fleetdeck의 도구를 부를 수 있는 대화는 이 컴퓨터에서 Claude Co
 - **넓은 권한 거부:** 아무 명령이나 실행하거나 홈 폴더 전체에 쓸 수 있게 하는 `allowed_tools` 규칙은 거부합니다.
 - **승인은 사람이 합니다:** 창이 권한을 물으면 그 창에서 직접 답하세요. fleetdeck으로 보낸 메시지는 승인으로 인정되지 않습니다.
 - **새 창의 MCP 서버:** fleetdeck이 연 창은 기본으로 MCP 서버를 불러오지 않습니다.
-- **외부로 나가는 내용:** 알림을 켜면 지시문과 답의 첫 줄이 알림 서비스로 전송됩니다. `FLEETDECK_NOTIFY_INCLUDE_TEXT`를 `0`으로 두면
-  상태, 창 이름, 걸린 시간만 보냅니다. 완료 중계는 지시문, 답, 경로, 창 이름을 보내지 않습니다.
+- **외부로 나가는 내용:** ntfy, 텔레그램, 웹훅 알림을 켜면 지시문, 그리고 답의 첫 줄이 그 서비스로 전송됩니다. **공개 서버
+  `ntfy.sh`에서는 토픽 이름을 아는 사람이면 누구나 알림을 읽을 수 있습니다.** 추측하기 어려운 긴 토픽 이름이나 접근 토큰, 직접
+  운영하는 ntfy 서버를 쓰세요. `FLEETDECK_NOTIFY_INCLUDE_TEXT`를 `0`으로 두면 상태, 창 이름, 걸린 시간만 보냅니다. 완료 중계는 지시문, 답, 경로, 창 이름을 보내지 않습니다.
 
 자세한 규칙은 영문 [Security policy](README.md#security-policy)에 있습니다.
 

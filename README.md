@@ -25,7 +25,8 @@ About five minutes, on Linux, from nothing to a first Claude Code window opened 
 **You need**
 
 - **[Claude Desktop](https://claude.com/download)** for Linux, signed in.
-- **[Claude Code](https://code.claude.com/docs/en/setup)**, signed in: run `claude` once in a terminal and log in.
+- **[Claude Code](https://code.claude.com/docs/en/setup)**, signed in and used at least once: run `claude` in a
+  terminal, log in and send it one message, such as "hi". Without any conversation yet, fleetdeck's self-check says `broken`.
 - **[uv](https://docs.astral.sh/uv/getting-started/installation/)**, which fetches and runs fleetdeck.
 - A common terminal program, such as GNOME Terminal, Ptyxis or Konsole ([all of them](#requirements)).
 
@@ -35,7 +36,8 @@ About five minutes, on Linux, from nothing to a first Claude Code window opened 
 uvx fleetdeck-mcp
 ```
 
-It prints a self-check and exits; `Self-check: ok` is what you want. Then note the full path of `uvx`:
+It prints a self-check and exits; `Self-check: ok` is what you want. If it says `broken`, send Claude Code a message as
+above and try again. Then note the full path of `uvx`:
 
 ```sh
 which uvx
