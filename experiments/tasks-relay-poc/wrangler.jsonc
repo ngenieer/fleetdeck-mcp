@@ -1,0 +1,13 @@
+{
+  "name": "tasks-relay-poc",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": true,
+  "preview_urls": false,
+  // Invocation logs would record request details such as the URL and headers.
+  // Keep only what src/server.js prints.
+  "observability": {
+    "enabled": true,
+    "logs": { "enabled": true, "invocation_logs": false }
+  }
+}
