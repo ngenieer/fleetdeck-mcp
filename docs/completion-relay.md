@@ -1,10 +1,19 @@
 # Completion relay — design
 
-Status: **design only, nothing built** (2027-01-01). Open questions for the owner are in §14. The one thing tried for
-real is the client side: with the timer server in [experiments/tasks-relay-poc](../experiments/tasks-relay-poc/README.md),
-a new claude.ai chat called a 180-second tool, the call became a background task, and the chat reported the result when
-it finished, with no message from the user (owner's test, 2027-01-01). Cancelling and waits longer than 10 minutes
-were not tried.
+Status (2027-01-01): **the relay server (phase 1) is built and tested locally, not deployed**: [relay/](../relay/README.md).
+Nothing in fleetdeck has changed yet. The owner's decisions are in §14.
+
+Tried for real by the owner, with the timer server in
+[experiments/tasks-relay-poc](../experiments/tasks-relay-poc/README.md) (its Worker has since been deleted):
+
+- A new claude.ai chat called a 180-second tool, the call became a background task, and the chat reported the result when
+  it finished, with no message from the user.
+- A chat with both the test connector and local fleetdeck woke from a task notice and then called the local `deck_status`
+  successfully. The notice was "tracking stopped", not a normal completion.
+- The Worker was deleted during a 600-second wait. The status checks kept failing, the app stopped tracking the task, and
+  told the chat.
+
+**Not verified:** a wait of 10 minutes or more that completes normally, and cancelling from a chat.
 
 Goal: when a window or task that a claude.ai chat started through fleetdeck finishes (or stops for the user), that chat
 continues by itself, without the user asking "is it done?".
@@ -54,8 +63,8 @@ The proposal holds. Four points need changing:
 | Signals are signed | Agreed, but the connector side needs a key too | An unguessable watch_id alone leaves the URL open to anyone who learns it, and it appears in chat history (§7) |
 
 One risk can't be designed away: after waking, the chat needs fleetdeck's local tools. If the Desktop app or the computer
-is off, the chat wakes but can't read the answer. **The PoC didn't test a chat that has both the relay connector and
-local fleetdeck**; that is the first thing to check (§12, phase 0).
+is off, the chat wakes but can't read the answer. With the app running, a woken chat can call local fleetdeck (seen once,
+after a "tracking stopped" notice).
 
 ## 2. What can be reused
 
@@ -86,8 +95,10 @@ Not derived from the session id, so it says nothing about it. fleetdeck keeps th
 | `changed_at` | when the relay accepted the last state change (relay clock) |
 | `lease_until` | fleetdeck is presumed gone after this (relay clock) |
 | `ends_at` | hard end, set at registration |
+| `delete_at` | when the row and its waits are deleted (§10) |
 
-**Cancelled waits**: `task_id` + time, deleted with the watch.
+**Waits**, one row per task: `task_id`, `watch_id`, `after`, when it was created, and when and with what outcome it ended
+(no outcome = cancelled). Deleted with the watch.
 
 | State | Kind | From the local event |
 |---|---|---|
@@ -116,9 +127,15 @@ Rules, applied in one storage transaction:
 - Unknown `watch_id` → create it, whatever the state. A `done` that overtakes the registration still counts.
 - `seq` not higher than the stored one → ignore, answer 200. This covers retries and late arrivals.
 - Stored state is final → ignore, answer 200. **The first final state wins.**
-- Otherwise store the state and renew the lease. `lease_s` and `max_s` are capped by the relay.
+- Otherwise store the state and renew the lease.
+- `lease_s`: 900 if left out, at most 3600. `max_s`: 21600 if left out, at most 6 days, used only at registration. Anything
+  higher is refused (400), not lowered silently.
+- A body with any other field is refused (400), so names or text can't be sent by mistake.
+- At most 1,000 stored watches; a new one beyond that gets 429.
 
-The reply says whether anyone is waiting (`waiting: true|false`), so fleetdeck can show a forgotten wait (§8).
+Reply to a signal: `{accepted, seq, state, waiting}`, with the stored values. `waiting` says whether a wait is still open,
+so fleetdeck can show a forgotten one (§8). Reply to a heartbeat: `{known: [{watch_id, state, waiting}], unknown: [ids]}`,
+so fleetdeck can register again what the relay doesn't know. A heartbeat never shortens a lease.
 
 ### 4.2 Chat → relay
 
@@ -129,14 +146,16 @@ One tool, `wait_for_completion(watch_id, after=0)`, annotated read-only.
 | Final state already stored | A normal result at once, no task. **Completion before the wait is not a special case** |
 | `needs_user*` with `seq` > `after` | The "needs the user" result at once |
 | Lease expired | The "lost" result at once |
-| Open otherwise | A task, `working`. Task ID = `<watch_id>.<32 random hex digits>` |
-| Unknown or deleted `watch_id` | A tool error saying so, and to use `get_reply` |
+| Hard end passed | The "timeout" result at once |
+| Open otherwise | A task, `working`. Task ID = `t_` + 32 random hex digits; the watch_id isn't in it |
+| 20 waits already made on this watch | A tool error |
+| Unknown or deleted `watch_id` | A tool error saying so, and to check with fleetdeck's own tools |
 | Client didn't declare tasks | The current state at once, and "this chat can't be woken; check with get_reply later" |
 
-`tasks/get` applies the same rules to the stored row: the task is `completed` as soon as one of the first three holds,
+`tasks/get` applies the same rules to the stored row: the task is `completed` as soon as one of the first four holds,
 else `working`. Every outcome, `lost` included, is `completed` with a tool result: the specification reserves `failed`
 for JSON-RPC errors [M1]. A finished task must not change afterwards, so the relay stores the outcome with the task ID
-when it first reports it. (Cancelled waits and reported outcomes share one table.)
+when it first reports it.
 
 `after` makes a repeated wait useful. Each result carries its `seq`; passing it back means "wake me for something newer".
 Final states ignore `after`.
@@ -189,7 +208,7 @@ delete old rows.
 | Window closed | the watch, at once | `window_closed` |
 | One signal fails to send | retry (§6.2) | the real end, a little later |
 | The relay can't be reached for long | retries until the hard end | `lost` from the relay's side; the final state is stored when it gets through |
-| Relay deleted or its daily limit used up | Claude's own checks fail | "tracking stopped after failed status checks" [C1] |
+| Relay deleted or its daily limit used up | Claude's own checks fail | "tracking stopped after failed status checks" [C1]; seen with a deleted Worker |
 
 There is no "stopping" signal: on SIGINT/SIGTERM the server ends at once by design (`_die_by_signal`), and a computer
 that loses power couldn't send one. The lease covers every such case with one rule.
@@ -228,11 +247,15 @@ key can't read or wait.
 | Option | Setup | Risk |
 |---|---|---|
 | A. None, unguessable watch_id only | none | Anyone with the URL can call the Worker and use up the daily limit. A watch_id seen in a shared chat or a log shows that watch's state and times. The MCP specification says servers should authenticate |
-| **B. Static key in a header (recommended)** | Paste one key when adding the connector ("API key" sign-in method). Supported for custom connectors on all plans [C3] | The key is held by Claude. It can't tell users apart, which is fine for a relay with one owner. On Team and Enterprise an Owner enters it for everyone in the organization, so every member could wait on a watch_id they know |
+| **B. Static key in a header (chosen)** | Paste one key when adding the connector: **API key**, sent as `Authorization: Bearer`. Officially supported for custom connectors on all plans [C3] [C4] | The key is held by Claude. It can't tell users apart, which is fine for a relay with one owner. On Team and Enterprise an Owner enters it for everyone in the organization, so every member could wait on a watch_id they know |
 | C. OAuth | A sign-in page, token storage (KV) and a library, or an outside identity provider | Most secure, and needed for a shared service. Much more code to keep safe for a relay that stores only states |
 
-Recommended: **B plus the unguessable watch_id**. The key is compared in constant time, accepted only in the
-`Authorization` header, never in the URL [C3]. A missing or wrong key gets 401 before any storage is touched.
+Chosen: **B plus the unguessable watch_id**. The key is compared in constant time, accepted only in the
+`Authorization` header, never in the URL [C3]. A missing or wrong key gets 401 before any storage is touched. Claude
+can't change a connector's key in place: remove the connector and add it again [C4].
+
+If either key of §7 is missing, shorter than 32 characters, or the same as the other, the relay answers **every** request
+with 503. It can't come up open by mistake.
 
 The MCP Tasks specification asks for an authorization check on each task request and for task IDs that can't be guessed
 [M1]; B does both, with "the owner" as the only identity.
@@ -242,12 +265,14 @@ The MCP Tasks specification asks for an authorization check on each task request
 | Option | For | Against |
 |---|---|---|
 | A. Bearer token | Simplest | The secret travels with each request; a captured request can be changed and sent again |
-| **B. HMAC-SHA256 (recommended)** | In Python's standard library and in Workers' Web Crypto. The secret never travels; body and time are covered | Both sides hold the same secret. The computer's clock must be roughly right |
+| **B. HMAC-SHA256 (chosen)** | In Python's standard library and in Workers' Web Crypto. The secret never travels; body and time are covered | Both sides hold the same secret. The computer's clock must be roughly right |
 | C. Ed25519 | The relay holds only a public key, so a leak there can't forge signals | Python's standard library has no Ed25519, so a new dependency. Little gain: whoever controls the relay can report anything anyway |
 
-Signature: HMAC over `v1 \n <unix time> \n <method> \n <path> \n <sha256 of body>`, in headers. The relay refuses a time
-more than 5 minutes off. A replay inside that window is stopped by `seq` for signals; a replayed heartbeat can extend a
-lease by at most those 5 minutes.
+Signature: HMAC over `v1`, the unix time in seconds, the method, the path and the SHA-256 of the body in hex, joined by
+`\n`. The HMAC key is the secret's text as it is, not decoded from hex. Headers: `X-Fleetdeck-Timestamp: <unix time>` and
+`X-Fleetdeck-Signature: v1=<hex>`. The relay refuses a time more than 5 minutes off; if the signature itself is right, the
+401 says `stale` and gives `server_time`, so that `self_check` can name a wrong clock. A replay inside that window is
+stopped by `seq` for signals; a replayed heartbeat can extend a lease by at most those 5 minutes.
 
 ### 7.3 What a leak gives
 
@@ -315,9 +340,9 @@ The tasks extension has `input_required` for this. **Not used**, for two reasons
 So the **wait ends** with "needs the user", and the **watch goes on**. The chat tells the user, calls the wait again with
 `after=<seq>`, and wakes next for the real end or for a new stop.
 
-To avoid a wake for each prompt the user is already answering at the computer, `needs_user` is sent only after the window
-has been waiting for **30 s**. Notify backends keep their present timing. When the window works again, `working` is sent,
-so a wait that starts after the approval doesn't report an old stop.
+To avoid a wake for each prompt the user is already answering at the computer, fleetdeck sends `needs_user` only after the
+window has been waiting for **30 s**. The relay has no such delay of its own. Notify backends keep their present timing.
+When the window works again, `working` is sent, so a wait that starts after the approval doesn't report an old stop.
 
 A window in manual mode can still stop many times. Each stop costs one wake, that is, one model turn. That is the price
 of an accurate report; if it annoys in practice, add a per-call choice to wake only at the end.
@@ -357,7 +382,8 @@ Rows are deleted 24 hours after the final state or the hard end. Claude asks for
 - `notify=false` on a call also skips the relay. No extra argument.
 - Each user deploys their own Worker from `relay/` in the repository (not in the Python package). No shared public relay:
   it would make this project the keeper of other people's activity times, and would need OAuth.
-- Setup: deploy, set two secrets, add the connector with its key, write `relay.json`. A helper,
+- Setup: make two keys in a local file, deploy with that file so that code and secrets arrive together, add the connector
+  with its key, write `relay.json`. Steps: [relay/README.md](../relay/README.md). A helper,
   `fleetdeck-mcp relay-setup`, can make the keys and the file and print the steps. It doesn't deploy or sign in.
 - `self_check` → `config.relay`: on/off and why, last signal outcome and time, clock difference. No URL.
 
@@ -376,15 +402,16 @@ Each phase is usable, or can be dropped, on its own. "Owner" steps need a deploy
 
 | Phase | Build | Test |
 |---|---|---|
-| **0. Check the assumptions** | Nothing in fleetdeck. PoC limit raised from 600 s to some hours | Owner, in real chats: (a) a chat with **both** local fleetdeck and the connector wakes and then calls a local tool; (b) the same with the Desktop app closed, and from the phone; (c) a 2-hour wait; (d) stop the task from the chat; (e) two waits at once. **If (a) fails, stop here**: the chat would wake but not see the answer |
-| **1. Relay** | `relay/`: PoC protocol layer, the object, signatures, connector key | `node --test` with a fake clock: each row of §4.1, §4.2 and §5, lease and hard end, wrong key, wrong time, replay. The same in the local Workers runtime. No deployment |
+| **0. Check the assumptions** (partly done) | Nothing in fleetdeck | Owner, in real chats: (a) a chat with **both** local fleetdeck and the connector wakes and then calls a local tool: **worked**, after a "tracking stopped" notice. Still open, to be done with the real relay: (b) the same with the Desktop app closed, and from the phone; (c) a wait of 10 minutes or more, then of 2 hours, that completes normally; (d) stop the task from the chat; (e) two waits at once |
+| **1. Relay** (built, not deployed) | `relay/`: PoC protocol layer, the object, signatures, connector key | `npm test` in `relay/` with a fake clock: signal order, every end, lease and hard end, keys, wrong time, replay. `scripts/smoke.js` against the local Workers runtime, later also against the deployed relay |
 | **2. Signals and reading** | Relay as a second receiver of watch events; `relay.json`; registration, heartbeat, retry; 30 s rule; `get_reply(watch_id)` with a pinned anchor; result and instruction texts | Unit tests with a fake relay (like `tests/fakes/fake_telegram.py`): lost, doubled and late signals, relay down at registration, 20-watch limit, two messages with the same opening, two in one second. A payload test: nothing but the §3 fields leaves. Snapshot unchanged when off. Owner: one real window end to end, one permission prompt |
 | **3. Visibility** | `deck_status`, `self_check`, notice when nobody waited, `relay-setup` | Unit tests. Owner: 10 ordinary requests in new chats, counting how often the model waits without being told. Below 9, revise the texts of §8 before going on |
 | **4. Surviving a restart** | Open watches saved in `<state>/relay/watches/` (0600) and resumed at start. One server owns a watch, by lock plus pid and start time, since several servers share the folder | Unit tests: restart before and after the end, two servers, a dead owner. Owner: restart Desktop during a wait, and suspend the computer for 20 minutes |
 | **5. Release** | README section, ROADMAP entry, changelog; remove the PoC | Owner: set up from the README alone on a clean account, then remove everything |
 
-Phase 2 is the smallest useful version. Phase 4 matters in practice: windows outlive the Desktop app, so restarting it
-during long work is normal.
+Phase 2 is the smallest useful version. Phase 4 is part of the first release: windows outlive the Desktop app, so
+restarting it during long work is normal. The relay needs nothing more for it: a resumed watch goes on with its watch_id
+and the next `seq`.
 
 ## 13. Limits that stay
 
@@ -395,19 +422,22 @@ during long work is normal.
 - Cloudflare and Anthropic can see when work ran and how long it took.
 - The watch_id is in the chat history. It is worthless without the connector key, and after deletion.
 
-## 14. Questions for the owner
+## 14. Decisions
 
-| # | Question | Recommendation |
+Approved by the owner on 2027-01-01, except Q7.
+
+| # | Question | Decision |
 |---|---|---|
-| Q1 | Do phase 0 first, before any code? | **Yes.** Test (a) decides whether the whole idea works |
-| Q2 | Connector side: static key, or OAuth? | **Static key** plus unguessable watch_id |
-| Q3 | Signal side: HMAC, or a bearer token? | **HMAC** |
-| Q4 | Wake the chat when a window needs the user, or only at the end? | **Wake**, after 30 s of waiting |
+| Q1 | Check the client first? | Done as far as §12 phase 0 says; the rest is checked with the real relay |
+| Q2 | Connector side | **Static key** plus unguessable watch_id |
+| Q3 | Signal side | **HMAC** |
+| Q4 | Wake the chat when a window needs the user? | **Yes**, after 30 s of waiting, applied by fleetdeck |
 | Q5 | Time limit for relay watches | **6 hours**, `FLEETDECK_RELAY_TIMEOUT` |
-| Q6 | How soon is a silent computer reported as `lost`? | **15 minutes.** Shorter means false reports after a short sleep or a network change |
-| Q7 | Every watched call when the relay is on, or only on request? | **Every call**; `notify=false` skips it. An extra argument is one more thing for the model to forget |
-| Q8 | Is the restart phase (4) part of the first release? | **Yes**, unless phase 2 in daily use shows that `lost` is rare |
+| Q6 | How soon is a silent computer reported as `lost`? | Heartbeat every **5 minutes**, lost after **15** |
+| Q7 | Every watched call when the relay is on, or only on request? | **Open**, for phase 2. Recommended: every call; `notify=false` skips it. An extra argument is one more thing for the model to forget |
+| Q8 | Is resuming watches after a restart (phase 4) part of the first release? | **Yes** |
 | Q9 | Where the Worker code lives | **`relay/` in this repository**, so both sides change together |
+| Q10 | Storage | **Durable Objects, one object per deployment** |
 
 ## 15. Sources
 
@@ -419,6 +449,7 @@ All read on 2027-01-01.
 | C1 | Claude Code docs, MCP tasks (requirements, cloud sessions and chats, server authors): <https://code.claude.com/docs/en/mcp> |
 | C2 | Custom connectors: <https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp> |
 | C3 | Connector authentication: <https://claude.com/docs/connectors/building/authentication> |
+| C4 | Adding a custom connector with a key ("Authenticate with request headers"): <https://claude.com/docs/connectors/custom/add-unlisted> |
 | S1 | Durable Objects, overview: <https://developers.cloudflare.com/durable-objects/concepts/what-are-durable-objects/> |
 | S2 | Durable Objects, pricing and free limits: <https://developers.cloudflare.com/durable-objects/platform/pricing/> |
 | S3 | KV, how it works: <https://developers.cloudflare.com/kv/concepts/how-kv-works/> |

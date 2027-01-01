@@ -8,3 +8,6 @@ tests/snapshots/*.actual.json
 dist/
 build/
 *.egg-info/
+.wrangler/
+.dev.vars*
+node_modules/
