@@ -1846,8 +1846,10 @@
      "relay": {
       "on": false,
       "problem": null,
-      "timeout": 21600
-     }
+      "timeout": 21600,
+      "why_off": "FLEETDECK_RELAY_URL isn't set"
+     },
+     "unknown_names": []
     },
     "delivery": {
      "mode": "auto",

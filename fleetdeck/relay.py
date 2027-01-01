@@ -27,7 +27,7 @@ from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import state
+from . import setting_names, state
 from .agents import base, registry
 from .approval_channels import telegram
 
@@ -298,6 +298,8 @@ def report() -> dict:
     """self_check's config.relay. Neither the URL nor the key."""
     cfg, out = config()
     if cfg is None and not out["problem"]:
+        similar = [e["name"] for e in setting_names.unknown() if e["similar"] == ENV_URL]
+        out["why_off"] = f"{ENV_URL} isn't set" + (f"; {', '.join(similar)} looks like a misspelling of it" if similar else "")
         return out
     with _lock:
         h = dict(_health)
